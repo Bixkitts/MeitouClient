@@ -200,15 +200,27 @@ sealed class ClanSection(PlayerInterface player)
     internal static bool OwnsFaction(WorldSnapshot snapshot) => RoleOf(snapshot, snapshot.Viewer.SeatId) == FactionRole.Owner;
 
     /// <summary>
-    /// The other players of the viewer's faction when the viewer owns it: the ones the squads' control ticks name (both UI styles); none otherwise.
+    /// The players the control ticks of <paramref name="squad"/> name (both UI styles) when the viewer owns the faction: the viewer, then the
+    /// faction's others; none otherwise. An owner alone in the faction has ticks only while the squad has offline controllers or they stepped back
+    /// from it, so they can take it up again.
     /// </summary>
-    internal static List<SeatListing> ControlMembers(WorldSnapshot snapshot)
+    internal static List<SeatListing> ControlMembers(WorldSnapshot snapshot, SquadView squad)
     {
         if (!OwnsFaction(snapshot)) return [];
 
         var viewer = snapshot.Viewer;
-        return [.. snapshot.Players.Where(p => p.Faction == viewer.Faction && p.Seat != viewer.SeatId)];
+        var members = snapshot.Players
+            .Where(p => p.Faction == viewer.Faction)
+            .OrderByDescending(p => p.Seat == viewer.SeatId)
+            .ToList();
+        return members.Count > 1 || squad.OfflineControllers > 0 || squad.OwnerSteppedBack ? members : [];
     }
+
+    /// <summary>
+    /// Whether <paramref name="member"/>, of the squad's faction, may control <paramref name="squad"/>: what their control tick shows.
+    /// </summary>
+    internal static bool MemberControls(SquadView squad, SeatListing member) =>
+        squad.ControlledBy(member.Seat, member.Role == FactionRole.Owner);
 
     /// <summary>
     /// Whether the viewer may declare war and make, answer or end alliances for its faction: its owner or a leader (the server's test is
