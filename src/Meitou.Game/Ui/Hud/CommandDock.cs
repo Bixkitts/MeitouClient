@@ -705,14 +705,15 @@ internal sealed class CommandDock
         float padX = 10f * s, padY = 8f * s, gap = 7f * s;
         float w = r.Width - padX * 2f;
         float actH = 28f * s;
-        float wellH = r.Height - padY * 2f - (actH + gap) * (1 + mods.Rows(DockColumn.Actions));
-
-        var wellR = new UiRect(r.X + padX, r.Y + padY, w, wellH);
-        canvas.Well(wellR);
-
         var own = player.Selected().FirstOrDefault() ?? player.Lead();
         var jobs = own?.Jobs;
         var modButtons = own is not null && player.HasModJobButtons ? player.ModJobButtons(own) : [];
+        bool showWaitForStorage = own is { IsPlayer: true };
+        float actionRows = 1 + mods.Rows(DockColumn.Actions) + (showWaitForStorage ? 1 : 0);
+        float wellH = r.Height - padY * 2f - (actH + gap) * actionRows;
+
+        var wellR = new UiRect(r.X + padX, r.Y + padY, w, wellH);
+        canvas.Well(wellR);
 
         float innerPad = 5f * s;
         var innerR = new UiRect(wellR.X + innerPad, wellR.Y + innerPad, wellR.Width - innerPad * 2f, wellR.Height - innerPad * 2f);
@@ -770,7 +771,21 @@ internal sealed class CommandDock
             player.Prospecting.ProspectAction();
         }
 
-        mods.Draw(canvas, DockColumn.Actions, r.X + padX, actY + actH + gap, w, actH, actGap);
+        float nextActionY = actY + actH + gap;
+        if (showWaitForStorage)
+        {
+            var waitR = new UiRect(r.X + padX, nextActionY, w, actH);
+            bool waiting = (own!.Orders & CharacterOrders.WaitForStorage) != 0;
+            if (canvas.ForgedButton(KitMotion.Id(0x3A1u), waitR, Loc.Tr("Wait for storage"), selected: waiting,
+                fontSize: 10.5f, tooltip: Loc.Tr("Wait for storage")))
+            {
+                player.Say(new OrdersCommand([own.Id], CharacterOrders.WaitForStorage) { Tick = player.Session.CommandTick });
+            }
+
+            nextActionY += actH + gap;
+        }
+
+        mods.Draw(canvas, DockColumn.Actions, r.X + padX, nextActionY, w, actH, actGap);
     }
 
     /// <summary>
