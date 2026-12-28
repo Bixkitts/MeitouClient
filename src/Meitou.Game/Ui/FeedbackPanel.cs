@@ -77,6 +77,11 @@ sealed class FeedbackPanel(PlayerInterface player)
     internal const string FeedbackButton = "MeitouFeedbackButton";
 
     /// <summary>
+    /// Widget name of the multiplayer ticket shortcut.
+    /// </summary>
+    internal const string AdminHelpButton = "MeitouAdminHelpButton";
+
+    /// <summary>
     /// The report kinds the form sends: the service makes them the issue's type (Bug, Feature, Task).
     /// </summary>
     internal const string KindBug = "bug", KindFeature = "feature", KindOther = "other";
@@ -139,7 +144,8 @@ sealed class FeedbackPanel(PlayerInterface player)
     /// <summary>
     /// The screens a feedback screenshot leaves out: the game menu and what it opens, and the form itself.
     /// </summary>
-    internal static readonly HashSet<string> FeedbackShotHides = ["menu", "message", "save", "load", "import", "new-game", "file", FeedbackScreen];
+    internal static readonly HashSet<string> FeedbackShotHides =
+        ["menu", "message", "save", "load", "import", "new-game", "file", Multiplayer.TicketWindow.Screen, FeedbackScreen];
 
     /// <summary>
     /// Where the last arranged frame put the button (empty: not shown).
@@ -147,9 +153,14 @@ sealed class FeedbackPanel(PlayerInterface player)
     UiRect _feedbackButtonBounds;
 
     /// <summary>
-    /// A left press went down on the button: the release over it opens the form.
+    /// Bounds of the adjacent multiplayer shortcut, empty when hidden.
     /// </summary>
-    bool _feedbackButtonPressed;
+    UiRect _adminHelpBounds;
+
+    /// <summary>
+    /// Name of the shortcut pressed, so a release on its neighbour cannot activate it.
+    /// </summary>
+    string? _pressedShortcut;
 
     /// <summary>
     /// A screenshot was taken when the button was pressed.
@@ -238,10 +249,16 @@ sealed class FeedbackPanel(PlayerInterface player)
     #region Layouts
 
     /// <summary>
-    /// The button's layout: a Kenshi button at the top right, a tenth of the width wide.
+    /// Both shortcuts use the same Kenshi button skin. Their final positions come from the HUD dock or screen edge.
     /// </summary>
-    internal static MyGuiLayout FeedbackButtonLayout() => MyGuiReader.ParseLayout(
-        $"""<MyGUI type="Layout"><Widget type="Button" skin="Kenshi_Button1" position_real="0.9 0 0.1 0.03" layer="Info" name="{FeedbackButton}"/></MyGUI>""");
+    internal static MyGuiLayout FeedbackButtonLayout()
+    {
+        var layout = MyGuiReader.ParseLayout(
+            $"""<MyGUI type="Layout"><Widget type="Button" skin="Kenshi_Button1" position_real="0.9 0 0.1 0.03" layer="Info" name="{FeedbackButton}"/></MyGUI>""");
+        var feedback = layout.Roots[0];
+
+        return new(layout.Version, [feedback, feedback with { Name = AdminHelpButton }]);
+    }
 
     /// <summary>
     /// The form's layout. Positions are written as in the first form (a 0.62 high window) and scaled to the window's height. Under the text box come
@@ -301,14 +318,82 @@ sealed class FeedbackPanel(PlayerInterface player)
     #region Button
 
     /// <summary>
-    /// The button at the top right, over everything; left out of the feedback screenshot and while the form is open, and during play when
-    /// <see cref="PlayerInterface.FeedbackButtonInPlay"/> is off unless the title or the game menu is open.
+    /// Default logical size of the in-play Meitou HUD feedback button (matches 150x36 at 1080p baseScale 1.11).
     /// </summary>
-    internal void AddFeedbackButton(List<UiControl> controls)
+    internal const float LogicalWidth = 135f, LogicalHeight = 32f;
+
+    /// <summary>
+    /// Current screen-space bounds of the feedback button (used by HUD layout edit mode).
+    /// </summary>
+    internal UiRect ButtonBounds => _feedbackButtonBounds;
+
+    /// <summary>
+    /// Whether the feedback button currently uses the movable Meitou HUD layout dock placement (in play, outside title/menu/character editor).
+    /// </summary>
+    internal bool UsesHudLayout =>
+        player.NativeMeitouHud && !player.TitleOpen && !player.FaithfulScreens.IsOpen("menu") && !player.CharacterEditor.EditorOpen;
+
+    /// <summary>
+    /// Arrange the two independently visible shortcuts together. Neither belongs in a feedback screenshot.
+    /// </summary>
+    internal void AddShortcuts(List<UiControl> controls)
     {
         _feedbackButtonBounds = default;
+        _adminHelpBounds = default;
         if (ButtonLayout is null || ShotWithoutMenus || player.FaithfulScreens.IsOpen(FeedbackScreen)) return;
-        if (!player.FeedbackButtonInPlay && !player.TitleOpen && !player.FaithfulScreens.IsOpen("menu")) return;
+
+        bool feedback = ShowFeedback();
+        bool help = player.AdminHelpButtonInPlay && !player.TitleOpen && !player.CharacterEditor.EditorOpen
+            && !player.ModalOpen && player.Tickets.Offered;
+        if (!feedback && !help) return;
+
+        var anchor = ShortcutBounds(controls);
+        var b = new UiBindings();
+        if (feedback)
+        {
+            _feedbackButtonBounds = anchor;
+            b.Positions[FeedbackButton] = anchor;
+            b.Text[FeedbackButton] = FrontendScreens.UpperCaption("Feedback");
+            b.Actions[FeedbackButton] = "feedback-open";
+        }
+        else b.Hidden.Add(FeedbackButton);
+
+        if (help)
+        {
+            _adminHelpBounds = feedback ? BesideFeedback(anchor) : anchor;
+            b.Positions[AdminHelpButton] = _adminHelpBounds;
+            b.Text[AdminHelpButton] = player.Tickets.Caption.ToUpperInvariant();
+            b.Actions[AdminHelpButton] = "admin-help";
+        }
+        else b.Hidden.Add(AdminHelpButton);
+
+        controls.AddRange(MyGuiPresentation.Arrange(ButtonLayout, player.Width, player.Height, b, player.UiResources.Layers));
+    }
+
+    /// <summary>
+    /// The title, game menu and HUD editor keep Feedback accessible even if hidden during play.
+    /// </summary>
+    bool ShowFeedback()
+    {
+        if (!UsesHudLayout) return player.FeedbackButtonInPlay || player.TitleOpen || player.FaithfulScreens.IsOpen("menu");
+
+        var hud = player.HudComposer!;
+        if (hud.EditOverlay.Active && !hud.EditOverlay.EditBuildMode) return true;
+
+        return player.FeedbackButtonInPlay && hud.Layout.GetOrCreate(Hud.HudLayoutConfig.FeedbackButtonId).Visible;
+    }
+
+    /// <summary>
+    /// Follow the movable HUD dock in play and keep clear of the character editor tabs elsewhere.
+    /// </summary>
+    UiRect ShortcutBounds(List<UiControl> controls)
+    {
+        if (UsesHudLayout)
+        {
+            var placement = player.HudComposer!.Layout.GetOrCreate(Hud.HudLayoutConfig.FeedbackButtonId);
+            float baseScale = Hud.HudComposer.ComputeBaseScale(player.Width, player.Height, player.InterfaceScale);
+            return placement.ResolveRect(player.Width, player.Height, LogicalWidth, LogicalHeight, baseScale);
+        }
 
         float scale = player.UiScale;
         float w = 150 * scale;
@@ -322,40 +407,56 @@ sealed class FeedbackPanel(PlayerInterface player)
             if (tabsLeft > w + 16 * scale) right = tabsLeft;
         }
 
-        var b = new UiBindings();
-        b.Positions[FeedbackButton] = _feedbackButtonBounds = new(right - w - 8 * scale, 8 * scale, w, h);
-        b.Text[FeedbackButton] = FrontendScreens.UpperCaption("Feedback");
-        b.Actions[FeedbackButton] = "feedback-open";
-        controls.AddRange(MyGuiPresentation.Arrange(ButtonLayout, player.Width, player.Height, b, player.UiResources.Layers));
+        return new(right - w - 8 * scale, 8 * scale, w, h);
     }
 
     /// <summary>
-    /// A press on the feedback button, before anything else (it is over every screen): taken, the release over it opens the form
-    /// (<see cref="FeedbackButtonUp"/>).
+    /// Prefer the left neighbour unless a custom dock placement leaves more room on the right.
     /// </summary>
-    internal bool FeedbackButtonDown(System.Numerics.Vector2 p)
+    UiRect BesideFeedback(UiRect anchor)
     {
-        _feedbackButtonPressed = OverFeedbackButton(p);
-        return _feedbackButtonPressed;
+        float step = anchor.Width + anchor.Height * 0.2f;
+        float x = anchor.X - step;
+        if (x < 0 && anchor.X + step + anchor.Width <= player.Width) x = anchor.X + step;
+        if (x >= 0) return anchor with { X = x };
+
+        float row = anchor.Height * 1.2f;
+        return anchor with { Y = anchor.Y + (anchor.Y >= row ? -row : row) };
     }
 
     /// <summary>
-    /// The left release: over the pressed button, the host takes the screenshot on the next frame and then opens the form.
+    /// Capture a press before the underlying HUD, except while dragging the dock in the editor.
     /// </summary>
-    internal void FeedbackButtonUp(System.Numerics.Vector2 p)
+    internal bool ShortcutDown(System.Numerics.Vector2 p)
     {
-        bool pressed = _feedbackButtonPressed;
-        _feedbackButtonPressed = false;
-        if (!pressed || !OverFeedbackButton(p)) return;
+        _pressedShortcut = ShortcutAt(p);
+        return _pressedShortcut is not null;
+    }
+
+    /// <summary>
+    /// Activate only the shortcut that received the press.
+    /// </summary>
+    internal void ShortcutUp(System.Numerics.Vector2 p)
+    {
+        string? pressed = _pressedShortcut;
+        _pressedShortcut = null;
+        if (pressed is null || pressed != ShortcutAt(p)) return;
 
         player.InterfaceSounds.Sound("General_Click");
-        player.RaiseScreenAction(new(FeedbackScreen, FeedbackButton, "feedback-open"));
+        if (pressed == AdminHelpButton) player.Tickets.Open();
+        else player.RaiseScreenAction(new(FeedbackScreen, FeedbackButton, "feedback-open"));
     }
 
     /// <summary>
-    /// Whether <paramref name="p"/> is on the shown button.
+    /// Hit test the same rectangles supplied to both UI styles.
     /// </summary>
-    bool OverFeedbackButton(System.Numerics.Vector2 p) => player.UiVisible && _feedbackButtonBounds.Contains(p.X, p.Y);
+    string? ShortcutAt(System.Numerics.Vector2 p)
+    {
+        if (!player.UiVisible || player.NativeMeitouHud && player.HudComposer!.EditOverlay.Active) return null;
+        if (_adminHelpBounds.Contains(p.X, p.Y)) return AdminHelpButton;
+
+        return _feedbackButtonBounds.Contains(p.X, p.Y) ? FeedbackButton : null;
+    }
 
     #endregion
 
@@ -414,7 +515,8 @@ sealed class FeedbackPanel(PlayerInterface player)
     }
 
     /// <summary>
-    /// The issue is open: the form closes, emptied, and a message thanks the player (its first button copies the link).
+    /// The issue is open: the form closes, emptied, and a message thanks the player, shows the link and asks them to check in on it
+    /// periodically in case more information is needed to reproduce it (buttons: open link, copy link, ok).
     /// </summary>
     public void FeedbackSent(int number, string url)
     {
@@ -423,8 +525,11 @@ sealed class FeedbackPanel(PlayerInterface player)
         (_feedbackStatus, _feedbackStatusError) = ("", false);
         _feedbackKind = null;
         player.FaithfulScreens.Close(FeedbackScreen);
-        string thanks = Loc.Tr("Thanks for the feedback! It is now issue #{1} on GitHub.", number);
-        player.Confirm("THANK YOU", thanks, () => player.ClipboardWrite?.Invoke(url), "COPY LINK", cancel: "OK");
+        string thanks = Loc.Tr(
+            "Thanks for the feedback! It is now issue #{1} on GitHub:\n{2}\n\nPlease check in on it periodically in case we need more info to reproduce it.",
+            number, url);
+        player.Confirm("THANK YOU", thanks, () => BrowserLink.Open(url), "OPEN LINK",
+            middle: ("COPY LINK", () => player.ClipboardWrite?.Invoke(url)), cancel: "OK");
         player.UpdateMenuPause();
     }
 

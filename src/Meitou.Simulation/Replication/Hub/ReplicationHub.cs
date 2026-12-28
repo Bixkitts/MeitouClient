@@ -61,6 +61,11 @@ public sealed class ReplicationHub : IDisposable
     readonly HubChat _chat;
 
     /// <summary>
+    /// Custom chat channels and Global chat opt-out.
+    /// </summary>
+    readonly HubChatChannels _chatChannels;
+
+    /// <summary>
     /// The proximity voice relay.
     /// </summary>
     readonly HubVoice _voice;
@@ -84,6 +89,12 @@ public sealed class ReplicationHub : IDisposable
     readonly HubSender _sender;
 
     /// <summary>
+    /// The threads a send is encoded and fanned out on. Not the thread pool: its threads share the E-cores with the navmesh builds, the path
+    /// searches and the gate labelling, where the encode took over twice as long and every tenth send was skipped.
+    /// </summary>
+    readonly ThreadScheduler _sendThreads;
+
+    /// <summary>
     /// The world the clients are seated in.
     /// </summary>
     World? _world;
@@ -102,15 +113,22 @@ public sealed class ReplicationHub : IDisposable
         _listener = listener;
         _settings = settings ?? new HubSettings();
         Stats = new HubStats();
-        var allowlist = new HubAllowlist(_settings.AllowlistFile);
         _moderation = new HubModeration(_settings, _replies);
-        _host = new HubHost(_settings, _replies, allowlist, _moderation);
-        var admins = new HubAdmins(_settings, _replies);
-        _chat = new HubChat(_settings, _moderation);
+        var rules = new HubRules(_settings.RulesFile, _replies, _moderation);
+        _host = new HubHost(_settings, _replies, _moderation);
+        var tickets = new HubTickets(_settings, _replies);
+        var admins = new HubAdmins(_settings, _replies) { Tickets = tickets };
+        _chat = new HubChat(_settings, _moderation, Stats);
+        _chatChannels = new HubChatChannels(_settings, _moderation);
+        _chat.Channels = _chatChannels;
+        admins.ChatChannels = _chatChannels;
         _voice = new HubVoice(_settings, _moderation, _chat);
-        _inbound = new HubInbound(_settings, Stats, new CommandWire(mods), _replies, _host, admins, allowlist, _moderation, _chat, _voice);
-        _joiner = new SeatJoiner(_settings, _replies);
-        _sender = new HubSender(Stats, new FanOut(_settings, Stats), _settings);
+        _inbound = new HubInbound(_settings, Stats, new CommandWire(mods), _replies, _host, admins, _moderation, rules, _chat,
+            _chatChannels, _voice, tickets);
+        _joiner = new SeatJoiner(_settings, _replies, _moderation, rules, _chatChannels, tickets);
+        int threads = Math.Max(1, Math.Max(_settings.EncodeThreads, _settings.FanOutThreads));
+        _sendThreads = new ThreadScheduler("meitou-send", threads, Platform.LinuxAffinity.PinCurrentToSend);
+        _sender = new HubSender(Stats, new FanOut(_settings, Stats, _sendThreads), _sendThreads, _settings);
     }
 
     /// <summary>
@@ -152,13 +170,15 @@ public sealed class ReplicationHub : IDisposable
     /// </summary>
     public void Dispose()
     {
-        _sender.Settle();
+        _sender.Dispose();
+        _sendThreads.Dispose();
         _listener.Dispose();
         foreach (var client in _clients) client.Connection.Dispose();
 
         _clients.Clear();
         _replies.Dispose();
         _chat.Dispose();
+        _chatChannels.Dispose();
         _voice.Dispose();
     }
 
@@ -170,7 +190,13 @@ public sealed class ReplicationHub : IDisposable
     /// One loop frame, on the tick thread, after the world's ticks: the clients' messages and joins, then the send when one is due. Does nothing for
     /// a world that is not a server's.
     /// </summary>
-    public void Frame(World world)
+    public void Frame(World world) => Frame(world, overloaded: false);
+
+    /// <summary>
+    /// One loop frame, on the tick thread, after the world's ticks: the clients' messages and joins (slowed when <paramref name="overloaded"/>),
+    /// then the send when one is due. Does nothing for a world that is not a server's.
+    /// </summary>
+    public void Frame(World world, bool overloaded)
     {
         if (world.Settings.Server is not { } server) return;
 
@@ -183,10 +209,13 @@ public sealed class ReplicationHub : IDisposable
         _inbound.Receive(world, _clients);
         _host.AnswerEndedSaves();
         int sendRate = Math.Max(1, server.SendRate);
-        _joiner.Step(world, _clients, _sender.Epoch, sendRate);
+        _joiner.Step(world, _clients, _sender.Epoch, sendRate, overloaded);
+        _host.SendWorldSettings(_clients);
         _inbound.Refresh(world, _clients);
+        _voice.Refresh(world, _clients);
         _inbound.Cull(world, _clients);
-        foreach (string line in world.TakeAnnouncements()) _chat.AnnounceWorld(world, _clients, line);
+        foreach (string line in world.TakeAnnouncements()) _chat.AnnounceWorld(_clients, line);
+        _chat.Translation.Deliver();
         Stats.Pump.Add(HubStats.MsSince(start));
 
         _sender.Publish(world, _clients, sendRate);
@@ -202,6 +231,7 @@ public sealed class ReplicationHub : IDisposable
         _sender.Settle();
         _joiner.NewWorld();
         HubInbound.Reseat(_clients);
+        HubVoice.DropRoutes(_clients);
         _world = world;
     }
 
@@ -231,15 +261,44 @@ public sealed class ReplicationHub : IDisposable
     }
 
     /// <summary>
+    /// Gives a faction or recovers an ownership as the server's operator (<see cref="HubHost.Operate"/>), on the tick thread. Busy before the first
+    /// frame.
+    /// </summary>
+    internal HostResult Operate(HostRequestKind kind, string text) =>
+        _world is { } world ? HubHost.Operate(world, _clients, kind, text) : HostResult.Busy;
+
+    /// <summary>
     /// Announces <paramref name="text"/> to every player as the server's operator (the control channel's <c>server-say</c>, docs/replication.md "Chat"),
     /// on the tick thread. Busy before the first frame; bad text for none or more than a chat message holds.
     /// </summary>
     public HostResult Announce(string text)
     {
-        if (_world is not { } world) return HostResult.Busy;
+        if (_world is null) return HostResult.Busy;
 
-        return _chat.Announce(world, _clients, text) ? HostResult.Ok : HostResult.BadText;
+        return _chat.Announce(_clients, text) ? HostResult.Ok : HostResult.BadText;
     }
+
+    /// <summary>
+    /// Sends a private operator message (<paramref name="text"/>) to the seated client(s) matching <paramref name="identity"/> (RCON
+    /// <c>tell</c>/<c>whisper</c>), on the tick thread. Busy before the first frame; bad text for none or too long; no such player when offline.
+    /// </summary>
+    public HostResult Tell(string identity, string text)
+    {
+        if (_world is null) return HostResult.Busy;
+
+        return _chat.Tell(_clients, identity, text);
+    }
+
+    /// <summary>
+    /// Tells the hosted game's player alone <paramref name="text"/> in the chat, as the server (what a server has to say of itself: its public
+    /// listing), on the tick thread. False while no host is seated to read it.
+    /// </summary>
+    public bool TellHost(string text) => _chat.TellHost(_clients, text);
+
+    /// <summary>
+    /// Runs an operator RCON <c>channels</c> command against this hub's custom chat channels on the tick thread.
+    /// </summary>
+    public string ChatChannelsRcon(string args) => _chatChannels.ExecuteRcon(_clients, args);
 
     /// <summary>
     /// The players' list the host and the admins are shown (empty before the first frame).
@@ -266,6 +325,11 @@ public sealed class ReplicationHub : IDisposable
     /// The bans in force, the newest first.
     /// </summary>
     public IReadOnlyList<HostBan> Bans => _moderation.Bans();
+
+    /// <summary>
+    /// Every warning, the newest first.
+    /// </summary>
+    public IReadOnlyList<HostWarning> Warnings => _moderation.Warnings();
 
     /// <summary>
     /// Whether the identity <paramref name="playerId"/> is muted in the chat.
@@ -298,6 +362,8 @@ public sealed class ReplicationHub : IDisposable
         new(client.Seat?.Id ?? -1, client.PlayerId, client.Connection.Remote, client.BytesPerSecond, client.Connection.QueuedBytes, client.Resyncs)
         {
             Stride = client.Pacer.Stride,
+            PingMs = client.PingMs,
+            Loss = UdpConnection.Of(client.Connection)?.PacketLoss ?? -1,
         };
 
     #endregion

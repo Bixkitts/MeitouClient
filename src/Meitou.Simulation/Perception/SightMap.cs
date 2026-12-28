@@ -1,6 +1,9 @@
 using System.Numerics;
+using Meitou.Data.Gameplay;
+using Meitou.Data.Gameplay.Bodies;
 using Meitou.Data.World;
 using Meitou.Simulation.Aggro;
+using Meitou.Simulation.Bodies;
 using Meitou.Simulation.Movement;
 using Meitou.Simulation.Population;
 
@@ -21,6 +24,11 @@ public interface ISightSource
     /// </summary>
     IReadOnlyList<WorldLight> Lights(TownBuilding building);
     /// <summary>
+    /// Works out <see cref="Room"/> and <see cref="Lights"/> of a building about to be added, which its adding then finds made. Called on the build
+    /// thread; does nothing by default.
+    /// </summary>
+    void Prepare(TownBuilding building) { }
+    /// <summary>
     /// A completed player building's lights (placed as the renderer lights them; none by default).
     /// </summary>
     IReadOnlyList<WorldLight> SiteLights(Construction.BuildSite site) => [];
@@ -32,6 +40,10 @@ public interface ISightSource
     /// BUILDING <paramref name="record"/>'s <c>enforce ceiling</c>, as <see cref="EnforcesCeiling(TownBuilding)"/> (false by default).
     /// </summary>
     bool EnforcesCeiling(string record) => false;
+    /// <summary>
+    /// BUILDING <paramref name="record"/>'s <c>cavernous</c>: too large inside for the weapons' indoors modifier (false by default).
+    /// </summary>
+    bool IsCavernous(string record) => false;
     /// <summary>
     /// BUILDING <c>ceiling placement</c>: the building hangs from a ceiling (false by default).
     /// </summary>
@@ -68,6 +80,16 @@ public interface ISightSource
     GroundHit? TopAt(string record, string id, System.Numerics.Vector3 position, System.Numerics.Quaternion rotation, bool destroyed,
         System.Numerics.Vector2 at) =>
         TopAt(record, id, position, rotation, destroyed, at, float.PositiveInfinity);
+    /// <summary>
+    /// The X/Z box outside which <see cref="TopAt(TownBuilding, bool, System.Numerics.Vector2, float)"/> meets nothing of the building; null when it is
+    /// not known (and by default).
+    /// </summary>
+    (System.Numerics.Vector2 Min, System.Numerics.Vector2 Max)? TopBox(TownBuilding building, bool destroyed) => null;
+    /// <summary>
+    /// As <see cref="TopBox(TownBuilding, bool)"/> for any placed BUILDING <paramref name="record"/>; null by default.
+    /// </summary>
+    (System.Numerics.Vector2 Min, System.Numerics.Vector2 Max)? TopBox(string record, string id, System.Numerics.Vector3 position,
+        System.Numerics.Quaternion rotation, bool destroyed) => null;
     /// <summary>
     /// The radius of the building's bounding box, as it stands or as a ruin (<see cref="BuildingShape.BoundsRadius"/>); 0 by default.
     /// </summary>
@@ -126,9 +148,9 @@ public sealed class SightMap
     const float Cell = 500;
 
     /// <summary>
-    /// A building's indoor volume, its key and whether it enforces its ceiling.
+    /// A building's indoor volume, its key, whether it enforces its ceiling and whether it is <c>cavernous</c>.
     /// </summary>
-    readonly record struct Room(string Key, InteriorVolume Volume, bool EnforcesCeiling);
+    readonly record struct Room(string Key, InteriorVolume Volume, bool EnforcesCeiling, bool Cavernous);
     /// <summary>
     /// A lamp, the room it lights (-1: outdoors or not an interior lamp), its floor there, whether the <c>interiorlamps</c> switch lights it at
     /// any daylight (a town building's interior lamp, as the renderer draws those; a player lamp keeps its own rule, as drawn), whether it has
@@ -141,6 +163,17 @@ public sealed class SightMap
     /// in the cells now.
     /// </summary>
     readonly record struct SiteRoom(int Room, string Record, Vector3 Position, Quaternion Rotation, bool Live);
+
+    /// <summary>
+    /// A player building's lights, and what they were made from: its record, place and whether it stands indoors.
+    /// </summary>
+    readonly record struct SiteLightsRead(string Record, Vector3 Position, Quaternion Rotation, bool Indoors, IReadOnlyList<WorldLight> Lights);
+
+    /// <summary>
+    /// The player buildings' lights as last read, by site id: placing one building changes no other's, and reading thousands takes tens of
+    /// milliseconds.
+    /// </summary>
+    Dictionary<string, SiteLightsRead> _siteLights = new(StringComparer.Ordinal);
 
     /// <summary>
     /// The keys of the buildings added.
@@ -180,7 +213,7 @@ public sealed class SightMap
     /// </summary>
     readonly List<Lamp> _siteLamps = [];
     /// <summary>
-    /// Each completed player building with its lights, read when the building registry changed; a change of rooms alone reuses them.
+    /// Each completed player building that has a lamp, with its lights, read when the building registry changed; a change of rooms alone reuses them.
     /// </summary>
     readonly List<(Construction.BuildSite Site, IReadOnlyList<WorldLight> Lights)> _siteSources = [];
     /// <summary>
@@ -251,7 +284,7 @@ public sealed class SightMap
         if (source.Room(building) is { } volume)
         {
             room = _rooms.Count;
-            _rooms.Add(new Room(building.Key, volume, source.EnforcesCeiling(building)));
+            _rooms.Add(new Room(building.Key, volume, source.EnforcesCeiling(building), source.IsCavernous(building.BuildingId)));
             _roomOf[building.Key] = room;
             RoomCells(room, add: true);
             _roomsRevision++;
@@ -259,7 +292,7 @@ public sealed class SightMap
         var own = new List<int>();
         foreach (var l in source.Lights(building))
         {
-            if (!(l.Intensity > 0) || !(l.Radius > 0)) continue;
+            if (!Lights(l)) continue;
             own.Add(_lamps.Count);
             _lamps.Add(new Lamp(l, l.Interior ? room : -1, LampFloor(l, l.Interior ? room : -1), l.Interior, Clocked(source, l)));
             LampCells(_lamps.Count - 1, add: true);
@@ -380,24 +413,74 @@ public sealed class SightMap
     }
 
     /// <summary>
-    /// Works out every character's place and light from the last tick's positions (the schedule phase, serial).
+    /// The slots one job of <see cref="Update"/>'s two passes takes.
+    /// </summary>
+    const int Block = 512;
+    /// <summary>
+    /// The world <see cref="Update"/>'s jobs read.
+    /// </summary>
+    World? _world;
+    /// <summary>
+    /// The place pass over one block, made once (<see cref="PlaceBlock"/>).
+    /// </summary>
+    Action<int>? _placeBlock;
+    /// <summary>
+    /// The light pass over one block, made once (<see cref="LightBlock"/>).
+    /// </summary>
+    Action<int>? _lightBlock;
+    /// <summary>
+    /// The brightest light each job of the light pass found.
+    /// </summary>
+    float[] _brightestOf = [];
+    /// <summary>
+    /// The rooms holding a lit carried light whose owner's floor is not worked out yet (<see cref="ResolveCarriedFloors"/>).
+    /// </summary>
+    readonly HashSet<int> _lanternRooms = [];
+
+    /// <summary>
+    /// Works out every character's place and light from the last tick's positions (the schedule phase). The places and the lights are each a
+    /// pass over the slots, a block a job on the workers: a slot's place and light are written by its own job only and read what no job writes.
+    /// What one character takes from another runs serially in between: a carried body's place (<see cref="PlaceCarried"/>) and the floors of
+    /// the carried lights' owners (<see cref="ResolveCarriedFloors"/>).
     /// </summary>
     public void Update(World world)
     {
         Daylight = WorldLights.DaylightFactor((float)(world.GameHours % 24), world.Settings.Sunrise, world.Settings.Sunset);
         _machines = world.Machines;
+        _world = world;
+        _relations = world.SystemOf<AggroSystem>()?.Relations;
+        _count = world.Characters.HighWater;
+        if (_place.Length < _count) Grow();
+
+        int jobs = (_count + Block - 1) / Block;
+        world.ParallelFor(jobs, World.ParallelFromJobs, _placeBlock ??= PlaceBlock);
+        PlaceCarried(world);
+        RefreshSites(world);
+        CollectCarriedLights(world);
+        ResolveCarriedFloors(world);
+        SampleLights(world, jobs);
+    }
+
+    /// <summary>
+    /// The place pass over the slots of block <paramref name="job"/>: the far cadence's skipped characters keep their last place, posture and
+    /// facing.
+    /// </summary>
+    void PlaceBlock(int job)
+    {
+        var world = _world!;
+        for (int s = job * Block, end = Math.Min(s + Block, _count); s < end; s++)
+            if (world.Steps(s)) Place(world, s);
+    }
+
+    /// <summary>
+    /// A carried body is where its carrier is (the original's location of a carried character is its carrier's).
+    /// </summary>
+    void PlaceCarried(World world)
+    {
         var table = world.Characters;
         var prev = table.Previous;
-        _count = table.HighWater;
-        if (_place.Length < _count) Grow();
-        for (int s = 0; s < _count; s++)
-        {
-            if (!world.Steps(s)) continue;   // the far cadence: a skipped character keeps its last place, posture and facing
-            Place(world, s);
-        }
 
-        // A carried body is where its carrier is (the original's location of a carried character is its carrier's).
-        for (int s = 0; s < _count; s++)
+        foreach (int s in table.Slots(ColdColumn.Carried))
         {
             if (prev[s].Alive && table.Cold(s) is { CarriedBy.IsNone: false } c && table.TryResolveNext(c.CarriedBy, out int carrier)
                 && carrier < _count)
@@ -406,15 +489,77 @@ public sealed class SightMap
                 _probed[s] = default;
             }
         }
-        RefreshSites(world);
-        CollectCarriedLights(world);
-        _brightest = 0;
-        for (int s = 0; s < _count; s++)
+    }
+
+    /// <summary>
+    /// Works out, before the light pass, each floor the pass would ask of another character: a character lit indoors compares its floor with the
+    /// floor of every carried light's owner in its room (<see cref="LightOf"/>), and an owner's floor not known yet is worked out by whoever
+    /// asks first, from the light's position, or from its own feet when it asks itself. Taken here in slot order, the first asker of each room
+    /// sets its own floor and then its room's owners', as the pass in slot order did; the jobs then only read them.
+    /// </summary>
+    void ResolveCarriedFloors(World world)
+    {
+        if (_carried.Count == 0 || Daylight > LitDaylight) return;
+
+        _lanternRooms.Clear();
+        foreach (var (owner, _, _) in _carried)
+            if (Inside(owner) && _floorOf[owner] == UnsetFloor) _lanternRooms.Add(_place[owner]);
+
+        var table = world.Characters;
+        var alive = table.PreviousAlive;
+        for (int s = 0; s < _count && _lanternRooms.Count > 0; s++)
         {
-            _light[s] = prev[s].Alive ? SampleLight(s, prev[s].Position, table.Cold(s) is { IsPlayer: true }) : 1;
-            if (prev[s].Alive) _brightest = MathF.Max(_brightest, _light[s]);
+            if (alive[s] == 0 || !_wanted[s] || !Inside(s) || !_lanternRooms.Contains(_place[s])) continue;
+            if (!table.Has(ColdColumn.Player, s) && Daylight >= NpcDaylight) continue;
+
+            FloorOf(s, PreviousAt(table, s));
+            foreach (var (owner, _, at) in _carried)
+                if (Inside(owner) && _place[owner] == _place[s]) FloorOf(owner, at);
+
+            _lanternRooms.Remove(_place[s]);
         }
     }
+
+    /// <summary>
+    /// The light pass on the workers, then the brightest light of a living character.
+    /// </summary>
+    void SampleLights(World world, int jobs)
+    {
+        if (_brightestOf.Length < jobs) _brightestOf = new float[jobs];
+
+        world.ParallelFor(jobs, World.ParallelFromJobs, _lightBlock ??= LightBlock);
+        _brightest = 0;
+        for (int job = 0; job < jobs; job++) _brightest = MathF.Max(_brightest, _brightestOf[job]);
+    }
+
+    /// <summary>
+    /// The light pass over the slots of block <paramref name="job"/>: each living character's light, 1 for an empty slot.
+    /// </summary>
+    void LightBlock(int job)
+    {
+        var table = _world!.Characters;
+        var alive = table.PreviousAlive;
+        float brightest = 0;
+
+        for (int s = job * Block, end = Math.Min(s + Block, _count); s < end; s++)
+        {
+            if (alive[s] == 0)
+            {
+                _light[s] = 1;
+                continue;
+            }
+
+            _light[s] = SampleLight(table, s);
+            brightest = MathF.Max(brightest, _light[s]);
+        }
+
+        _brightestOf[job] = brightest;
+    }
+
+    /// <summary>
+    /// The last tick's position of the character in <paramref name="slot"/>, from the table's columns.
+    /// </summary>
+    static Vector3 PreviousAt(CharacterTable table, int slot) => new(table.PreviousX[slot], table.PreviousY[slot], table.PreviousZ[slot]);
 
     /// <summary>
     /// Grows the per-character arrays to hold <see cref="_count"/> characters (at least doubling them); new places are -1.
@@ -433,7 +578,12 @@ public sealed class SightMap
         Array.Resize(ref _probed, size);
         Array.Resize(ref _low, size);
         Array.Resize(ref _player, size);
+        Array.Resize(ref _side, size);
+        Array.Resize(ref _contested, size);
+        Array.Resize(ref _perception, size);
         Array.Resize(ref _facing, size);
+        Array.Resize(ref _facingSin, size);
+        Array.Resize(ref _facingCos, size);
     }
 
     /// <summary>
@@ -444,17 +594,22 @@ public sealed class SightMap
     {
         var table = world.Characters;
         var prev = table.Previous;
+        bool alive = prev[s].Alive;
+        var c = alive ? table.Cold(s) : null;
         _place[s] = -1;
-        _low[s] = prev[s].Alive && table.Cold(s)?.Medical is { Prone: true };
-        _player[s] = prev[s].Alive && table.Cold(s) is { IsPlayer: true };
-        _facing[s] = table.Cold(s)?.Animation is { HasDrawYaw: true } drawn ? drawn.DrawYaw : prev[s].Yaw;
-        if (!prev[s].Alive || _rooms.Count == 0)
+        _low[s] = c?.Medical is { Prone: true };
+        _player[s] = c is { IsPlayer: true };
+        Contest(world, s, c);
+        float yaw = c?.Animation is { HasDrawYaw: true } drawn ? drawn.DrawYaw : prev[s].Yaw;
+        _facing[s] = yaw;
+        _facingSin[s] = StrictMathF.Sin(yaw);
+        _facingCos[s] = StrictMathF.Cos(yaw);
+        if (!alive || _rooms.Count == 0)
         {
             _onTop[s] = false;
             _probed[s] = default;
             return;
         }
-        var c = table.Cold(s);
         var at = prev[s].Position;
         if (c?.InWhat is { } held && world.Fixtures.Find(held) is { } fixture)
         {
@@ -533,12 +688,13 @@ public sealed class SightMap
         var table = world.Characters;
         var prev = table.Previous;
         _carried.Clear();
-        for (int s = 0; s < _count; s++)
+        foreach (int s in table.Slots(ColdColumn.CarriedLight))
         {
+            if (s >= _count) break;
             if (!prev[s].Alive || table.Cold(s)?.Appearance is not { Lights.Count: > 0 } look) continue;
             foreach (var cl in look.Lights)
             {
-                if (cl.Light.Intensity > 0 && cl.Light.Radius > 0 && WorldLights.IsLit(cl.Light, Daylight))
+                if (Lights(cl.Light) && WorldLights.IsLit(cl.Light, Daylight))
                     _carried.Add((s, cl.Light, prev[s].Position + new Vector3(0, cl.Light.Position.Y, 0)));
             }
         }
@@ -556,11 +712,15 @@ public sealed class SightMap
     /// or the daylight is at or below the threshold is the request cleared and the light sampled in full (lamps, ray, indoor flag;
     /// <see cref="LightOf"/>). So a first test after a quiet period reads bare daylight.
     /// </summary>
-    float SampleLight(int slot, Vector3 at, bool player)
+    float SampleLight(CharacterTable table, int slot)
     {
-        if (!_wanted[slot] || !player && Daylight >= NpcDaylight) return Daylight;
+        if (!_wanted[slot]) return Daylight;
+
+        bool player = table.Has(ColdColumn.Player, slot);
+        if (!player && Daylight >= NpcDaylight) return Daylight;
+
         _wanted[slot] = false;
-        return LightOf(slot, at, player);
+        return LightOf(slot, PreviousAt(table, slot), player);
     }
 
     /// <summary>
@@ -593,9 +753,34 @@ public sealed class SightMap
     /// </summary>
     bool[] _player = [];
     /// <summary>
+    /// Each character's human faction at the last update (<see cref="Meitou.Simulation.Player.PlayerRoster.OfCharacter"/>), null for any other.
+    /// </summary>
+    Meitou.Simulation.Player.PlayerFaction?[] _side = [];
+    /// <summary>
+    /// Each character a code mod marked as a contested sneaker at the last update (<see cref="CharacterCold.ContestedSneak"/>).
+    /// </summary>
+    bool[] _contested = [];
+    /// <summary>
+    /// Each player character's perception at the last update as a share of 100, the crossbows' term (<see cref="StatGetter"/>: the worn gear's
+    /// bonus, the light and the body), clamped to [0, 1]; 0 for any other.
+    /// </summary>
+    float[] _perception = [];
+    /// <summary>
+    /// The relations <see cref="Contests"/> reads for treaties and coalitions between human factions (the aggro system's), null without them.
+    /// </summary>
+    FactionRelations? _relations;
+    /// <summary>
     /// Each character's sight-cone forward: its drawn facing (<see cref="CharacterAnimation.DrawYaw"/>), else its facing.
     /// </summary>
     float[] _facing = [];
+    /// <summary>
+    /// Precomputed <see cref="StrictMathF.Sin"/> of <see cref="_facing"/> so <see cref="Sees"/> avoids recomputing trig per target.
+    /// </summary>
+    float[] _facingSin = [];
+    /// <summary>
+    /// Precomputed <see cref="StrictMathF.Cos"/> of <see cref="_facing"/> so <see cref="Sees"/> avoids recomputing trig per target.
+    /// </summary>
+    float[] _facingCos = [];
     /// <summary>
     /// Sentinel in <see cref="_floorOf"/> meaning a character's floor has not been worked out yet at its current probe.
     /// </summary>
@@ -629,6 +814,11 @@ public sealed class SightMap
     /// character's.
     /// </summary>
     public int PlaceAt(Vector3 at) => RoomAt(at);
+
+    /// <summary>
+    /// Whether <paramref name="at"/> lies in a room of a building with a real interior (not <see cref="InteriorVolume.BlankInterior"/>).
+    /// </summary>
+    public bool InsideRealInterior(Vector3 at) => RoomAt(at) is var r and >= 0 && !_rooms[r].Volume.BlankInterior;
 
     /// <summary>
     /// The place (<see cref="PlaceOf"/>) a character standing at <paramref name="at"/> gets, worked out afresh: the room holding it unless it is on
@@ -683,8 +873,17 @@ public sealed class SightMap
         bool inside = Inside(slot);
         int floor = 0;
         if (inside && (floor = _floorOf[slot]) == UnsetFloor) floor = _floorOf[slot] = _rooms[_place[slot]].Volume.FloorAt(at);
-        foreach (int k in lamped ? list! : []) sum += Gain(_lamps[k], slot, at, inside, floor);
-        foreach (int k in sited ? siteList! : []) sum += Gain(_siteLamps[k], slot, at, inside, floor);
+
+        if (list is not null)
+        {
+            foreach (int k in list) sum += Gain(_lamps[k], slot, at, inside, floor);
+        }
+
+        if (siteList is not null)
+        {
+            foreach (int k in siteList) sum += Gain(_siteLamps[k], slot, at, inside, floor);
+        }
+
         foreach (var (owner, l, p) in _carried)
         {
             // Counted with the same indoor and floor rules as a building's light: the owner's place and floor stand in for the light's.
@@ -786,22 +985,44 @@ public sealed class SightMap
     }
 
     /// <summary>
-    /// Each standing player building's lights, and its room in the cells; the rooms of those no longer standing out of them.
+    /// Each standing player building's lights, and its room in the cells; the rooms of those no longer standing out of them. Only a building with a
+    /// lamp that lights is kept for <see cref="PlaceSiteLamps"/>: most have none, and finding a building's room is a search.
     /// </summary>
     void ReadSites(World world)
     {
-        var standing = new HashSet<string>(StringComparer.Ordinal);
+        var lights = new Dictionary<string, SiteLightsRead>(_siteLights.Count, StringComparer.Ordinal);
         _siteSources.Clear();
         foreach (var site in world.Buildings.All)
         {
             if (!site.Complete || site.Destroyed || site.LevelPlacement is not null) continue;
-            _siteSources.Add((site, _source!.SiteLights(site)));
-            standing.Add(site.Id);
+            var read = lights[site.Id] = LightsOf(site);
+            if (read.Lights.Any(Lights)) _siteSources.Add((site, read.Lights));
             ShowSiteRoom(site);
         }
 
-        var gone = _siteRooms.Where(e => e.Value.Live && !standing.Contains(e.Key)).ToList();
+        _siteLights = lights;
+        var gone = _siteRooms.Where(e => e.Value.Live && !lights.ContainsKey(e.Key)).ToList();
         foreach (var (id, room) in gone) SiteRoomCells(id, room, live: false);
+    }
+
+    /// <summary>
+    /// Whether <paramref name="light"/> lights anything: it has a power and a radius.
+    /// </summary>
+    static bool Lights(WorldLight light) => light.Intensity > 0 && light.Radius > 0;
+
+    /// <summary>
+    /// The lights of <paramref name="site"/>: those read before when it still is what they were read from.
+    /// </summary>
+    SiteLightsRead LightsOf(Construction.BuildSite site)
+    {
+        bool indoors = site.Parent is not null && !site.Outside;
+        if (_siteLights.TryGetValue(site.Id, out var had)
+            && (had.Record, had.Position, had.Rotation, had.Indoors) == (site.Record, site.Position, site.Rotation, indoors))
+        {
+            return had;
+        }
+
+        return new SiteLightsRead(site.Record, site.Position, site.Rotation, indoors, _source!.SiteLights(site));
     }
 
     /// <summary>
@@ -820,7 +1041,7 @@ public sealed class SightMap
         int room = -1;
         if (_source!.SiteRoom(site) is { } volume)
         {
-            var next = new Room(site.Id, volume, _source.EnforcesCeiling(site.Record));
+            var next = new Room(site.Id, volume, _source.EnforcesCeiling(site.Record), _source.IsCavernous(site.Record));
             if (known && had.Room >= 0)
             {
                 room = had.Room;
@@ -862,7 +1083,7 @@ public sealed class SightMap
             int room = RoomOfLamp(site);
             foreach (var placed in lights)
             {
-                if (!(placed.Intensity > 0) || !(placed.Radius > 0)) continue;
+                if (!Lights(placed)) continue;
                 var l = room >= 0 ? placed with { Interior = true, Floor = site.Floor } : placed;
                 int lamp = _siteLamps.Count;
                 _siteLamps.Add(new Lamp(l, room, l.Floor, false, Clocked(_source!, l), site.Id));
@@ -874,10 +1095,12 @@ public sealed class SightMap
     }
 
     /// <summary>
-    /// The room key for <paramref name="site"/>'s parent: a town building's full key or a player building's site id.
+    /// The room key for <paramref name="site"/>'s parent (<see cref="Construction.TownLookup.HostKeyOf"/>): a town building's full key or a player
+    /// building's site id. The house can be of the zone beside the site's own (#4175: furniture in a house on a zone border).
     /// </summary>
     string ParentKey(Construction.BuildSite site, string parent) =>
-        parent.Contains(':') || _siteRooms.ContainsKey(parent) ? parent : BuildingKey.Of(site.Zone, parent);
+        _world is { } world ? Construction.TownLookup.HostKeyOf(world, site, parent)
+        : parent.Contains(':') || _siteRooms.ContainsKey(parent) ? parent : BuildingKey.Of(site.Zone, parent);
 
     /// <summary>
     /// The room of <paramref name="parent"/>, a building <paramref name="site"/> stands in or on, by its key (<see cref="ParentKey"/>); -1 when
@@ -910,6 +1133,12 @@ public sealed class SightMap
     /// In a building's indoor volume with something over it: the original's indoor sight and indoor lights.
     /// </summary>
     public bool Inside(int slot) => Known(slot) && _place[slot] >= 0 && !_onTop[slot];
+
+    /// <summary>
+    /// <see cref="Inside"/> a building that is not <c>cavernous</c>: where a weapon's <c>indoors mod</c> counts (<c>FUN_140334250</c>;
+    /// docs/game/combat.md "Indoors").
+    /// </summary>
+    public bool InCloseQuarters(int slot) => Inside(slot) && !_rooms[_place[slot]].Cavernous;
 
     /// <summary>
     /// In no building at all, neither inside nor on top (the original's location type 0xb, outdoors).
@@ -978,10 +1207,23 @@ public sealed class SightMap
     /// </summary>
     public bool InRoomOfSite(Construction.BuildSite site, int place)
     {
-        if (!Construction.SiteReach.InBuilding(site)) return place < 0 || place == PlaceAt(site.Position);
+        bool inside = Construction.SiteReach.InBuilding(site);
+        return InRoom(inside, inside ? RoomOfSite(site) : PlaceAt(site.Position), place);
+    }
 
-        int room = RoomOfSite(site);
-        return room < 0 || place == room;
+    /// <summary>
+    /// The rule of <see cref="InRoomOfSite(Construction.BuildSite, int)"/> for a site in the place <paramref name="own"/>, in a building or not.
+    /// </summary>
+    static bool InRoom(bool inside, int own, int place) => place == own || (inside ? own : place) < 0;
+
+    /// <summary>
+    /// <see cref="InRoomOfSite(Construction.BuildSite, int)"/> for a search over many spots: the site's room is looked up once, not per spot.
+    /// </summary>
+    internal Func<Vector3, bool> InRoomOfSite(Construction.BuildSite site)
+    {
+        bool inside = Construction.SiteReach.InBuilding(site);
+        int own = inside ? RoomOfSite(site) : PlaceAt(site.Position);
+        return inside && own < 0 ? static _ => true : spot => InRoom(inside, own, PlaceAt(spot));
     }
 
     /// <summary>
@@ -1122,27 +1364,69 @@ public sealed class SightMap
     /// The whole sight test of a looker at <paramref name="eye"/>, its cone along its drawn facing as the schedule phase found it (FUN_140852f70
     /// reads the drawn node), on the character in <paramref name="target"/> at <paramref name="at"/>: the view factor
     /// (<see cref="AggroSystem.Visibility"/>, or <see cref="AggroSystem.SneakVisibility"/> with the target's <paramref name="stealth"/> when it
-    /// sneaks) within <see cref="Range"/>. A looker of the player's faction has no cone (<see cref="AllRound"/>).
+    /// sneaks) within <see cref="Range"/>. A looker of the player's faction has no cone (<see cref="AllRound"/>), except on a sneaker it
+    /// contests (<see cref="Contests"/>), which it sees as an NPC does, with the sneaker's stealth less its perception (<see cref="SneakStealth"/>).
     /// </summary>
     public float Sees(int looker, int target, Vector3 eye, Vector3 at, float outdoor, float stealth = -1)
     {
-        if (Known(looker) && _player[looker]) return AllRound(looker, target, eye, at, outdoor);
+        if (Known(looker) && _player[looker] && !(stealth >= 0 && Contests(looker, target)))
+            return AllRound(looker, target, eye, at, outdoor);
+        stealth = SneakStealth(looker, target, stealth);
         float range = Range(looker, target, outdoor);
         if (!(range > 0)) return 0;
         // A target crawling or staying low is half as visible (FUN_140852f70: ground posture x0.5, before the sneaking factors).
         float posture = (uint)target < (uint)_count && _low[target] ? 0.5f : 1;
-        // a looker made this tick has no facing captured yet: yaw 0 until the next schedule phase
-        float yaw = (uint)looker < (uint)_count ? _facing[looker] : 0;
+        // a looker made this tick has no facing captured yet: yaw 0 (sin=0, cos=1) until the next schedule phase
+        float sinYaw = (uint)looker < (uint)_count ? _facingSin[looker] : 0;
+        float cosYaw = (uint)looker < (uint)_count ? _facingCos[looker] : 1;
         return stealth >= 0
-            ? AggroSystem.SneakVisibility(eye, yaw, at, range, stealth, posture)
-            : AggroSystem.Visibility(eye, yaw, at, range, posture);
+            ? AggroSystem.SneakVisibility(eye, sinYaw, cosYaw, at, range, stealth, posture)
+            : AggroSystem.Visibility(eye, sinYaw, cosYaw, at, range, posture);
+    }
+
+    /// <summary>
+    /// Whether the player's character in <paramref name="looker"/> spots the sneaker in <paramref name="target"/> as an NPC spots the player's
+    /// (<b>Engine</b>, docs/game/perception.md "Contested sneaking"): the target is of a human faction off the looker's side (multiplayer), or a
+    /// code mod marked it (<see cref="CharacterCold.ContestedSneak"/>), and is not of the looker's side (<see cref="AggroSystem.SameSide"/>: the
+    /// same human faction, or allied by treaty or coalition). A mark is not weighed against NPC relations: the mod chose it. An NPC looker never
+    /// contests: it has the cone anyway.
+    /// </summary>
+    public bool Contests(int looker, int target)
+    {
+        if (!Known(looker) || !_player[looker] || !Known(target)) return false;
+
+        var a = _side[looker];
+        var b = _side[target];
+        bool sameSide = _relations is not null ? AggroSystem.SameSide(_relations, a, b) : a is not null && a == b;
+        if (sameSide) return false;
+
+        return _contested[target] || b is not null;
+    }
+
+    /// <summary>
+    /// The stealth term the looker tests the sneaker in <paramref name="target"/> with (<see cref="Meitou.Simulation.Player.Orders.Stealth"/>,
+    /// 0 to 1): for a sneaker it contests (<see cref="Contests"/>) the term less the looker's perception share, at least 0; else
+    /// <paramref name="stealth"/> as given (-1: not sneaking). Both the view test and the spot meter's time read it.
+    /// </summary>
+    public float SneakStealth(int looker, int target, float stealth) =>
+        stealth >= 0 && Contests(looker, target) ? MathF.Max(0, stealth - _perception[looker]) : stealth;
+
+    /// <summary>
+    /// Character <paramref name="s"/>'s side, mod mark and perception for <see cref="Contests"/> (place pass; its own slot only).
+    /// </summary>
+    void Contest(World world, int s, CharacterCold? c)
+    {
+        bool player = c is { IsPlayer: true };
+        _side[s] = player ? world.Players.OfCharacter(c) : null;
+        _contested[s] = c is { ContestedSneak: true };
+        _perception[s] = player ? Math.Clamp(StatGetter.Get(c!, StatsEnumerated.Perception, unmodified: false) * 0.01f, 0, 1) : 0;
     }
 
     /// <summary>
     /// The places rule of the sight test (<c>FUN_140857b10</c>): looker and target share a place (outdoors, or one building), or either stands on
     /// top.
     /// </summary>
-    bool SharePlace(int looker, int target)
+    internal bool SharePlace(int looker, int target)
     {
         int lp = Known(looker) ? _place[looker] : -1, tp = Known(target) ? _place[target] : -1;
         bool lTop = Known(looker) && _onTop[looker], tTop = Known(target) && _onTop[target];

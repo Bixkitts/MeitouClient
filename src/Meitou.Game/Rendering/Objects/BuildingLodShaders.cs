@@ -83,17 +83,23 @@ static class BuildingLodShaders
     }
 
     /// <summary>
-    /// The shared mesh fragment shader with the instances' dither, tint, scaffold, cut, studio, wet world, game lighting and ghost tint.
+    /// The shared mesh fragment shader with the instances' dither, tint, scaffold, cut, optional studio (<paramref name="worldOnly"/> false),
+    /// wet world, game lighting and ghost tint.
     /// </summary>
     /// <param name="solid">The variant for fully visible instances of a material without a cut-out: no <c>discard</c> anywhere, so the GPU
     /// tests depth before the fragment shader runs (a shader that may discard gets its depth test late). The same maths otherwise.</param>
     /// <param name="blended">The variant of the see-through items' blended pass (<see cref="OpacityDither"/>): premultiplied by the opacity, not
     /// dithered, and the glass bottles' glass (<see cref="WithGlass"/>).</param>
-    public static string Fragment(bool solid = false, bool blended = false)
+    /// <param name="worldOnly">When true (world objects, bands, blended glass), omits the character editor's studio shadow/sky and stage lighting
+    /// (<c>OBJ_WORLD_ONLY</c>); false keeps them for <see cref="StageFragmentNative"/>.</param>
+    public static string Fragment(bool solid = false, bool blended = false, bool worldOnly = true)
     {
         string f = Shaders.MeshFragment;
         f = WithInstanceInputs(f);
-        f = WithStudio(f);
+        if (PbrMaterialMode.AnyObjectPbr)
+            f = f.Insert(f.IndexOf('\n') + 1, "#define OBJ_PBR_MASKS\n");
+        if (worldOnly) f = f.Insert(f.IndexOf('\n') + 1, "#define OBJ_WORLD_ONLY\n");
+        else f = WithStudio(f);
         f = WithDitherAndCut(f, solid, blended);
         f = WithWetWorld(f);
         f = WithGameLighting(f);
@@ -321,7 +327,9 @@ static class BuildingLodShaders
             albedo = wetSurface.rgb;
             float dryGloss = glossLit;
             glossLit = wetSurface.a;
+            #ifndef NO_WET_WORLD
             if (uWetWorld > 0.5 && uFogDistance > 0.0 && (uSurface & 2u) == 0u) wetObject(vWetPos, max(length(dFdx(vWetPos)), length(dFdy(vWetPos))), dryGloss, uWeatherWet.x, uWeatherWet.y, normalize(uLightDir), n, albedo, glossLit);
+            #endif
             """);
 
         return f;
@@ -333,9 +341,15 @@ static class BuildingLodShaders
     static string WithGameLighting(string f)
     {
         // The viewer's plain lighting is overwritten by the game sky's lighting: compute it only where it is used (the same values).
-        f = Literal(f, "uniform sampler2D uNormal;\n", "uniform sampler2D uNormal;\nuniform sampler2D uMetal;\nuniform uint uMetalMap;\n");
+        f = Literal(f, "uniform sampler2D uNormal;\n",
+            "uniform sampler2D uNormal;\nuniform sampler2D uMetal;\nuniform uint uMetalMap;\n"
+            + "#ifdef OBJ_PBR_MASKS\nuniform sampler2D uMetal2;\nuniform uint uMetalMap2;\nuniform sampler2D uEmissiveTex;\n"
+            + "uniform uint uEmissiveMap;\nuniform uint uPbrMode;\nuniform bool uOpenGlNormals;\nuniform float uEmissiveMult;\n#endif\n");
+        f = Literal(f, "vec3 tn = decodeNormal(nm);",
+            "vec3 tn = decodeNormal(nm);\n                #ifdef OBJ_PBR_MASKS\n                if (uOpenGlNormals) tn.y = -tn.y;\n                #endif");
         f = Literal(f, "if (uFogDistance > 0.0 && uAtmoParams.x > 0.5) colour = kenshiLight(albedo, n, v, glossLit, vWorld);\n", "");
-        // Compute room membership before the weather block so terrain-object blend never creeps onto opened interior floors.
+        // Compute room membership and unpack PBR masks (including ORM/RMA roughness) before the weather block so dust, wetness and terrain-object
+        // blend see true surface roughness and triplanar map features sample via world-space projection.
         f = Literal(f, "float glossLit = gloss * uSpecular;", """
             giInterior = mod(floor(vInterior), 2.0) > 0.5;
             // A wall of the shell of a building whose inside is viewed (the instance's half, WorldObjectRenderer.Emit) that does not face the
@@ -357,6 +371,36 @@ static class BuildingLodShaders
                 atmoStreet = shellFace.y > 0.5 && shell < 0.6 || (abs(shellFace.y) <= 0.5 && dot(shellFace.xz, vToAxis) <= 0.3 * length(vToAxis));
             }
             if (atmoStreet) giInterior = false;
+            #ifdef OBJ_PBR_MASKS
+            float pbrMetal = 0.0;
+            float pbrEmissive = 0.0;
+            float pbrAo = 1.0;
+            bool hasMask1 = uMetalMap != 0u;
+            bool hasMask2 = uHasDual && uMetalMap2 != 0u;
+            if (uPbrMode == 0u)
+            {
+                pbrMetal = hasMask1 ? sampleMap(uMetal, uv, geometricNormal).r : 0.0;
+            }
+            else if (hasMask1 || hasMask2)
+            {
+                vec4 pbrDef = uPbrMode == 2u ? vec4(0.0, 0.0, 0.0, 1.0) : (uPbrMode == 3u ? vec4(1.0 - gloss, 0.0, 1.0, 1.0) : vec4(1.0, 1.0 - gloss, 0.0, 1.0));
+                vec4 rawMask = hasMask1 ? sampleMap(uMetal, uv, geometricNormal) : pbrDef;
+                if (uHasDual) rawMask = mix(rawMask, hasMask2 ? sampleMap(uMetal2, uv, geometricNormal) : pbrDef, blend);
+                if (uPbrMode == 2u)
+                {
+                    pbrMetal = rawMask.r;
+                    pbrEmissive = rawMask.g;
+                    pbrAo = rawMask.a;
+                }
+                else
+                {
+                    vec3 orm = uPbrMode == 3u ? rawMask.brg : rawMask.rgb;
+                    pbrAo = orm.r;
+                    gloss = clamp(1.0 - orm.g, 0.0, 1.0);
+                    pbrMetal = orm.b;
+                }
+            }
+            #endif
             float glossLit = gloss * uSpecular;
             """);
         f = Literal(f, """
@@ -372,9 +416,17 @@ static class BuildingLodShaders
             """, """
             vec3 v = normalize(uEye - vWorld);
             vec3 colour;
-            // The game's metalness map (objects.hlsl), then the named metal textures (MetalTextures): what has no colour of its own; rust and paint are saturated.
-            atmoMetalness = uMetalMap != 0u ? texture(uMetal, uv).r : 0.0;
-            if ((uSurface & 32u) != 0u)
+            // The game's metalness map (objects.hlsl), or unified PBR mask (ORM / RMA / MEWA),
+            // then the named metal textures (MetalTextures): what has no colour of its own; rust and paint are saturated.
+            #ifdef OBJ_PBR_MASKS
+            atmoMetalness = pbrMetal;
+            atmoAo = pbrAo;
+            bool runMetalHeuristic = (uSurface & 32u) != 0u && uPbrMode == 0u;
+            #else
+            atmoMetalness = uMetalMap != 0u ? sampleMap(uMetal, uv, geometricNormal).r : 0.0;
+            bool runMetalHeuristic = (uSurface & 32u) != 0u;
+            #endif
+            if (runMetalHeuristic)
             {
                 float top = max(baseAlbedo.r, max(baseAlbedo.g, baseAlbedo.b));
                 float baseLow = min(baseAlbedo.r, min(baseAlbedo.g, baseAlbedo.b));
@@ -392,11 +444,17 @@ static class BuildingLodShaders
                 float diff = max(dot(n, l), 0.0);
                 float hemi = 0.5 + 0.5 * n.y;
                 vec3 ambient = mix(vec3(0.22, 0.20, 0.18), vec3(0.42, 0.45, 0.50), hemi);
+                #ifdef OBJ_PBR_MASKS
+                ambient *= atmoAo;
+                #endif
                 vec3 h = normalize(l + v);
                 float spec = pow(max(dot(n, h), 0.0), 8.0 + 56.0 * gloss) * gloss * uSpecular * 0.5;
                 vec3 sunLight = vec3(1.0, 0.97, 0.92);
                 colour = albedo * (ambient + diff * sunLight) + spec * diff * sunLight;
             }
+            #ifdef OBJ_PBR_MASKS
+            atmoAo = 1.0;
+            #endif
             """);
 
         return f;
@@ -408,9 +466,17 @@ static class BuildingLodShaders
     static string WithEmissiveAndGhost(string f)
     {
         // An EMISSIVE material glows only while its building's lights are on (the instance's spare component carries 2 when they are off,
-        // WorldObjectRenderer.Emit).
-        f = Literal(f, "if (uEmissive) colour += albedo * (1.0 - nm.a) * 3.2;",
-            "if (uEmissive && floor(vInterior) < 1.5) colour += albedo * (1.0 - nm.a) * 3.2;");
+        // WorldObjectRenderer.Emit). Under opt-in PBR mask mode, mask.g drives emissive on every object (modulated by lights-on when EMISSIVE).
+        f = Literal(f, "if (uEmissive) colour += albedo * (1.0 - nm.a) * 3.2;", """
+            #ifdef OBJ_PBR_MASKS
+            bool pbrLitOn = !uEmissive || floor(vInterior) < 1.5;
+            if (uEmissiveMap != 0u && pbrLitOn) colour += sampleMap(uEmissiveTex, uv, geometricNormal).rgb * uEmissiveMult;
+            else if (uPbrMode == 2u) { if (pbrEmissive > 0.0 && pbrLitOn) colour += baseAlbedo * pbrEmissive * uEmissiveMult; }
+            else if (uEmissive && floor(vInterior) < 1.5) colour += albedo * (1.0 - nm.a) * 3.2;
+            #else
+            if (uEmissive && floor(vInterior) < 1.5) colour += albedo * (1.0 - nm.a) * 3.2;
+            #endif
+            """);
 
         // The placement ghost (docs/render-objects.md "Placement ghost"): positive uFlatColour applies the Faithful colour tint; negative x selects
         // Meitou's normal-colour modes (-1 active placing with white highlight sheen, -2 blocked with subtle red rim, -3 settled queued ghost).
@@ -420,9 +486,9 @@ static class BuildingLodShaders
                 vec3 ghostView = normalize(uEye - vWorld);
                 float ghostRim = pow(1.0 - max(dot(n, ghostView), 0.0), 2.1);
                 if (uFlatColour.x > -1.5)
-                    colour = colour * 1.08 + vec3(0.11) + vec3(0.26) * ghostRim;
+                    colour = colour * 1.02 + vec3(0.03) + vec3(0.18) * ghostRim;
                 else if (uFlatColour.x > -2.5)
-                    colour = colour * 0.94 + vec3(0.14, 0.02, 0.01) + vec3(0.32, 0.05, 0.03) * ghostRim;
+                    colour = colour * 0.94 + vec3(0.12, 0.02, 0.01) + vec3(0.28, 0.04, 0.02) * ghostRim;
                 else
                 {
                     float luma = dot(colour, vec3(0.299, 0.587, 0.114));
@@ -472,7 +538,7 @@ static class BuildingLodShaders
             uniform sampler2D uScaffold;
             vec4 scaffoldGrid(vec2 uv)
             {
-                if ((uSurface >> 8u) != 0u) return texture(uScaffold, uv * vScaffoldTiling);
+                if (((uSurface >> 8u) & 0xFFFFu) != 0u) return texture(uScaffold, uv * vScaffoldTiling);
                 float cell = 0.12;
                 bool onGrid = gridLine(vWorld.y * cell) < 0.06 || gridLine((vWorld.x + vWorld.z) * cell) < 0.06 || gridLine((vWorld.x - vWorld.z) * cell) < 0.06;
                 return vec4(0.35, 0.3, 0.25, onGrid ? 1.0 : 0.0);
@@ -587,13 +653,20 @@ static class BuildingLodShaders
         ["uCutPlanes"] = "view.cutPlanes",
         ["uSkinned"] = "false",
         ["uHasHead"] = "false",
-        // The wireframe is bit 64 of the push spare; its member holds the game's metalness map (its bindless index + 1, 0: none).
+        // The wireframe is bit 64 of the push spare; metalMap packs metal1 + 1 in the low 16 bits and metal2 + 1 (DUAL) in the high 16 bits.
         ["uWireframe"] = "((pc.spare & 64u) != 0u)",
-        ["uMetalMap"] = "pc.metalMap",
-        ["uMetal"] = "textures2D[max(pc.metalMap, 1u) - 1u]",
-        // The scaffold grid (construction.dds): the push spare's upper bits hold its bindless index + 1 (WorldObjectRenderer.RecordDraws); read only
-        // when not 0.
-        ["uScaffold"] = "textures2D[max(pc.spare >> 8u, 1u) - 1u]",
+        ["uMetalMap"] = "(pc.metalMap & 0xFFFFu)",
+        ["uMetalMap2"] = "(pc.metalMap >> 16u)",
+        ["uMetal"] = "textures2D[max(pc.metalMap & 0xFFFFu, 1u) - 1u]",
+        ["uMetal2"] = "textures2D[max(pc.metalMap >> 16u, 1u) - 1u]",
+        ["uEmissiveMap"] = "(uint(pc.fadeMode) >> 16u)",
+        ["uEmissiveTex"] = "textures2D[max(uint(pc.fadeMode) >> 16u, 1u) - 1u]",
+        ["uPbrMode"] = "((uint(pc.fadeMode) >> 3u) & 3u)",
+        ["uOpenGlNormals"] = "((pc.fadeMode & 32) != 0)",
+        ["uEmissiveMult"] = "(float(pc.spare >> 24u) * (1.0 / 16.0))",
+        // The scaffold grid (construction.dds): bits 8..23 of pc.spare hold its bindless index + 1 (WorldObjectRenderer.RecordDraws); read only
+        // when not 0 (bits 24..31 carry quantized emissiveMult).
+        ["uScaffold"] = "textures2D[max((pc.spare >> 8u) & 0xFFFFu, 1u) - 1u]",
         // Read only under uHasHead (never): any valid bindless entry.
         ["uHeadDiffuse"] = "textures2D[pc.diffuse]",
         ["uHeadNormal"] = "textures2D[pc.normal]",
@@ -610,13 +683,31 @@ static class BuildingLodShaders
     /// GPU texture mip feedback writes to set 2 binding 0. <paramref name="groundBlend"/>: includes terrain-object blend code; false compiles a
     /// lean variant without the ground material sampler block for reflections, interiors, props and distant draws.
     /// </summary>
-    public static string FragmentNative(bool solid = false, bool lean = false, bool feedback = false, bool groundBlend = true)
+    public static string FragmentNative(bool solid = false, bool lean = false, bool feedback = false, bool groundBlend = true) =>
+        FragmentNative(solid, lean ? LightingMode.Lean : LightingMode.Full, feedback, groundBlend);
+
+    /// <summary>
+    /// <see cref="FragmentNative(bool, bool, bool, bool)"/> with an explicit <see cref="LightingMode"/>.
+    /// </summary>
+    internal static string FragmentNative(bool solid, LightingMode lighting, bool feedback = false, bool groundBlend = true)
     {
         string f = solid ? Fragment(true) : InteriorMaskRenderer.WithCut(Fragment());
-        if (lean) f = LeanLighting.Define(f);
+        f = LeanLighting.Define(f, lighting);
         if (!groundBlend) f = f.Insert(f.IndexOf('\n') + 1, "#define NO_GROUND_BLEND\n");
         string native = Gi.GiResolveShaders.WithAlbedo(NativeShaders.Port(f, NativeShaders.Map(Own), PushMembers));
         return feedback ? TextureFeedback.EnableShader(native, metalMap: true, earlyDepth: solid) : native;
+    }
+
+    /// <summary>
+    /// The character editor stage platform's fragment shader (<c>WorldObjectRenderer.DrawStageProp</c>, <c>RecordStagePropDepth</c>): keeps the
+    /// studio shadow/sky and <c>stageLight</c>, and drops ground blend, world lighting and wet-world rain drops which never run on the stage.
+    /// </summary>
+    internal static string StageFragmentNative()
+    {
+        string f = Fragment(solid: false, blended: false, worldOnly: false);
+        f = LeanLighting.Define(f, LightingMode.Lean | LightingMode.NoWetWorld);
+        f = f.Insert(f.IndexOf('\n') + 1, "#define NO_GROUND_BLEND\n");
+        return Gi.GiResolveShaders.WithAlbedo(NativeShaders.Port(f, NativeShaders.Map(Own), PushMembers));
     }
 
     /// <summary>
@@ -624,10 +715,15 @@ static class BuildingLodShaders
     /// again over a part the scene drew with the program without the band, keeping only the band's pixels. A pixel out of every band's reach leaves
     /// at once by the band's own first test, one the band leaves bare after it, so only the band pays for its code.
     /// </summary>
-    public static string BandNative(bool lean = false)
+    public static string BandNative(bool lean = false) => BandNative(lean ? LightingMode.Lean : LightingMode.Full);
+
+    /// <summary>
+    /// <see cref="BandNative(bool)"/> with an explicit <see cref="LightingMode"/>.
+    /// </summary>
+    internal static string BandNative(LightingMode lighting)
     {
         string f = InteriorMaskRenderer.WithCut(Fragment());
-        if (lean) f = LeanLighting.Define(f);
+        f = LeanLighting.Define(f, lighting);
         f = Replace(f, @"void\s+main\s*\(\s*\)\s*\{", BandSpan + """
             void main()
             {
@@ -641,16 +737,14 @@ static class BuildingLodShaders
                     float bandDistSq = dot(bandEye, bandEye);
                     float bandAbove = vWorld.y - groundBlendHeight(vWorld.xz);
                     if (bandDistSq > 3600.0 * 3600.0 || bandAbove < span.x || bandAbove > span.y) discard;
-                    float maxDisp = uGroundDisplace.x > 0.0 && bandDistSq < uGroundDisplace.y * uGroundDisplace.y ? 2.5 : 0.35;
+                    float maxDisp = uGroundDisplace.x > 0.0 && bandDistSq < uGroundDisplace.y * uGroundDisplace.y ? GROUND_DISPLACE_MOST : 0.35;
                     float bNoise = tobNoise(vWorld, max(bandH, TOB_HEIGHT));
-                    float bStart = max(0.0, tobTop(bNoise, bandH) - min(2.0 * 0.3 * bandH, 3.5));
-                    float bVisReach = mix(bStart, tobReach(bNoise, bandH), 0.87);
-                    if (bandAbove > bVisReach + maxDisp) discard;
+                    if (bandAbove > tobVisReach(bNoise, bandH) + maxDisp) discard;
                     groundBlendCachedNoise = bNoise;
                 }
             """);
-        f = Literal(f, "if (uFogDistance < -4.5) { fragColour = vec4(0.0); return; }",
-            "if (uFogDistance < -4.5) { fragColour = vec4(0.0); return; }\nif (groundBlend <= 0.0) discard;");
+        f = Literal(f, "vec3 v = normalize(uEye - vWorld);",
+            "if (groundBlend <= 0.0) discard;\n            vec3 v = normalize(uEye - vWorld);");
         string native = Gi.GiResolveShaders.WithAlbedo(NativeShaders.Port(f, NativeShaders.Map(Own), PushMembers));
         const string version = "#version 450\n";
         return version + "layout(early_fragment_tests) in;\n" + native[version.Length..];
@@ -664,9 +758,9 @@ static class BuildingLodShaders
         vec2 bandSpan()
         {
             float h = max(float((uFadeMode >> 8) & 255), 1.0) * (1.0 / 16.0);
-            float start = max(0.0, tobTop(1.0, h) - min(2.0 * 0.3 * h, 3.5));
-            float visTop = mix(start, tobReach(1.0, h), 0.87);
-            return vec2(-max(2.0, 0.5 * h) - 2.5, visTop + 2.5);
+            float visTop = tobVisReach(1.0, h);
+            float most = uGroundDisplace.x <= 0.0 ? 2.5 : 10.0;   // GROUND_DISPLACE_MOST
+            return vec2(-max(2.0, 0.5 * h) - most, visTop + most);
         }
 
         """;
@@ -686,7 +780,7 @@ static class BuildingLodShaders
     public static string BandVertexNative()
     {
         string v = Vertex();
-        string declarations = Shaders.GroundHeight + "\n" + GroundBandShaders.ReachFunctions + "\n" + BandSpan;
+        string declarations = "uniform vec4 uGroundDisplace;\n" + Shaders.GroundHeight + "\n" + GroundBandShaders.ReachFunctions + "\n" + BandSpan;
         v = Replace(v, @"invariant\s+gl_Position\s*;", declarations + "invariant gl_Position;");
         v = Literal(v, "gl_Position = uViewProjection * vec4(mat3(uModel) * local.xyz + (aInstance3.xyz - uEye), 1.0);", $$"""
             gl_Position = uViewProjection * vec4(mat3(uModel) * local.xyz + (aInstance3.xyz - uEye), 1.0);

@@ -163,6 +163,7 @@ public static class SaveImport
             imported.InnRates.AddRange(game.InnRates);
             imported.InnLinks.AddRange(game.InnLinks);
             imported.InnLeases.AddRange(game.InnLeases);
+            imported.ShopCounters.AddRange(game.ShopCounters);
         }
 
         foreach (var p in imported.Platoons) p.File = game.Platoons.First(q => ReferenceEquals(q.Record, p.Record)).File;
@@ -272,43 +273,21 @@ public static class SaveImport
                 if (data.Db.Find(c.RecordId) is { } r && UniqueCharacters.IsUnique(r)) inSquads.TryAdd(c.RecordId, c.Handle);
         }
 
-        var table = new List<(string Id, int State, bool Player, Hand Handle)>();
-        int n = record.Ints.GetValueOrDefault("num usedUniques");
-        for (int k = 0; k < n; k++)
+        var table = new List<SavedUnique>();
+        foreach (var entry in SavedUnique.Read(record))
         {
-            if (record.Strings.GetValueOrDefault($"usedUniques{k}") is not { } id) continue;
-
-            int state = record.Ints.GetValueOrDefault($"usedUniquesState{k}", 1);
-            bool player = record.Bools.GetValueOrDefault($"usedUniquesPlayer{k}");
-            var handle = Hand.Read(record, $"usedUniques{k}handle");
-            if (inSquads.ContainsKey(id))
-            {
-                table.Add((id, state, player, inSquads[id]));
-                inSquads.Remove(id);
-            }
-            else if (state == 0 && (options & ImportOptions.DeadNpcs) != 0)
-            {
-                table.Add((id, 0, player, handle));
-            }
+            if (inSquads.Remove(entry.Id, out var handle)) table.Add(entry with { Handle = handle });
+            else if (entry.State == 0 && (options & ImportOptions.DeadNpcs) != 0) table.Add(entry);
         }
 
-        foreach (var (id, handle) in inSquads) table.Add((id, 1, false, handle));
+        SavedUnique.Clear(record);
+        foreach (var entry in table) entry.Append(record);
+        foreach (var (id, handle) in inSquads) new SavedUnique(id, 1, false, handle).Append(record);
 
-        for (int k = 0; k < n || record.Strings.ContainsKey($"usedUniques{k}"); k++)
+        if ((options & ImportOptions.DeadNpcs) == 0)
         {
-            record.Strings.Remove($"usedUniques{k}");
-            record.Ints.Remove($"usedUniquesState{k}");
-            record.Bools.Remove($"usedUniquesPlayer{k}");
-            foreach (var part in new[] { "TYPE", "C", "CS", "I", "S" }) record.Ints.Remove($"usedUniques{k}handle{part}");
-        }
-
-        record.Ints["num usedUniques"] = table.Count;
-        for (int k = 0; k < table.Count; k++)
-        {
-            record.Strings[$"usedUniques{k}"] = table[k].Id;
-            record.Ints[$"usedUniquesState{k}"] = table[k].State;
-            record.Bools[$"usedUniquesPlayer{k}"] = table[k].Player;
-            table[k].Handle.Write(record, $"usedUniques{k}handle");
+            foreach (string key in record.Ints.Keys.Where(k => k.StartsWith(UniqueCharacters.RespawnsKey, StringComparison.Ordinal)).ToList())
+                record.Ints.Remove(key);
         }
     }
 
@@ -379,6 +358,26 @@ public static class SaveImport
         {
             clans.Treaties.Clear();
             clans.PlayerKnown.Clear();
+            clans.Coalitions.Clear();
+            clans.Wars.Clear();
+        }
+
+        var dissolvedIds = clans.Clans.Where(c => c.Dissolved).Select(c => c.Id).ToHashSet(StringComparer.Ordinal);
+        if (dissolvedIds.Count > 0)
+        {
+            var boundClans = clans.Bindings.Select(b => b.Faction).ToHashSet(StringComparer.Ordinal);
+            var platoonClans = game.Platoons.Select(p => p.FactionId).ToHashSet(StringComparer.Ordinal);
+            clans.Clans.RemoveAll(c => c.Dissolved
+                && c.Sites.Count == 0
+                && c.Outposts.Count == 0
+                && c.Properties.Count == 0
+                && c.Camps.Count == 0
+                && !boundClans.Contains(c.Id)
+                && !platoonClans.Contains(c.Id));
+
+            clans.PlayerKnown.RemoveAll(dissolvedIds.Contains);
+            foreach (var clan in clans.Clans) clan.Known.RemoveAll(dissolvedIds.Contains);
+            clans.Treaties.RemoveAll(t => dissolvedIds.Contains(t.A) || dissolvedIds.Contains(t.B));
         }
     }
 

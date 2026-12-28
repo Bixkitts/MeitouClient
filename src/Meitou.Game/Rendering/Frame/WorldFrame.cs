@@ -33,9 +33,9 @@ static partial class WorldFrame
     #region Scene loading
 
     /// <summary>
-    /// Heightmap step of the whole-world height grid behind the loaded region (2049² samples, 144 units apart).
+    /// Heightmap step of the whole-world height grid behind the loaded region (4097² samples, 72 units apart).
     /// </summary>
-    public const int CoarseStep = 8;
+    public const int CoarseStep = 4;
 
     /// <summary>
     /// How long <see cref="WorldGpu.Areas"/> holds its highest count before it may fall.
@@ -55,6 +55,7 @@ static partial class WorldFrame
         if (o.Town is not null || !o.NoTextures || !o.NoObjects)
         {
             db = preloaded ?? loadData?.Invoke() ?? GameDatabase.Load(LoadOrder.FromInstall(install));
+            PbrMaterialMode.Configure(install, db);
             Console.WriteLine($"game data {db.Records.Count} records ({watch.ElapsedMilliseconds} ms)");
             LogIssues("game data", db.Issues);
             Title.DataLoadErrors.Log(db, install);
@@ -113,9 +114,11 @@ static partial class WorldFrame
         if (o.Town is not { } name) return (0, 0, null);
 
         var levels = WorldLevelData.Load(install);
-        var towns = levels.Towns().Select(t => (Place: t, Record: db!.Find(t.TownId)))
-            .Where(t => t.Record is not null && t.Record.Name.Contains(name, StringComparison.OrdinalIgnoreCase))
-            .OrderBy(t => t.Record!.Name.Length).ToList();
+        var towns = levels.Towns()
+            .Select(t => (Place: t, Record: db!.Find(t.TownId)))
+            .Where(t => MatchesTown(t.Record, name))
+            .OrderBy(t => t.Record!.Name.Length)
+            .ToList();
         if (towns.Count == 0)
         {
             Console.Error.WriteLine($"No placed town matches '{name}'.");
@@ -127,6 +130,15 @@ static partial class WorldFrame
         var pick = towns[0].Place.Position;
         return (pick.X, pick.Z, pick.Y);
     }
+
+    /// <summary>
+    /// Whether a town record matches <paramref name="name"/> in either the active language (<see cref="GameRecord.Name"/>) or the data files'
+    /// original name (<see cref="GameRecord.BaseName"/>).
+    /// </summary>
+    static bool MatchesTown(GameRecord? record, string name) =>
+        record is not null
+        && (record.Name.Contains(name, StringComparison.OrdinalIgnoreCase)
+            || record.BaseName.Contains(name, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// The heights of the window round (<paramref name="x"/>, <paramref name="z"/>), <c>--radius</c> zones each way: a whole number of 64-cell blocks
@@ -230,12 +242,21 @@ static partial class WorldFrame
     /// <see cref="System.Runtime.GCLatencyMode.SustainedLowLatency"/> so gen2 collections stay in the background while the world runs (DECISIONS 12).
     /// Shared by rendered loading completion and <see cref="Host.HeadlessGameLoop"/>.
     /// </summary>
-    public static void FinishLoadingGc()
+    public static void FinishLoadingGc() => FinishLoadingGc(sustainedLowLatency: true);
+
+    /// <summary>
+    /// Compacts loading garbage once (LOH included), then sets <see cref="System.Runtime.GCLatencyMode.SustainedLowLatency"/> when
+    /// <paramref name="sustainedLowLatency"/> is true, or keeps <see cref="System.Runtime.GCLatencyMode.Interactive"/> on dedicated servers so
+    /// background gen2 collections run instead of deferring until an emergency blocking compaction.
+    /// </summary>
+    public static void FinishLoadingGc(bool sustainedLowLatency)
     {
         System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
         GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
         GC.WaitForPendingFinalizers();
-        System.Runtime.GCSettings.LatencyMode = System.Runtime.GCLatencyMode.SustainedLowLatency;
+        System.Runtime.GCSettings.LatencyMode = sustainedLowLatency
+            ? System.Runtime.GCLatencyMode.SustainedLowLatency
+            : System.Runtime.GCLatencyMode.Interactive;
         Console.WriteLine($"gc        {GcName()}, latency mode {System.Runtime.GCSettings.LatencyMode}");
     }
 
@@ -263,21 +284,21 @@ static partial class WorldFrame
             return;
         }
 
-        var inputs = WeatherEffectInputs(weather, camera.Eye);
+        var inputs = WeatherEffectInputs(weather, camera.Centre);
         if (inputs.Camera.Effects.Count == 0 && inputs.Regions.Count == 0 && gpu.Particles is null) return;
         var particles = gpu.Particles ??= gpu.MakeParticles();
-        FeedWeatherEffects(particles, weather, camera.Eye, inputs, ref gpu.WeatherAreas, ref gpu.ParticleAreaColour);
+        FeedWeatherEffects(particles, weather, camera.Centre, inputs, ref gpu.WeatherAreas, ref gpu.ParticleAreaColour);
     }
 
     /// <summary>
-    /// The weather's effect inputs at <paramref name="eye"/>: a forced weather's one input everywhere, else the camera weather's camera-centric
-    /// effects and every nearby region's spatial effects.
+    /// The weather's effect inputs at the camera's <paramref name="centre"/>: a forced weather's one input everywhere, else the camera weather's
+    /// camera-centric effects and every nearby region's spatial effects.
     /// </summary>
-    internal static (WeatherEffectInput Camera, IReadOnlyList<RegionWeatherInput> Regions) WeatherEffectInputs(WorldWeather weather, Vector3 eye)
+    internal static (WeatherEffectInput Camera, IReadOnlyList<RegionWeatherInput> Regions) WeatherEffectInputs(WorldWeather weather, Vector3 centre)
     {
         if (weather.World.ForcedWeather is not null) return (weather.EffectInput(), []);
 
-        return (weather.CameraEffectInput(), weather.NearbyRegionInputs(eye));
+        return (weather.CameraEffectInput(), weather.NearbyRegionInputs(centre));
     }
 
     /// <summary>
@@ -290,28 +311,29 @@ static partial class WorldFrame
     }
 
     /// <summary>
-    /// Hands <paramref name="groups"/> the weather's effect <paramref name="inputs"/> (the renderer's particles and a <c>--no-gpu</c> run's
-    /// groups); under a forced weather the area the eye is in first, which <paramref name="areasSeen"/> and <paramref name="colourSeen"/> remember.
+    /// Hands <paramref name="groups"/> the weather's effect <paramref name="inputs"/> (the renderer's particles and a <c>--no-gpu</c> run's groups);
+    /// under a forced weather the area the camera's centre is in first, which <paramref name="areasSeen"/> and <paramref name="colourSeen"/>
+    /// remember.
     /// </summary>
-    internal static void FeedWeatherEffects(IEffectGroups groups, WorldWeather weather, Vector3 eye,
+    internal static void FeedWeatherEffects(IEffectGroups groups, WorldWeather weather, Vector3 centre,
         (WeatherEffectInput Camera, IReadOnlyList<RegionWeatherInput> Regions) inputs, ref WeatherAreas? areasSeen, ref int colourSeen)
     {
-        if (weather.World.ForcedWeather is not null) FollowArea(groups, weather.World.Areas, eye, ref areasSeen, ref colourSeen);
+        if (weather.World.ForcedWeather is not null) FollowArea(groups, weather.World.Areas, centre, ref areasSeen, ref colourSeen);
         groups.SetWeather(inputs.Camera);
         groups.SetRegionWeathers(inputs.Regions);
     }
 
     /// <summary>
-    /// The groups' area follows the weather world's map at the eye, area patches included: a patch changes the area even where the colour under the
-    /// camera stays.
+    /// The groups' area follows the weather world's map at the camera's centre, area patches included: a patch changes the area even where the colour
+    /// under the camera stays.
     /// </summary>
-    static void FollowArea(IEffectGroups groups, WeatherAreas areas, Vector3 eye, ref WeatherAreas? areasSeen, ref int colourSeen)
+    static void FollowArea(IEffectGroups groups, WeatherAreas areas, Vector3 centre, ref WeatherAreas? areasSeen, ref int colourSeen)
     {
-        var (cx, cz) = WeatherAreas.CellOf(eye.X, eye.Z);
+        var (cx, cz) = WeatherAreas.CellOf(centre.X, centre.Z);
         if (!WeatherAreas.InMap(cx, cz) || areas.ColourOf(cx, cz) is var colour && colour == colourSeen && ReferenceEquals(areas, areasSeen)) return;
 
         (areasSeen, colourSeen) = (areas, colour);
-        groups.World.Area = RegionArea.At(areas, eye.X, eye.Z);
+        groups.World.Area = RegionArea.At(areas, centre.X, centre.Z);
     }
 
     /// <summary>
@@ -350,6 +372,18 @@ static partial class WorldFrame
     public const string DlssPresetSlider = "DLSS preset";
 
     /// <summary>
+    /// Which FSR runs under the FSR anti-aliasing (<see cref="UpscaleOptions.FsrVersions"/>); not an upscaler option of the command line, so the
+    /// saved one always applies.
+    /// </summary>
+    public const string FsrVersionSlider = "FSR version";
+
+    /// <summary>
+    /// Which of FSR 4.1.2's networks runs when FSR 4 runs (<see cref="UpscaleOptions.Fsr4Variants"/>); not an upscaler option of the command
+    /// line, so the saved one always applies.
+    /// </summary>
+    public const string Fsr4VariantSlider = "FSR 4 variant";
+
+    /// <summary>
     /// The anisotropic filtering slider's label.
     /// </summary>
     public const string FilteringSlider = "Anisotropic filtering (texture filtering)";
@@ -367,12 +401,18 @@ static partial class WorldFrame
         ObjectTextureQualitySlider = "Object & foliage texture quality";
 
     /// <summary>
-    /// The rows that were command-line options only (docs/launch-options.md); the water's grid and FFT size are made once with the water
+    /// The rows that were command-line options only (docs/launch-options.md); the water's grid and wave resolution are made once with the water
     /// (<c>Program</c> reads the saved ones before the world loads), the rest apply live. Their labels are the <c>meitou.user.json</c> keys.
     /// </summary>
-    public const string WaterGridSlider = "Water grid segments", WaterOceanSlider = "Water wave resolution (FFT size)",
+    public const string WaterGridSlider = "Water grid segments", WaterOceanSlider = "Water wave resolution",
         ReflectionSamplesSlider = "Reflection samples", HazeDistanceSlider = "Full haze distance",
         MaterialDistanceSlider = "Terrain material distance", ImpostorBudgetSlider = "Impostor memory budget (MB)";
+
+    /// <summary>
+    /// The <c>meitou.user.json</c> key the wave resolution was saved under before the wind waves, on a scale of 0 to 2 for 64, 128 and 256:
+    /// read where <see cref="WaterOceanSlider"/> has not been saved yet (<c>Program</c>), so a player's lowered resolution stays lowered.
+    /// </summary>
+    public const string WaterOceanSliderBefore = "Water wave resolution (FFT size)";
 
     /// <summary>
     /// The impostor budget slider's positions below this (MB) are the automatic rule.
@@ -385,6 +425,11 @@ static partial class WorldFrame
     public const string MaterialHairSwitch = "Hair highlights", MaterialClothSwitch = "Cloth sheen", MaterialSkinSwitch = "Skin sheen and glow",
         MaterialEyesSwitch = "Eye catchlights", MaterialMetalSwitch = "Metal on characters", MaterialPolishSwitch = "Polished armour",
         MaterialBeadsSwitch = "Water beads";
+
+    /// <summary>
+    /// Procedural SDF hair fitting under open headgear (<c>HairFit.Enabled</c>; Faithful hides hair completely as in vanilla).
+    /// </summary>
+    public const string HairFittingSwitch = "Dynamic hair fitting";
 
     /// <summary>
     /// Grass keeps its cover at a distance (<c>FoliageRenderer.GrassFarCover</c>), a plain on / off row.
@@ -462,6 +507,11 @@ static partial class WorldFrame
         LargeFoliageRangeSlider = "Large foliage range (F6 Meitou)",
         ImpostorDistanceSlider = "Impostor distance (F7 Meitou)",
         LargeImpostorDistanceSlider = "Large impostor distance (F7 Meitou)",
+        ImpostorVegetationSwitch = "Impostor vegetation",
+        ImpostorRocksSwitch = "Impostor rocks",
+        ImpostorRuinsSwitch = "Impostor ruins",
+        ImpostorDebrisSwitch = "Impostor debris",
+        ImpostorResourcesSwitch = "Impostor resources",
         MediumFoliageRangeSlider = "Medium foliage range",
         SmallFoliageRangeSlider = "Small foliage range",
         GrassDistanceSlider = "Grass draw distance x",
@@ -469,6 +519,7 @@ static partial class WorldFrame
         WaterClaritySlider = "Water clarity x (Meitou)",
         FarWaterClaritySlider = "Far water clarity (Meitou)",
         WaterClearDistanceSlider = "Water see-through distance (Meitou, game 4000)",
+        WaveScaleSlider = "Water wave scale x (Meitou)",
         TerrainErrorSlider = "Terrain detail: error px (less = finer)",
         GroundReliefDepthSlider = "Ground relief depth (cm, typical ground)",
         GroundDisplaceDistanceSlider = "Ground displacement distance (m)",
@@ -478,6 +529,8 @@ static partial class WorldFrame
         ShadowFilterSlider = "Shadow filter 0-2 (Meitou; 0 low-end)",
         SunSizeSlider = "Sun size x",
         HazeStrengthSlider = "Haze strength (1 = game)",
+        VolumetricHazeDayStrengthSlider = "Volumetric haze day strength",
+        VolumetricHazeNightStrengthSlider = "Volumetric haze night strength",
         PlanetshineStrengthSlider = "Planetshine strength (x physical)",
         CloudHeightSlider = "Cloud height (Meitou)",
         HighCloudAmountSlider = "Altocumulus amount",
@@ -518,8 +571,14 @@ static partial class WorldFrame
         GroundDisplaceSwitch = "Ground displacement (tessellation)",
         RockSmoothingSwitch = "Rock smoothing (tessellation)",
 
-        // The simple terrain material for weak GPUs (TerrainSimpleShading), on at Low.
-        SimpleTerrainSwitch = "Simple terrain shading";
+        // The simple terrain material for weak GPUs (TerrainSimpleShading), on at Potato.
+        SimpleTerrainSwitch = "Simple terrain shading",
+
+        // The Faithful cascades' cheaper filter (ShadowPass.SimpleFilter), on at Low.
+        SimpleShadowsSwitch = "Simple shadow filter",
+
+        // The optional volumetric haze switch (Enhancements "volhaze"), off by default; renamed from "Volumetric haze" so existing configs reset to off.
+        VolumetricHazeSwitch = "Volumetric haze (optional)";
 
     /// <summary>
     /// The mutually exclusive techniques as one choice each (docs/native-ui.md "Settings"), over the switches they stand for (which stay the saved
@@ -934,8 +993,16 @@ static partial class WorldFrame
                 Text: v => v <= 0 ? "0 (true slant)" : v.ToString("0.00", CultureInfo.InvariantCulture)));
             sliders.Add(new Slider(WaterClearDistanceSlider, 1000, 100000, () => water.ClearDistance,
                 v => water.ClearDistance = MathF.Round(v / 100) * 100, "0", Logarithmic: true));
+            sliders.Add(WaveScale());
         }
     }
+
+    /// <summary>
+    /// How rough the Meitou water's sea is (<see cref="WaveSet.SeaScale"/>, in tenths): read every frame, the sea eases over to a new value.
+    /// Also the Metal panel's.
+    /// </summary>
+    internal static Slider WaveScale() => new(WaveScaleSlider, 0, WaveSet.MaxSeaScale, () => WaveSet.SeaScale,
+        v => WaveSet.SeaScale = MathF.Round(v * 10) / 10, "0.0", Step: 0.1f);
 
     /// <summary>
     /// The haze distance row (<c>--fog</c>): the options' value goes to every frame's draw. Also the Metal panel's.
@@ -976,18 +1043,18 @@ static partial class WorldFrame
         }, "0", Text: v => (int)MathF.Round(v) is var i and > 0 ? $"{1 << i}x" : "off");
 
     /// <summary>
-    /// The Meitou water's grid segments and FFT size: made once with the water, so a new value takes effect at the next start (<c>Program</c> reads
+    /// The Meitou water's grid segments and wave resolution: made once with the water, so a new value takes effect at the next start (<c>Program</c> reads
     /// the saved ones before the world loads).
     /// </summary>
     internal static void AddWaterSizeSliders(List<Slider> sliders, WorldOptions options)
     {
         static int Segments(float v) => Math.Clamp((int)MathF.Round(v / 64) * 64, 64, 1024);
-        static int FftIndex(float v) => Math.Clamp((int)MathF.Round(v), 0, 2);
+        static int WaveSize(float v) => v >= 0.5f ? 256 : 128;
 
         sliders.Add(new Slider(WaterGridSlider, 64, 1024, () => options.WaterGrid, v => options.WaterGrid = Segments(v), "0", Logarithmic: true,
             Step: 64));
-        sliders.Add(new Slider(WaterOceanSlider, 0, 2, () => MathF.Log2(Math.Max(options.WaterOcean, 64) / 64f),
-            v => options.WaterOcean = 64 << FftIndex(v), "0", Text: v => (64 << FftIndex(v)).ToString(CultureInfo.InvariantCulture)));
+        sliders.Add(new Slider(WaterOceanSlider, 0, 1, () => options.WaterOcean >= 256 ? 1 : 0,
+            v => options.WaterOcean = WaveSize(v), "0", Text: v => WaveSize(v).ToString(CultureInfo.InvariantCulture)));
     }
 
     /// <summary>
@@ -1050,6 +1117,30 @@ static partial class WorldFrame
     }
 
     /// <summary>
+    /// The switch of the Faithful cascades' cheaper filter, shared by the Vulkan and Metal panels.
+    /// </summary>
+    internal static Toggle SimpleShadows(ShadowPass shadow) => new(SimpleShadowsSwitch, () => shadow.SimpleFilter, v => shadow.SimpleFilter = v,
+        Remaster: true, OnOff: true, Optional: true);
+
+    /// <summary>
+    /// The switch of the simple terrain material, shared by the Vulkan and Metal panels.
+    /// </summary>
+    internal static Toggle SimpleTerrain() => new(SimpleTerrainSwitch, () => TerrainSimpleShading.Enabled, v => TerrainSimpleShading.Enabled = v,
+        Remaster: true, OnOff: true, Optional: true);
+
+    /// <summary>
+    /// The switch of the far grass cover, shared by the Vulkan and Metal panels.
+    /// </summary>
+    internal static Toggle GrassCover(FoliageRenderer foliage) => new(GrassCoverSwitch, () => foliage.GrassFarCover, v => foliage.GrassFarCover = v,
+        Remaster: true, OnOff: true);
+
+    /// <summary>
+    /// The switch of the near tree fade, shared by the Vulkan and Metal panels.
+    /// </summary>
+    internal static Toggle NearTreeFade(FoliageRenderer foliage) => new(NearTreeFadeSwitch, () => foliage.NearFade.Enabled,
+        v => foliage.NearFade.Enabled = v, Remaster: true, OnOff: true);
+
+    /// <summary>
     /// The Meitou cascade count row (also the Metal panel's): <see cref="ShadowPass.MinCascadeSetting"/> to <see cref="ShadowPass.MaxCascadeSetting"/>,
     /// five by default. The atlas is made again at the new count on the next frame.
     /// </summary>
@@ -1079,6 +1170,10 @@ static partial class WorldFrame
         sliders.Add(new Slider(HazeStrengthSlider, 0, 3, () => sky.HazeStrength, v => sky.HazeStrength = v, "0.00", Faithful: 1,
             Meitou: Enhancements.MeitouHazeStrength));
         if (options is not null) sliders.Add(HazeDistance(options));
+        sliders.Add(new Slider(VolumetricHazeDayStrengthSlider, 0, 3, () => sky.VolumetricHazeDayStrength,
+            v => sky.VolumetricHazeDayStrength = Round20(v), "0.00"));
+        sliders.Add(new Slider(VolumetricHazeNightStrengthSlider, 0, 3, () => sky.VolumetricHazeNightStrength,
+            v => sky.VolumetricHazeNightStrength = Round20(v), "0.00"));
         // Ours (docs/formats/sky.md "Planetshine"): the planet's light at night, a multiple of the physical value.
         sliders.Add(new Slider(PlanetshineStrengthSlider, 0, 200, () => sky.PlanetshineStrength, v => sky.PlanetshineStrength = MathF.Round(v), "0"));
         sliders.Add(new Slider(CloudHeightSlider, VolumetricClouds.MinBottom, VolumetricClouds.MaxBottom, () => sky.CloudHeight,
@@ -1116,6 +1211,8 @@ static partial class WorldFrame
         }));
         sliders.Add(new Slider(UpscalerSliders[2], 0, 1, () => up.Sharpness, v => up.Sharpness = v, "0.00"));
         sliders.Add(DlssPresetSliderFor(up));
+        sliders.Add(FsrVersionSliderFor(up));
+        sliders.Add(Fsr4VariantSliderFor(up));
         sliders.Add(SmaaQuality(post.Options));
 
         AddParticleSliders(sliders, g, post.Options);
@@ -1149,6 +1246,31 @@ static partial class WorldFrame
 
         return new Slider(DlssPresetSlider, 0, presets.Length - 1, () => Math.Max(Array.FindIndex(presets, p => p.Number == up.DlssPreset), 0),
             v => up.DlssPreset = presets[At(v)].Number, "0", Text: v => presets[At(v)].Name);
+    }
+
+    /// <summary>
+    /// The FSR version as a slider over <see cref="UpscaleOptions.FsrVersions"/>.
+    /// </summary>
+    static Slider FsrVersionSliderFor(UpscaleOptions up)
+    {
+        var versions = UpscaleOptions.FsrVersions;
+        int At(float v) => Math.Clamp((int)MathF.Round(v), 0, versions.Length - 1);
+
+        return new Slider(FsrVersionSlider, 0, versions.Length - 1, () => Math.Max(Array.FindIndex(versions, f => f.Version == up.FsrVersion), 0),
+            v => up.FsrVersion = versions[At(v)].Version, "0", Text: v => versions[At(v)].Name);
+    }
+
+    /// <summary>
+    /// The FSR 4 network as a slider over <see cref="UpscaleOptions.Fsr4Variants"/>.
+    /// </summary>
+    static Slider Fsr4VariantSliderFor(UpscaleOptions up)
+    {
+        var variants = UpscaleOptions.Fsr4Variants;
+        int At(float v) => Math.Clamp((int)MathF.Round(v), 0, variants.Length - 1);
+
+        return new Slider(Fsr4VariantSlider, 0, variants.Length - 1,
+            () => Math.Max(Array.FindIndex(variants, f => f.Variant == up.Fsr4Variant), 0),
+            v => up.Fsr4Variant = variants[At(v)].Variant, "0", Text: v => variants[At(v)].Name);
     }
 
     /// <summary>
@@ -1267,9 +1389,9 @@ static partial class WorldFrame
         if (g.Post is { } post) AddPostToggles(toggles, post);
         if (g.Foliage is { } farGrass)
         {
-            toggles.Add(new Toggle(GrassCoverSwitch, () => farGrass.GrassFarCover, v => farGrass.GrassFarCover = v, Remaster: true, OnOff: true));
-            toggles.Add(new Toggle(NearTreeFadeSwitch, () => farGrass.NearFade.Enabled, v => farGrass.NearFade.Enabled = v, Remaster: true,
-                OnOff: true));
+            toggles.Add(GrassCover(farGrass));
+            toggles.Add(NearTreeFade(farGrass));
+            AddImpostorGroupToggles(toggles, farGrass);
         }
         if (g.Surfaces is { } wetWorld)
         {
@@ -1278,8 +1400,8 @@ static partial class WorldFrame
         }
 
         if (g.Characters is not null && g.Options is { } materials) AddMaterialToggles(toggles, g, materials);
-        toggles.Add(new Toggle(SimpleTerrainSwitch, () => TerrainSimpleShading.Enabled, v => TerrainSimpleShading.Enabled = v, Remaster: true,
-            OnOff: true, Optional: true));
+        toggles.Add(SimpleTerrain());
+        if (g.Shadow is { } shadow) toggles.Add(SimpleShadows(shadow));
         if (tessellation)
         {
             toggles.Add(new Toggle(RockSmoothingSwitch, () => RockSmoothing.TessellateActive, v => RockSmoothing.TessellateActive = v, Remaster: true,
@@ -1343,6 +1465,24 @@ static partial class WorldFrame
 
         // The traced sun shadows' grass, a plain on / off row; it acts while the sun is traced.
         toggles.Add(new Toggle(TracedGrassSwitch, () => post.Options.TracedGrass, v => post.Options.TracedGrass = v));
+    }
+
+    /// <summary>
+    /// Per-group impostor toggles (<see cref="Impostors.ImpostorGroup"/>), plain on / off rows; they act while Far impostors is on.
+    /// </summary>
+    internal static void AddImpostorGroupToggles(List<Toggle> toggles, FoliageRenderer foliage)
+    {
+        var groups = foliage.ImpostorGroups;
+        var rows = new[]
+        {
+            (ImpostorVegetationSwitch, Impostors.ImpostorGroup.Vegetation),
+            (ImpostorRocksSwitch, Impostors.ImpostorGroup.Rocks),
+            (ImpostorRuinsSwitch, Impostors.ImpostorGroup.Ruins),
+            (ImpostorDebrisSwitch, Impostors.ImpostorGroup.Debris),
+            (ImpostorResourcesSwitch, Impostors.ImpostorGroup.Resources),
+        };
+        foreach (var (label, group) in rows)
+            toggles.Add(new Toggle(label, () => groups.Enabled(group), v => groups.SetEnabled(group, v)));
     }
 
     /// <summary>

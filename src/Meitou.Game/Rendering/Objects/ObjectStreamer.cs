@@ -66,6 +66,12 @@ sealed class ObjectStreamer(WorldObjects objects, ObjectMeshCache meshes) : IDis
         public long CasterChanged;
 
         /// <summary>
+        /// Whether this instance is a real world object (false for placement ghosts, offscreen icon props and stage props, which must stay out of
+        /// GI ray tracing and surface queries).
+        /// </summary>
+        public bool InWorld = true;
+
+        /// <summary>
         /// World bounding sphere (the placement point and a guess until resolved).
         /// </summary>
         public Vector3 Centre;
@@ -206,11 +212,21 @@ sealed class ObjectStreamer(WorldObjects objects, ObjectMeshCache meshes) : IDis
     public int InteriorVersion { get; private set; }
 
     /// <summary>
+    /// Told each full-detail instance that leaves with its zone or its building, or by itself (a loose one: <see cref="DropLoose"/>), for
+    /// <see cref="LoadingBuildings.Removed"/>.
+    /// </summary>
+    public Action<Instance>? Removed { get; set; }
+
+    /// <summary>
     /// Unloads <paramref name="coordinate"/>'s zone; a new <see cref="InteriorVersion"/> only when it had interiors.
     /// </summary>
     void Drop(ZoneCoordinate coordinate)
     {
-        if (_zones.Remove(coordinate, out var gone) && gone.Interiors.Length > 0) InteriorVersion++;
+        if (!_zones.Remove(coordinate, out var gone)) return;
+
+        if (gone.Interiors.Length > 0) InteriorVersion++;
+        if (Removed is not { } removed) return;
+        foreach (var inst in gone.Real) removed(inst);
     }
 
     /// <summary>
@@ -433,6 +449,9 @@ sealed class ObjectStreamer(WorldObjects objects, ObjectMeshCache meshes) : IDis
         // a part with no parent is no match for a missing instance id
         bool Named(string? id) => id is not null && (id == key || id == instanceId);
         bool Match(Instance i) => Named(i.Placed.PlacementId) || Named(i.Placed.ParentPlacementId);
+        if (Removed is { } removed)
+            foreach (var inst in z.Real)
+                if (Match(inst)) removed(inst);
         z.Real.RemoveAll(Match);
         z.Stand.RemoveAll(Match);
         z.Unresolved.RemoveAll(Match);
@@ -1061,11 +1080,13 @@ sealed class ObjectStreamer(WorldObjects objects, ObjectMeshCache meshes) : IDis
     public Zone Loose { get; } = new() { Coordinate = new ZoneCoordinate(-2, -2) };
 
     /// <summary>
-    /// A new instance in <see cref="Loose"/> (resolved by <see cref="ScanLoose"/> once its mesh is resident).
+    /// A new instance in <see cref="Loose"/> (resolved by <see cref="ScanLoose"/> once its mesh is resident). Set <paramref name="inWorld"/> to
+    /// false for non-world previews (ghosts, offscreen icons, stage props) so GI and surface queries ignore them.
     /// </summary>
-    public Instance MakeLoose(PlacedMesh placed)
+    public Instance MakeLoose(PlacedMesh placed, bool inWorld = true)
     {
         var inst = Make(placed, stand: false, Loose);
+        inst.InWorld = inWorld;
         Loose.Real.Add(inst);
         return inst;
     }
@@ -1077,6 +1098,7 @@ sealed class ObjectStreamer(WorldObjects objects, ObjectMeshCache meshes) : IDis
     {
         Loose.Real.Remove(inst);
         Loose.Unresolved.Remove(inst);
+        Removed?.Invoke(inst);
     }
 
     /// <summary>

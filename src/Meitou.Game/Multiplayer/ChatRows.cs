@@ -21,10 +21,13 @@ namespace Meitou.Game.Multiplayer;
 /// order: each drawn in its colour, one of this player also bold and underlined; null: none.</param>
 /// <param name="Time">The entry's time (<see cref="ChatInk.TimePrefix"/>; empty: none), after the tag, in the monospace font.</param>
 /// <param name="Channel">The channel the tag names, in a tooltip while the pointer is on it; null for a notice.</param>
-/// <param name="NameTooltip">The tooltip shown while the pointer is on the sender's name (e.g. why it is yellow); null for none.</param>
+/// <param name="NameTooltip">The tooltip shown while the pointer is on the sender's name (<see cref="ChatInk.NameTooltip"/>); null for none.</param>
 /// <param name="Shout">Whether the line is shouted (1.1x font size and bold).</param>
+/// <param name="ChannelTooltip">Custom tooltip for the channel tag; null for the channel's default name.</param>
+/// <param name="WhisperReply">The sender to whisper back when clicking an incoming whisper's name; null otherwise.</param>
 internal readonly record struct ChatRow(string Text, Vector4 Ink, string Tag, Vector4 TagInk, string Name, Vector4 NameInk, int Entry,
-    IReadOnlyList<ChatMention>? Mentions = null, string Time = "", ChatChannel? Channel = null, string? NameTooltip = null, bool Shout = false);
+    IReadOnlyList<ChatMention>? Mentions = null, string Time = "", ChatTopic? Channel = null, string? NameTooltip = null, bool Shout = false,
+    string? ChannelTooltip = null, string? WhisperReply = null);
 
 /// <summary>
 /// The chat's lines as the Meitou UI lays them out (docs/replication.md "Chat"): wrapped into <see cref="ChatRow"/>s and drawn with each span in its
@@ -36,9 +39,9 @@ internal static class ChatRows
     #region Drawing
 
     /// <summary>
-    /// The widget id scope of the shared places' links.
+    /// The widget id scopes of the shared places' links and incoming whisper reply links.
     /// </summary>
-    const uint PlaceLinkId = 0xC4D0u;
+    const uint PlaceLinkId = 0xC4D0u, WhisperLinkId = 0xC4D1u;
 
     /// <summary>
     /// Font size multiplier for shouted chat messages (<c>#</c> prefix).
@@ -70,49 +73,67 @@ internal static class ChatRows
 
     /// <summary>
     /// Draws <paramref name="rows"/> from (<paramref name="x"/>, <paramref name="y"/>) down, each span in its colour; a channel letter under the
-    /// pointer within <paramref name="view"/> (the rows' clip) names its channel in a tooltip, and a click on a shared place there hands it to
-    /// <paramref name="showPlace"/> (null: the places are no links).
+    /// pointer within <paramref name="view"/> (the rows' clip) names its channel in a tooltip, a click on a shared place there hands it to
+    /// <paramref name="showPlace"/> (null: non-interactive), a click on an incoming whisper's underlined name hands its sender to
+    /// <paramref name="replyWhisper"/> (null: non-interactive), and hovering a linked item shows its full tooltip. Returns true while the pointer is
+    /// hovering an item link.
     /// </summary>
-    public static void Draw(KitCanvas canvas, ReadOnlySpan<ChatRow> rows, float x, float y, float normalRowH, float shoutRowH, float px, UiRect view,
-        Action<Vector2>? showPlace)
+    public static bool Draw(KitCanvas canvas, ReadOnlySpan<ChatRow> rows, float x, float y, float normalRowH, float shoutRowH, float px, UiRect view,
+        Action<Vector2>? showPlace, Action<string>? replyWhisper = null)
     {
         var renderer = canvas.Renderer;
+        bool hoveringItem = false;
         foreach (var row in rows)
         {
             float rowH = HeightOf(row, normalRowH, shoutRowH);
             float textPx = row.Shout ? px * ShoutScale : px;
             float headY = row.Shout ? y + HeadYOffset(renderer, px, textPx) : y;
             float at = x + DrawHead(canvas, row, x, headY, rowH, px, view);
-            at += DrawName(canvas, row, at, headY, rowH, px, view);
+            at += DrawName(canvas, row, at, headY, rowH, px, view, replyWhisper);
             DrawText(renderer, row, at, y, textPx);
-            if (showPlace is not null) LinkPlaces(canvas, row, at, y, rowH, textPx, view, showPlace);
+            if (showPlace is not null && LinkSpans(canvas, row, at, y, rowH, textPx, view, showPlace)) hoveringItem = true;
 
             y += rowH;
         }
+
+        return hoveringItem;
     }
 
     /// <summary>
-    /// Makes each shared place of <paramref name="row"/>, its text drawn from <paramref name="x"/>, a link within <paramref name="view"/>: it takes the
-    /// mouse, says so in a tooltip and on a click hands its position to <paramref name="showPlace"/>.
+    /// Handles interactive spans of <paramref name="row"/> within <paramref name="view"/>: shared places open the map on click, and linked items
+    /// show their full tooltip on hover. Returns true while an item link in <paramref name="row"/> is hovered.
     /// </summary>
-    static void LinkPlaces(KitCanvas canvas, ChatRow row, float x, float y, float rowH, float px, UiRect view, Action<Vector2> showPlace)
+    static bool LinkSpans(KitCanvas canvas, ChatRow row, float x, float y, float rowH, float px, UiRect view, Action<Vector2> showPlace)
     {
-        if (row.Mentions is not { Count: > 0 } spans) return;
+        if (row.Mentions is not { Count: > 0 } spans) return false;
 
         var renderer = canvas.Renderer;
+        bool hoveringItem = false;
         foreach (var span in spans)
         {
-            if (span.Place is not { } place) continue;
+            if (span.Place is null && span.Item is null) continue;
 
             float from = x + renderer.MeasureText(row.Text[..span.Start], px);
             var link = new UiRect(from, y, renderer.MeasureText(row.Text.Substring(span.Start, span.Length), px), rowH).Intersect(view);
             if (link.Width <= 0f || link.Height <= 0f) continue;
 
             canvas.Input.RegisterHitArea(link);
-            var (hovered, _, clicked, _, _) = canvas.Input.Interact(KitMotion.Id(PlaceLinkId, (int)link.Y, (int)link.X), link);
-            if (hovered) canvas.Input.SetTooltip(link, Loc.Tr("Show on the map"));
-            if (clicked) showPlace(place);
+            if (span.Place is { } place)
+            {
+                var (hovered, _, clicked, _, _) = canvas.Input.Interact(KitMotion.Id(PlaceLinkId, (int)link.Y, (int)link.X), link);
+                if (hovered) canvas.Input.SetTooltip(link, Loc.Tr("Show on the map"));
+                if (clicked) showPlace(place);
+                continue;
+            }
+
+            if (span.Item is { } item && canvas.Input.Hovers(view) && canvas.Input.Hovers(link))
+            {
+                canvas.Input.SetItemTooltip(link, item.Name, item.ToInventoryItemView(), showIcon: true);
+                hoveringItem = true;
+            }
         }
+
+        return hoveringItem;
     }
 
     /// <summary>
@@ -126,23 +147,44 @@ internal static class ChatRows
         float timeW = renderer.DrawMonoText(row.Time, x + tagW, y, px, Ink(ChatInk.Time));
 
         var tag = new UiRect(x, y, tagW, rowH);
-        if (row.Channel is { } channel && canvas.Input.Hovers(view) && canvas.Input.Hovers(tag))
-            canvas.Input.SetTooltip(tag, ChatLog.ChannelName(channel));
+        if (row.Channel is { } topic && canvas.Input.Hovers(view) && canvas.Input.Hovers(tag))
+            canvas.Input.SetTooltip(tag, row.ChannelTooltip is { Length: > 0 } tip ? tip : ChatLog.ChannelName(topic.Channel));
 
         return tagW + timeW;
     }
 
     /// <summary>
-    /// Draws <paramref name="row"/>'s sender name from <paramref name="x"/> and sets its tooltip while the pointer is on it inside
-    /// <paramref name="view"/>; returns its width.
+    /// Draws <paramref name="row"/>'s sender name from <paramref name="x"/>, underlining and handling click-to-reply for incoming whispers
+    /// (<see cref="ChatRow.WhisperReply"/>), and sets its tooltip while the pointer is on it inside <paramref name="view"/>; returns its width.
     /// </summary>
-    static float DrawName(KitCanvas canvas, ChatRow row, float x, float y, float rowH, float px, UiRect view)
+    static float DrawName(KitCanvas canvas, ChatRow row, float x, float y, float rowH, float px, UiRect view, Action<string>? replyWhisper)
     {
         if (row.Name.Length == 0) return 0f;
 
         var renderer = canvas.Renderer;
-        renderer.DrawText(row.Name, x, y, px, row.NameInk);
         float nameW = renderer.MeasureText(row.Name, px);
+        var ink = row.NameInk;
+
+        if (row.WhisperReply is { } sender)
+        {
+            string underlined = row.Name.TrimEnd(' ', ':', '：');
+            float linkW = underlined.Length > 0 ? renderer.MeasureText(underlined, px) : nameW;
+            var link = new UiRect(x, y, linkW, rowH).Intersect(view);
+            bool hovered = false;
+            if (replyWhisper is not null && link.Width > 0f && link.Height > 0f)
+            {
+                canvas.Input.RegisterHitArea(link);
+                var (isHovered, _, clicked, _, _) = canvas.Input.Interact(KitMotion.Id(WhisperLinkId, row.Entry, (int)x), link);
+                hovered = isHovered;
+                if (clicked) replyWhisper(sender);
+            }
+
+            if (hovered) ink = Vector4.Lerp(ink, Vector4.One, 0.25f);
+            renderer.DrawText(row.Name, x, y, px, ink);
+            DrawUnderline(renderer, x, y, linkW, px, ink);
+        }
+        else renderer.DrawText(row.Name, x, y, px, ink);
+
         if (row.NameTooltip is { } tip)
         {
             var box = new UiRect(x, y, nameW, rowH);
@@ -205,14 +247,22 @@ internal static class ChatRows
         int end = mention.Start + mention.Length;
         bool bold = shout || mention.Own;
         DrawPart(renderer, text, mention.Start, end, x, y, px, ink, bold);
-        if (!mention.Own && mention.Place is null) return;
+        if (!mention.Own && mention.Place is null && mention.Item is null) return;
 
         string part = text[mention.Start..end];
         float from = x + renderer.MeasureText(text[..mention.Start], px);
-        float thickness = MathF.Max(1f, px / 13f);
         float extraW = bold ? BoldOffset(px) : 0f;
+        DrawUnderline(renderer, from, y, renderer.MeasureText(part, px) + extraW, px, ink);
+    }
+
+    /// <summary>
+    /// Draws an underline of <paramref name="width"/> under a text span at (<paramref name="x"/>, <paramref name="y"/>) sized <paramref name="px"/>.
+    /// </summary>
+    static void DrawUnderline(MeitouUiRenderer renderer, float x, float y, float width, float px, Vector4 ink)
+    {
+        float thickness = MathF.Max(1f, px / 13f);
         float underlineY = y + renderer.LineHeight(px) - thickness;
-        renderer.Rect(new UiRect(from, underlineY, renderer.MeasureText(part, px) + extraW, thickness), ink);
+        renderer.Rect(new UiRect(x, underlineY, width, thickness), ink);
     }
 
     /// <summary>
@@ -252,7 +302,7 @@ internal static class ChatRows
     static void Add(MeitouUiRenderer renderer, List<ChatRow> rows, ChatEntry entry, int index, float width, float px)
     {
         string time = ChatInk.TimePrefix(entry);
-        if (entry.Channel is not { } channel)
+        if (entry.Topic is not { } topic)
         {
             AddNotice(renderer, rows, entry, time, index, width, px);
             return;
@@ -260,25 +310,38 @@ internal static class ChatRows
 
         if (entry.IsShout)
         {
-            AddShout(renderer, rows, entry, channel, time, index, width, px);
+            AddShout(renderer, rows, entry, topic, time, index, width, px);
             return;
         }
 
-        string tag = ChatInk.Letter(channel), name = entry.Sender + ": ";
+        string tag = ChatInk.Letter(topic, entry.CustomChannelName), name = ChatInk.NameLabel(entry);
         string head = tag + time + name;
         string full = head + entry.Text;
         var mentions = entry.Mentions.Select(m => m with { Start = head.Length + m.Start }).ToList();
         var lines = renderer.WrapText(full, width - MonoExcess(renderer, tag + time, px), px);
-        var (tagInk, nameInk) = (Ink(ChatInk.Tag(channel)), Ink(ChatInk.NameOf(entry)));
-        string? nameTooltip = entry.HasMeitou ? Loc.Tr("This player is carrying a Meitou weapon") : null;
+        var (tagInk, nameInk, textInk) = (Ink(ChatInk.Tag(topic)), Ink(ChatInk.NameOf(entry)), Ink(ChatInk.TextOf(entry)));
+        string? nameTooltip = ChatInk.NameTooltip(entry);
+        string? chTooltip = topic.IsCustom && entry.CustomChannelName.Length > 0 ? entry.CustomChannelName : null;
+        string? whisperReply = entry.Channel == ChatChannel.Whisper && !entry.IsOwn && entry.Sender.Length > 0 ? entry.Sender : null;
         int cursor = 0;
         for (int i = 0; i < lines.Count; i++)
         {
             bool spans = i == 0 && lines[0].StartsWith(head, StringComparison.Ordinal);
             int cut = spans ? head.Length : 0;
             var rowMentions = Locate(full, ref cursor, lines[i], mentions, cut);
-            var row = new ChatRow(lines[i][cut..], Ink(ChatInk.Text), "", tagInk, "", nameInk, index, rowMentions);
-            rows.Add(spans ? row with { Tag = tag, Name = name, Time = time, Channel = channel, NameTooltip = nameTooltip } : row);
+            var row = new ChatRow(lines[i][cut..], textInk, "", tagInk, "", nameInk, index, rowMentions);
+            rows.Add(spans
+                ? row with
+                {
+                    Tag = tag,
+                    Name = name,
+                    Time = time,
+                    Channel = topic,
+                    NameTooltip = nameTooltip,
+                    ChannelTooltip = chTooltip,
+                    WhisperReply = whisperReply,
+                }
+                : row);
         }
     }
 
@@ -286,10 +349,10 @@ internal static class ChatRows
     /// Adds a shouted <paramref name="entry"/>'s wrapped lines: the channel letter, time and sender name stay at <paramref name="px"/> while the text
     /// wraps and draws at <see cref="ShoutScale"/> times <paramref name="px"/>.
     /// </summary>
-    static void AddShout(MeitouUiRenderer renderer, List<ChatRow> rows, ChatEntry entry, ChatChannel channel, string time, int index, float width,
+    static void AddShout(MeitouUiRenderer renderer, List<ChatRow> rows, ChatEntry entry, ChatTopic topic, string time, int index, float width,
         float px)
     {
-        string tag = ChatInk.Letter(channel), name = entry.Sender + ": ";
+        string tag = ChatInk.Letter(topic, entry.CustomChannelName), name = ChatInk.NameLabel(entry);
         float textPx = px * ShoutScale;
         float bold = BoldOffset(textPx);
         float headW = renderer.MeasureMonoText(tag + time, px) + renderer.MeasureText(name, px);
@@ -297,19 +360,23 @@ internal static class ChatRows
         float firstW = width - headW - bold;
 
         var (lines, headOnFirst) = WrapShout(renderer, entry.Text, firstW, restW, textPx);
-        var (tagInk, nameInk) = (Ink(ChatInk.Tag(channel)), Ink(ChatInk.NameOf(entry)));
-        string? nameTooltip = entry.HasMeitou ? Loc.Tr("This player is carrying a Meitou weapon") : null;
+        var (tagInk, nameInk) = (Ink(ChatInk.Tag(topic)), Ink(ChatInk.NameOf(entry)));
+        string? nameTooltip = ChatInk.NameTooltip(entry);
+        string? chTooltip = topic.IsCustom && entry.CustomChannelName.Length > 0 ? entry.CustomChannelName : null;
         var mentions = entry.Mentions.ToList();
 
         if (!headOnFirst)
-            rows.Add(new ChatRow("", Ink(ChatInk.Text), tag, tagInk, name, nameInk, index, null, time, channel, nameTooltip));
+            rows.Add(new ChatRow("", Ink(ChatInk.Text), tag, tagInk, name, nameInk, index, null, time, topic, nameTooltip,
+                ChannelTooltip: chTooltip));
 
         int cursor = 0;
         for (int i = 0; i < lines.Count; i++)
         {
             var rowMentions = Locate(entry.Text, ref cursor, lines[i], mentions, 0);
             var row = new ChatRow(lines[i], Ink(ChatInk.Text), "", tagInk, "", nameInk, index, rowMentions, Shout: true);
-            rows.Add(headOnFirst && i == 0 ? row with { Tag = tag, Name = name, Time = time, Channel = channel, NameTooltip = nameTooltip } : row);
+            rows.Add(headOnFirst && i == 0
+                ? row with { Tag = tag, Name = name, Time = time, Channel = topic, NameTooltip = nameTooltip, ChannelTooltip = chTooltip }
+                : row);
         }
     }
 

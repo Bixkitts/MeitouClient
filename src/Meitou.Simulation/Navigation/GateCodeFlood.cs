@@ -7,7 +7,7 @@ namespace Meitou.Simulation.Navigation;
 /// The gate-code pass's walks over the navmesh under its gate filter, which never enters a door face (docs/game/pathfinding.md "Gate codes"): the
 /// connection test between two points (<c>FUN_1402ec580</c>) and the flood that writes a code into a region (<c>FUN_1402ed460</c>).
 /// </summary>
-internal sealed class GateCodeFlood
+internal sealed class GateCodeFlood : IDisposable
 {
     #region Connection
 
@@ -15,6 +15,37 @@ internal sealed class GateCodeFlood
     /// The footprint radius the connection search keeps clear when no race says otherwise (Greenlander's <c>pathfind footprint radius</c>).
     /// </summary>
     public const float DefaultFootprint = 4;
+
+    /// <summary>
+    /// Maximum polygons a bounded component probe explores before treating a gate side as open ground rather than a sealed pocket.
+    /// </summary>
+    const int ProbeLimit = 4096;
+
+    /// <summary>
+    /// Result of probing or exhaustively searching a gate side's reachable component under the gate filter.
+    /// </summary>
+    sealed class Pocket(bool exhaustive, bool squeezable, NavKeyRange[] reached, ZoneCoordinate[] zones)
+    {
+        /// <summary>
+        /// Whether <see cref="Reached"/> holds the face's entire reachable component.
+        /// </summary>
+        public readonly bool Exhaustive = exhaustive;
+
+        /// <summary>
+        /// Whether the face sits in a tiny dead end (<see cref="NavQuery.SqueezeCluster"/> or fewer polygons) where A* may squeeze out.
+        /// </summary>
+        public readonly bool Squeezable = squeezable;
+
+        /// <summary>
+        /// Coalesced reachable polygon keys when <see cref="Exhaustive"/> is true.
+        /// </summary>
+        public readonly NavKeyRange[] Reached = reached;
+
+        /// <summary>
+        /// Zones whose meshes and borders determine this result (all pocket zones when exhaustive, or the witness zones proving non-squeezability).
+        /// </summary>
+        public readonly ZoneCoordinate[] Zones = zones;
+    }
 
     /// <summary>
     /// The navmesh walked.
@@ -32,6 +63,11 @@ internal sealed class GateCodeFlood
     readonly NavAgent _agent;
 
     /// <summary>
+    /// Portal geometry and node lookup shared by this pass's connection searches.
+    /// </summary>
+    readonly GateSearchCache _search;
+
+    /// <summary>
     /// The connection tests remembered from earlier passes; null: every test is searched for.
     /// </summary>
     readonly GateConnectionMemo? _memo;
@@ -42,6 +78,31 @@ internal sealed class GateCodeFlood
     readonly HashSet<int> _searched = [];
 
     /// <summary>
+    /// Loaded-zone connected component id per zone slot: two points in different loaded islands cannot connect on the navmesh.
+    /// </summary>
+    readonly int[] _zoneComponent;
+
+    /// <summary>
+    /// Cached <see cref="GateFaces.TryFaceAbove"/> results for gate side points during this pass.
+    /// </summary>
+    readonly Dictionary<Vector3, (bool Found, NavRef Face)> _faces = [];
+
+    /// <summary>
+    /// Cached component probes and exhaustive search pockets for gate side faces during this pass.
+    /// </summary>
+    readonly Dictionary<long, Pocket> _pockets = [];
+
+    /// <summary>
+    /// Scratch buffer for sorting probed polygon keys into <see cref="NavKeyRange"/> runs.
+    /// </summary>
+    long[] _probeKeys = [];
+
+    /// <summary>
+    /// Scratch list for coalescing probed polygon keys into <see cref="NavKeyRange"/> runs.
+    /// </summary>
+    readonly List<NavKeyRange> _probeRanges = [];
+
+    /// <summary>
     /// The walks over <paramref name="world"/>; the connection search keeps <paramref name="footprint"/> clear, and a test
     /// <paramref name="memo"/> still holds the answer of is not searched for again.
     /// </summary>
@@ -50,8 +111,15 @@ internal sealed class GateCodeFlood
         _world = world;
         _query = new NavQuery(world);
         _agent = new NavAgent { Radius = footprint, DoorsClosed = true };
+        _search = new GateSearchCache(_query, footprint);
         _memo = memo;
+        _zoneComponent = ComputeZoneComponents(world);
     }
+
+    /// <summary>
+    /// Gives back the connection search's pooled storage when the pass finishes.
+    /// </summary>
+    public void Dispose() => _search.Dispose();
 
     /// <summary>
     /// <c>FUN_1402ec580</c>: whether a path search under the gate filter, for the footprint, joins the faces at <paramref name="a"/> and
@@ -60,20 +128,236 @@ internal sealed class GateCodeFlood
     /// </summary>
     public bool Connected(Vector3 a, Vector3 b)
     {
-        if (_memo is null) return Search(a, b, null);
-        if (_memo.TryGet(_world, a, b, out bool known)) return known;
+        if (!TryFace(a, out var from) || !TryFace(b, out var to)) return false;
+        if (from == to) return true;
+        if (_zoneComponent[from.Zone] != _zoneComponent[to.Zone]) return false;
+        if (_memo is not null && _memo.TryGet(_world, a, b, out bool known)) return known;
+
+        if (TryPocketAnswer(from, to, out bool pocketConnected, out var primary, out var witness))
+        {
+            RecordPocketMemo(a, b, pocketConnected, primary, witness);
+            return pocketConnected;
+        }
+
+        if (_memo is null) return Search(from, a, to, b, null);
 
         _memo.Reading.Clear();
-        bool connected = Search(a, b, _memo.Reading);
-        _memo.Put(_world, a, b, connected);
+        bool connected = Search(from, a, to, b, _memo.Reading);
+        _memo.Put(_world, a, b, connected, searched: true);
         return connected;
+    }
+
+    /// <summary>
+    /// Answers reachability between <paramref name="from"/> and <paramref name="to"/> from bounded component probes when either side sits in a
+    /// sealed pocket and <paramref name="from"/> cannot trigger <see cref="NavQuery.SqueezeCluster"/> escape.
+    /// </summary>
+    bool TryPocketAnswer(NavRef from, NavRef to, out bool connected, out Pocket? primary, out Pocket? witness)
+    {
+        var fromPocket = Probe(from);
+        if (fromPocket.Exhaustive && !fromPocket.Squeezable)
+        {
+            connected = NavKeyRange.Contains(fromPocket.Reached, to.Key);
+            primary = fromPocket;
+            witness = null;
+            return true;
+        }
+
+        if (!fromPocket.Squeezable)
+        {
+            var toPocket = Probe(to);
+            if (toPocket.Exhaustive && !toPocket.Squeezable)
+            {
+                connected = NavKeyRange.Contains(toPocket.Reached, from.Key);
+                primary = toPocket;
+                witness = fromPocket;
+                return true;
+            }
+        }
+
+        connected = false;
+        primary = null;
+        witness = null;
+        return false;
+    }
+
+    /// <summary>
+    /// Stores a pocket-derived connection answer in <see cref="_memo"/> against only the endpoint blocks and pocket zones it depended on.
+    /// </summary>
+    void RecordPocketMemo(Vector3 a, Vector3 b, bool connected, Pocket? primary, Pocket? witness)
+    {
+        if (_memo is null) return;
+
+        var read = _memo.Reading;
+        read.Clear();
+        AddBlock(read, a);
+        AddBlock(read, b);
+        if (primary is not null) AddZones(read, primary.Zones);
+        if (witness is not null) AddZones(read, witness.Zones);
+        _memo.Put(_world, a, b, connected, searched: false);
+    }
+
+    /// <summary>
+    /// Runs a bounded breadth-first probe from <paramref name="start"/> under the gate filter, caching whether it sits in a squeezable dead end,
+    /// a sealed pocket of at most <see cref="ProbeLimit"/> polygons, or a larger open component.
+    /// </summary>
+    Pocket Probe(NavRef start)
+    {
+        if (_pockets.TryGetValue(start.Key, out var cached)) return cached;
+
+        _seen.Clear();
+        _reached.Clear();
+        _searched.Clear();
+        _seen.Add(start.Key);
+        _reached.Add(start);
+        _searched.Add(start.Zone);
+
+        bool exhausted = true;
+        for (int i = 0; i < _reached.Count; i++)
+        {
+            if (_reached.Count > ProbeLimit)
+            {
+                exhausted = false;
+                break;
+            }
+
+            var from = _reached[i];
+            var mesh = _world.Mesh(from.Zone);
+            var edges = mesh.EdgesOf(from.Polygon);
+            while (edges.Next(out int edge, out int to))
+                VisitProbe(from, mesh, edge, new NavRef(from.Zone, to));
+
+            foreach (var link in _world.LinksOf(from))
+                VisitProbe(from, mesh, link.Edge, link.To);
+        }
+
+        var pocket = BuildPocket(exhausted);
+        _pockets[start.Key] = pocket;
+        return pocket;
+    }
+
+    /// <summary>
+    /// Enqueues an unseen passable neighbour during a bounded component probe.
+    /// </summary>
+    void VisitProbe(NavRef from, ZoneNavMesh mesh, int edge, NavRef to)
+    {
+        if (_seen.Contains(to.Key) || !Passable(to) || !_query.Fits(from, edge, to, _agent.Radius)) return;
+
+        _seen.Add(to.Key);
+        _reached.Add(to);
+        if (_reached.Count <= ProbeLimit) _searched.Add(to.Zone);
+    }
+
+    /// <summary>
+    /// Materialises the current probe buffers into a compact <see cref="Pocket"/> summary.
+    /// </summary>
+    Pocket BuildPocket(bool exhausted)
+    {
+        if (!exhausted) return new Pocket(exhaustive: false, squeezable: false, [], CollectWitnessZones());
+        if (_reached.Count <= NavQuery.SqueezeCluster) return new Pocket(exhaustive: false, squeezable: true, [], []);
+
+        int count = _reached.Count;
+        if (_probeKeys.Length < count) _probeKeys = new long[Math.Max(count, _probeKeys.Length * 2)];
+        for (int i = 0; i < count; i++) _probeKeys[i] = _reached[i].Key;
+
+        var ranges = NavKeyRange.Coalesce(_probeKeys.AsSpan(0, count), _probeRanges);
+        return new Pocket(exhaustive: true, squeezable: false, ranges, CollectSearchedZones());
+    }
+
+    /// <summary>
+    /// Returns the zones of the first <see cref="NavQuery.SqueezeCluster"/> + 1 probed polygons, enough to certify non-squeezability.
+    /// </summary>
+    ZoneCoordinate[] CollectWitnessZones()
+    {
+        _searched.Clear();
+        int limit = Math.Min(_reached.Count, NavQuery.SqueezeCluster + 1);
+        for (int i = 0; i < limit; i++) _searched.Add(_reached[i].Zone);
+        return CollectSearchedZones();
+    }
+
+    /// <summary>
+    /// Converts the current <see cref="_searched"/> zone slots into zone coordinates.
+    /// </summary>
+    ZoneCoordinate[] CollectSearchedZones()
+    {
+        var zones = new ZoneCoordinate[_searched.Count];
+        int i = 0;
+        foreach (int slot in _searched)
+        {
+            var mesh = _world.Mesh(slot);
+            zones[i++] = new ZoneCoordinate(mesh.ZoneX, mesh.ZoneZ);
+        }
+
+        return zones;
+    }
+
+    /// <summary>
+    /// Adds every zone in <paramref name="zones"/> to <paramref name="read"/>.
+    /// </summary>
+    static void AddZones(HashSet<ZoneCoordinate> read, ZoneCoordinate[] zones)
+    {
+        foreach (var zone in zones) read.Add(zone);
+    }
+
+    /// <summary>
+    /// Resolves and caches <see cref="GateFaces.TryFaceAbove"/> for <paramref name="at"/> for the duration of this pass.
+    /// </summary>
+    bool TryFace(Vector3 at, out NavRef face)
+    {
+        if (_faces.TryGetValue(at, out var cached))
+        {
+            face = cached.Face;
+            return cached.Found;
+        }
+
+        bool found = GateFaces.TryFaceAbove(_world, at, out face);
+        _faces[at] = (found, face);
+        return found;
+    }
+
+    /// <summary>
+    /// Assigns each loaded zone slot of <paramref name="world"/> a connected component id over 8-neighbour loaded zone adjacency.
+    /// </summary>
+    static int[] ComputeZoneComponents(NavWorld world)
+    {
+        int count = world.ZoneCount;
+        var comp = new int[count];
+        if (count == 0) return comp;
+
+        var queue = new Queue<int>();
+        int next = 0;
+        for (int s = 0; s < count; s++)
+        {
+            if (comp[s] != 0) continue;
+
+            comp[s] = ++next;
+            queue.Enqueue(s);
+            while (queue.Count > 0)
+            {
+                var mesh = world.Mesh(queue.Dequeue());
+                for (int dz = -1; dz <= 1; dz++)
+                {
+                    for (int dx = -1; dx <= 1; dx++)
+                    {
+                        if (dx == 0 && dz == 0) continue;
+
+                        if (world.TryGetSlot(new ZoneCoordinate(mesh.ZoneX + dx, mesh.ZoneZ + dz), out int neighbour) && comp[neighbour] == 0)
+                        {
+                            comp[neighbour] = next;
+                            queue.Enqueue(neighbour);
+                        }
+                    }
+                }
+            }
+        }
+
+        return comp;
     }
 
     /// <summary>
     /// The connection test itself. The zones its answer comes from are added to <paramref name="read"/> (null: not wanted): the 3 x 3 blocks
     /// the two points' faces are looked for in (<see cref="GateFaces.TryFaceAbove"/>) and the zones the search reached.
     /// </summary>
-    bool Search(Vector3 a, Vector3 b, HashSet<ZoneCoordinate>? read)
+    bool Search(NavRef from, Vector3 a, NavRef to, Vector3 b, HashSet<ZoneCoordinate>? read)
     {
         if (read is not null)
         {
@@ -81,12 +365,15 @@ internal sealed class GateCodeFlood
             AddBlock(read, b);
         }
 
-        if (!GateFaces.TryFaceAbove(_world, a, out var from) || !GateFaces.TryFaceAbove(_world, b, out var to)) return false;
-        if (from == to) return true;
+        bool found = _query.GateConnected(from, a, to, b, _agent, _search);
+        if (!found && NavQuery.LastSearchExhaustive)
+        {
+            _searched.Clear();
+            NavQuery.AddZonesOfLastSearch(_searched);
+            _pockets[from.Key] = new Pocket(exhaustive: true, squeezable: false, NavQuery.LastSearchReachedRanges(), CollectSearchedZones());
+        }
 
-        bool found = _query.FindCorridor(from, a, to, b, _agent) is not null;
         if (read is not null) AddSearched(read);
-
         return found;
     }
 
@@ -121,11 +408,21 @@ internal sealed class GateCodeFlood
     /// <summary>
     /// <c>NavMesh::getGateCode</c> at <paramref name="at"/> over <paramref name="codes"/>.
     /// </summary>
-    public int CodeAt(Vector3 at, Dictionary<long, int> codes) => GateFaces.CodeAt(_world, codes, at);
+    public int CodeAt(Vector3 at, int[]?[] codes) => GateFaces.CodeAt(_world, codes, at);
 
     #endregion
 
     #region Flood
+
+    /// <summary>
+    /// Breadth-first walk order, also the list to label after a successful flood. Reused for each seed of this pass.
+    /// </summary>
+    readonly List<NavRef> _reached = [];
+
+    /// <summary>
+    /// Polygon keys enqueued for the current seed.
+    /// </summary>
+    readonly HashSet<long> _seen = [];
 
     /// <summary>
     /// The flood crosses only edges whose nearest point lies within this of its start, seen from above (<b>Verified</b>, <c>FUN_1402ed460</c>: search
@@ -171,14 +468,20 @@ internal sealed class GateCodeFlood
     /// <c>FUN_1402ed460</c> for one code: floods from the face at <paramref name="seed"/> under the gate filter, within <see cref="FloodRadius"/>,
     /// and writes <paramref name="code"/> into every face reached, unless the start face has a code already or the flood fails.
     /// </summary>
-    public Outcome Flood(int code, Vector3 seed, Dictionary<long, int> codes)
+    public Outcome Flood(int code, Vector3 seed, int[]?[] codes)
     {
         if (!GateFaces.TryFaceAbove(_world, seed, out var start)) return Outcome.NoStart;
-        if (codes.ContainsKey(start.Key)) return Outcome.Labelled;
+        if (codes[start.Zone] is { } startZone && startZone[start.Polygon] > 0) return Outcome.Labelled;
         if (Reach(start, new Vector2(seed.X, seed.Z)) is not { } reached) return Outcome.Failed;
 
         foreach (var r in reached)
-            if (!GateFaces.IsDoor(_world.Mesh(r.Zone), r.Polygon)) codes[r.Key] = code;
+        {
+            var mesh = _world.Mesh(r.Zone);
+            if (GateFaces.IsDoor(mesh, r.Polygon)) continue;
+
+            var zone = codes[r.Zone] ??= new int[mesh.PolygonCount];
+            zone[r.Polygon] = code;
+        }
 
         return Outcome.Written;
     }
@@ -190,31 +493,50 @@ internal sealed class GateCodeFlood
     /// </summary>
     List<NavRef>? Reach(NavRef start, Vector2 seed)
     {
-        var reached = new List<NavRef> { start };
-        var seen = new HashSet<long> { start.Key };
-        var queue = new Queue<NavRef>();
-        queue.Enqueue(start);
         if (AtOpenEdge(start)) return null;
 
-        int steps = 0;
-        while (queue.TryDequeue(out var r))
+        _seen.Clear();
+        _seen.Add(start.Key);
+        _reached.Clear();
+        _reached.Add(start);
+
+        for (int i = 0; i < _reached.Count; i++)
         {
-            if (++steps > FloodIterations) return null;
+            if (i >= FloodIterations) return null;
 
-            foreach (var (n, edge, a, b) in Around(r))
+            var from = _reached[i];
+            var mesh = _world.Mesh(from.Zone);
+            var edges = mesh.EdgesOf(from.Polygon);
+            while (edges.Next(out int edge, out int to))
             {
-                if (!Passable(n) || DistanceToEdge(seed, a, b) > FloodRadius || seen.Contains(n.Key)) continue;
-                if (!_query.Fits(r, edge, n, _agent.Radius)) continue;
+                if (!Visit(seed, from, mesh, edge, new NavRef(from.Zone, to))) return null;
+            }
 
-                seen.Add(n.Key);
-                if (AtOpenEdge(n)) return null;
-
-                reached.Add(n);
-                queue.Enqueue(n);
+            foreach (var link in _world.LinksOf(from))
+            {
+                if (!Visit(seed, from, mesh, link.Edge, link.To)) return null;
             }
         }
 
-        return reached;
+        return _reached;
+    }
+
+    /// <summary>
+    /// Enqueues an unseen neighbour across a usable portal. Only an open boundary aborts the flood.
+    /// </summary>
+    bool Visit(Vector2 seed, NavRef from, ZoneNavMesh mesh, int edge, NavRef to)
+    {
+        if (_seen.Contains(to.Key) || !Passable(to)) return true;
+
+        var poly = mesh.Polygons[from.Polygon];
+        var a = mesh.Vertices[poly[edge]];
+        var b = mesh.Vertices[poly[(edge + 1) % poly.Length]];
+        if (DistanceToEdge(seed, a, b) > FloodRadius || !_query.Fits(from, edge, to, _agent.Radius)) return true;
+        if (AtOpenEdge(to)) return false;
+
+        _seen.Add(to.Key);
+        _reached.Add(to);
+        return true;
     }
 
     /// <summary>
@@ -281,33 +603,7 @@ internal sealed class GateCodeFlood
     /// <summary>
     /// Whether the gate filter lets a walk enter the polygon: kept and not a door's (<c>GateFilter</c>: face data 4 and 5 are refused).
     /// </summary>
-    bool Passable(NavRef r)
-    {
-        var m = _world.Mesh(r.Zone);
-        return m.Kept[r.Polygon] && !GateFaces.IsDoor(m, r.Polygon);
-    }
-
-    /// <summary>
-    /// The polygons next to <paramref name="r"/> with the edge between (its index in <paramref name="r"/> and its ends): behind its edges, across its
-    /// own links and across the zone borders.
-    /// </summary>
-    IEnumerable<(NavRef To, int Edge, Vector3 A, Vector3 B)> Around(NavRef r)
-    {
-        var m = _world.Mesh(r.Zone);
-        var poly = m.Polygons[r.Polygon];
-        for (int k = 0; k < poly.Length; k++)
-        {
-            int q = m.Neighbours[r.Polygon][k];
-            if (q >= 0) yield return (new NavRef(r.Zone, q), k, m.Vertices[poly[k]], m.Vertices[poly[(k + 1) % poly.Length]]);
-        }
-
-        var own = m.LinksOf(r.Polygon).ToArray();
-        for (int i = 0; i + 1 < own.Length; i += 2)
-            yield return (new NavRef(r.Zone, own[i + 1]), own[i], m.Vertices[poly[own[i]]], m.Vertices[poly[(own[i] + 1) % poly.Length]]);
-
-        foreach (var link in _world.LinksOf(r).ToArray())
-            yield return (link.To, link.Edge, m.Vertices[poly[link.Edge]], m.Vertices[poly[(link.Edge + 1) % poly.Length]]);
-    }
+    bool Passable(NavRef r) => GateFaces.Passable(_world.Mesh(r.Zone), r.Polygon);
 
     #endregion
 }

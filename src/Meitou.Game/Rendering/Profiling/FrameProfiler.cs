@@ -297,7 +297,7 @@ public sealed class FrameProfiler : IDisposable
         StageClock.Ms[StageClock.Sim] = _outsideSim;
         _outsideSim = 0;
         StageClock.Profiler = this;
-        if (_timer is not null) _timer.BeginFrame(_slot, Showing == Mode.Gpu);
+        if (_timer is not null) _timer.BeginFrame(_slot, Showing == Mode.Gpu || TimeGpu);
         else Stamp(-1);
     }
 
@@ -669,6 +669,11 @@ public sealed class FrameProfiler : IDisposable
     public Mode Showing { get; set; }
 
     /// <summary>
+    /// A backend with its own stage timer times the GPU stages whatever the chart shows (a play bench sweep's stage pass, without drawing the chart).
+    /// </summary>
+    internal bool TimeGpu { get; set; }
+
+    /// <summary>
     /// Frames whose GPU stage times have been read (at most <see cref="History"/>).
     /// </summary>
     public int GpuFrames => _gpuCount;
@@ -961,6 +966,11 @@ public sealed class FrameProfiler : IDisposable
     /// The VRAM pie, the header's figures and the VRAM dump (<see cref="VramPanel"/>); null without Vulkan.
     /// </summary>
     readonly VramPanel? _vramPanel;
+
+    /// <summary>
+    /// Whether there is a VRAM pie to show (<see cref="ShowVram"/>).
+    /// </summary>
+    public bool HasVram => _vramPanel is not null;
 
     /// <summary>
     /// The VRAM pie at the top right is shown (Shift+F12 in the game), with the profiler chart or without it.

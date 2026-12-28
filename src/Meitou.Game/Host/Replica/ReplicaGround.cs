@@ -26,6 +26,12 @@ sealed class ReplicaGround
     long _mapRevision = -1;
 
     /// <summary>
+    /// Forces the next <see cref="Take"/> call to republish terrain and map patches to <see cref="TerrainEditLayer.Shared"/> (used after returning
+    /// from live replay rewind).
+    /// </summary>
+    public void ForceRepublish() => (_terrainRevision, _mapRevision) = (-1, -1);
+
+    /// <summary>
     /// Publishes the patches of <paramref name="snapshot"/> (a frame of <paramref name="epoch"/>) when they changed since the last call.
     /// </summary>
     public void Take(WorldSnapshot snapshot, long epoch)
@@ -41,7 +47,7 @@ sealed class ReplicaGround
         if (snapshot.MapPatchesRevision != _mapRevision)
         {
             _mapRevision = snapshot.MapPatchesRevision;
-            TerrainEditLayer.Shared.PublishMaps(MapsOf(snapshot.MapPatches));
+            TerrainEditLayer.Shared.PublishMaps(MapsOf(snapshot.MapPatches).WithOrigin(snapshot.MapOrigin.X, snapshot.MapOrigin.Z));
         }
     }
 

@@ -61,8 +61,8 @@ sealed class PlayerTalks(DialogueSystem dialogue)
     }
 
     /// <summary>
-    /// One walk: dropped once its talker no longer runs the order; a target gone or down ends the task; in talk range while no conversation is open
-    /// it arrives, else walks on (a walk with no way there ends the task).
+    /// One walk: dropped once its talker no longer runs the order; a target gone, down or recruited by now ends the task; in talk
+    /// range while no conversation is open it arrives, else walks on (a walk with no way there ends the task).
     /// </summary>
     void StepOne(World world, Talk talk)
     {
@@ -81,7 +81,17 @@ sealed class PlayerTalks(DialogueSystem dialogue)
             return;
         }
 
-        if (dialogue.WindowBusy(SeatOf(world, world.Characters.Cold(p)!, talk.Target).Id, talk.Target)) return;
+        // Another player recruited it while this talker walked or waited: it is no NPC to talk to any more, and its hiring talk would only take the
+        // money (#3654). A Trade order may be for a player character that keeps a shop.
+        if (world.IsMultiplayer && !talk.Trade && table.Cold(n) is { IsPlayer: true } joined)
+        {
+            DialogueSystem.TellJoined(world, table.Cold(p)!, joined);
+            Finish(world, talk, p);
+            return;
+        }
+
+        bool shared = talk.Trade || dialogue.Trades(world, n);
+        if (dialogue.WindowBusy(SeatOf(world, world.Characters.Cold(p)!, talk.Target).Id, talk.Target, shared)) return;
 
         if (DialogueSystem.InTalkRange(world, p, n))
         {

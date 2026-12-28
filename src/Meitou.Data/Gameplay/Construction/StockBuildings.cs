@@ -5,12 +5,13 @@ namespace Meitou.Data.Gameplay.Construction;
 
 /// <summary>
 /// Town buildings made researchable (docs/game/buildings-production.md "Stock town buildings"): the base game's complete buildings and furniture
-/// that no research unlocks (the swamp towns' buildings, the Lagoon and old houses, the Hive Commune Hut, tier V walls, old storage, shop counters,
-/// lights, cages and more), each listed in a research of the game's own tree that unlocks the player's buildings of its size or use. Where the
-/// game's record carries a price in line with the player's buildings, the record itself is listed, so its upgrade chain still works; where its price
-/// is a placeholder no player ever paid (50 Building Material on a hut, 300 on a stool) or it needs a name, a built-in copy with a new price is
-/// listed instead. The game's records are not changed, so towns, their prices for sale and their names stay as the game has them, and the World's
-/// <c>StockBuildings</c> switch (off by default) decides whether the build menu offers any of them.
+/// that no research unlocks (the swamp towns' buildings, the Lagoon houses, the Metal Wallhouse and Warehouse, tier V walls, storage, lights, cages
+/// and more), each listed in a research of the game's own tree that unlocks the player's buildings of its size or use. Where the game's record carries
+/// a price in line with the player's buildings, the record itself is listed, so its upgrade chain still works; where its price is a placeholder no player
+/// ever paid (50 Building Material on a hut, 300 on a partition) or it needs a name, a built-in copy with a new price is listed instead. The game's
+/// records are not changed except for tier V defensive wall and gate scale and vertex colours (<see cref="FixTierFiveWalls"/>), so towns, their
+/// prices for sale and their names stay as the game has them, and the World's <c>StockBuildings</c> switch (off by default) decides whether the build
+/// menu offers any of them.
 /// <para>
 /// A building that any research already lists, from any data file or code mod's data phase, is left wholly to that mod: it is listed in no further
 /// research (a copy is still made, so a save that holds one built keeps it). The pass runs after every data file and every code mod's data phase
@@ -25,6 +26,11 @@ public static class StockBuildings
     /// What a copy's string id adds to the town record's.
     /// </summary>
     public const string IdSuffix = ".STOCK";
+
+    /// <summary>
+    /// What the full-size copy of a tier V wall record adds to its string id (<see cref="FullSizeOf"/>).
+    /// </summary>
+    const string FullSizeSuffix = ".FULLSIZE";
 
     /// <summary>
     /// <see cref="Entry.Materials"/> of an entry that keeps the town record's own price.
@@ -106,16 +112,6 @@ public static class StockBuildings
     const string ItemStorage = "1886-gamedata.base";
 
     /// <summary>
-    /// Storage Boxes (gamedata.base): stone and Building Material boxes.
-    /// </summary>
-    const string StorageBoxes = "1884-gamedata.base";
-
-    /// <summary>
-    /// Storage Boxes: Ore (gamedata.base).
-    /// </summary>
-    const string OreBoxes = "2948-gamedata.base";
-
-    /// <summary>
     /// Storage Boxes: Farming (gamedata.base): the Water Tank.
     /// </summary>
     const string FarmingBoxes = "2949-gamedata.base";
@@ -136,11 +132,6 @@ public static class StockBuildings
     const string GrogDistillation = "52281-rebirth.mod";
 
     /// <summary>
-    /// Public Sales (gamedata.base): the Shop Counter.
-    /// </summary>
-    const string PublicSales = "2051-gamedata.base";
-
-    /// <summary>
     /// Basic Furniture (rebirth.mod).
     /// </summary>
     const string BasicFurniture = "62165-rebirth.mod";
@@ -149,11 +140,6 @@ public static class StockBuildings
     /// Random Furniture (rebirth.mod).
     /// </summary>
     const string RandomFurniture = "62167-rebirth.mod";
-
-    /// <summary>
-    /// Beds (rebirth.mod).
-    /// </summary>
-    const string Beds = "42179-rebirth.mod";
 
     /// <summary>
     /// Cooking (rebirth.mod).
@@ -188,7 +174,7 @@ public static class StockBuildings
     /// </summary>
     static readonly Entry[] Entries =
     [
-        // Swamp towns, Metal and Hive buildings: copies, the town records' own counts (50 Building Material on most) were never paid by a player.
+        // Swamp towns and Metal buildings: copies, the town records' own counts (50 Building Material on most) were never paid by a player.
         new("5183-TwoStorey.mod", SmallHouse, 4, 1),                                                   // Swamp Shack, 5,184 walkable
         new("5237-D-TwoStorey.mod", SmallHouse, 3, 1),                                                 // Swamp Store, 3,712
         new("5226-TwoStorey.mod", SmallHouse, 3),                                                      // Swamp Platform Small
@@ -207,21 +193,12 @@ public static class StockBuildings
         new("50625-Newwworld.mod", MakeshiftWalls, 12),                                                // Swamp Lookout Tower
         new("51838-Newwworld.mod", MakeshiftWalls),                                                    // Swamp Fence (a wall line), 1
         new("5204-TwoStorey.mod", ItemStorage, 5, 3, Name: () => Loc.Tr("Swamp Water Tank")),          // "Tank unused", holds water
-        new("40599-Newwworld.mod", MediumShells, 16),                                                  // Hive Commune Hut, 32,640
-        new("40615-Newwworld.mod", MediumShells, 1, Name: () => Loc.Tr("Hive Doorway Plug {1}", "A")), // "HIVE Door A", snaps into the hut
-        new("40618-Newwworld.mod", MediumShells, 1, Name: () => Loc.Tr("Hive Doorway Plug {1}", "B")),
-        new("40619-Newwworld.mod", MediumShells, 1, Name: () => Loc.Tr("Hive Doorway Plug {1}", "C")),
-        new("62859-Newwworld.mod", RandomFurniture),                                                   // Hive Queen Throne, a seat, 4
 
         // Houses and tents.
         new("56171-Newwworld.mod", SmallHouse),                                                        // Storm House Lagoon Version, 16 as Storm House
         new("56173-Newwworld.mod", MediumShells),                                                      // L-House Lagoon, 35 as the L-House
         new("56729-Newwworld.mod", LargeShells),                                                       // Snailhouse Lagoon, 40 as the Snailhouse
-        new("3793-TwoStorey.mod", SmallHouse),                                                         // Old Storm House, 20, the Storm House's 31,239
         new("2630-Cannibals.mod", SmallHouse),                                                         // Cannibal Shack, 5 for 9,706
-        new("778-gamedata.base", SmallHouse, 5),                                                       // Old Small Shack, 7,325 (own 15)
-        new("772-gamedata.base", SmallHouse, 6),                                                       // Old House, 12,616 (own 20)
-        new("611-gamedata.base", MediumShells, 9),                                                     // Saloon, 17,984 (own 30)
         new("2614-Cannibals.mod", ScrapTent),                                                          // Small Tent, 2
         new("2330-Cannibals.mod", ScrapTent),                                                          // Medium Tent, 3
         new("12853-nodes_otto.mod", RandomFurniture),                                                  // Market Tent Small, 3
@@ -238,16 +215,15 @@ public static class StockBuildings
         new("50606-Newwworld.mod", RandomFurniture),                                                   // Carpet: Rusty Rug
         new("56107-Newwworld.mod", RandomFurniture),                                                   // Throne
         new("56109-Newwworld.mod", RandomFurniture),                                                   // Throne Platform
+        new("62859-Newwworld.mod", RandomFurniture),                                                   // Hive Queen Throne, a seat, 4
         new("5360-furniture_otto.mod", BasicFurniture),                                                // Wall Shelf 1
         new("12618-nodes_otto.mod", BasicFurniture),                                                   // Wall Shelf 2
         new("888-gamedata.base", RandomFurniture, Like: "5431-new_furniture_otto.mod"),                // Partition (own 300), as the Interior Wall
         new("664-gamedata.base", BasicFurniture, Like: "3470-otto.mod"),                               // Shelves (own 300), as the Shelf
-        new("665-gamedata.base", BasicFurniture, Like: "3468-otto.mod"),                               // Old Stool (own 300), as the Stool
         new("891-gamedata.base", BasicFurniture, Like: "3472-otto.mod", Name: () => Loc.Tr("Barrel Table {1}", "A")),  // "barrelTable", as the Table
         new("892-gamedata.base", BasicFurniture, Like: "3472-otto.mod", Name: () => Loc.Tr("Barrel Table {1}", "B")),  // "barrelTable2"
-        new("880-gamedata.base", Beds),                                                                // Old Bed, 4
 
-        // Storage and shop counters.
+        // Storage.
         new("5465-new_furniture_otto.mod", ItemStorage),                                               // Large Basket
         new("3464-otto.mod", ItemStorage),                                                             // Safe
         new("879-gamedata.base", ItemStorage),                                                         // Secure Wooden Chest
@@ -268,13 +244,7 @@ public static class StockBuildings
         new("5352-furniture_otto.mod", RumBrewing),                                                    // Five Booze Barrels
         new("49382-rebirth.mod", RumBrewing),                                                          // Booze Barrel
         new("43910-rebirth.mod", RumBrewing),                                                          // Booze Barrel Table
-        new("1871-gamedata.base", StorageBoxes),                                                       // Storage: Building Materials (old)
-        new("1500-gamedata.base", StorageBoxes),                                                       // Storage: Stones (old)
-        new("1870-gamedata.base", OreBoxes),                                                           // Storage: Ore (old)
-        new("2732-gamedata.base", OreBoxes),                                                           // Storage: Steel Bars (old)
         new("1950-gamedata.base", FarmingBoxes),                                                       // Water Tower
-        new("887-gamedata.base", PublicSales),                                                         // Shop Counter Old
-        new("655-gamedata.base", PublicSales),                                                         // Shop Counter Large old
 
         // Machines, cages and lights.
         new("5354-furniture_otto.mod", GrogDistillation),                                              // Brewing Booze Barrels, makes grog
@@ -306,24 +276,82 @@ public static class StockBuildings
     ];
 
     /// <summary>
+    /// Copies of retired town buildings (deprecated "old" buildings, the Saloon, the Hive Commune Hut and its doorway plugs) that used to be listed
+    /// here; still added to the database so a save holding one built keeps it, but listed in no research and hidden from the level editor.
+    /// </summary>
+    static readonly Entry[] RetiredCopies =
+    [
+        new("778-gamedata.base", "", 5),                                                               // Old Small Shack, 7,325 (own 15)
+        new("772-gamedata.base", "", 6),                                                               // Old House, 12,616 (own 20)
+        new("665-gamedata.base", "", Like: "3468-otto.mod"),                                           // Old Stool (own 300), as the Stool
+        new("611-gamedata.base", "", 9),                                                               // Saloon, 17,984 (own 30)
+        new("40599-Newwworld.mod", "", 16),                                                            // Hive Commune Hut, 32,640
+        new("40615-Newwworld.mod", "", 1, Name: () => Loc.Tr("Hive Doorway Plug {1}", "A")),           // "HIVE Door A", snaps into the hut
+        new("40618-Newwworld.mod", "", 1, Name: () => Loc.Tr("Hive Doorway Plug {1}", "B")),
+        new("40619-Newwworld.mod", "", 1, Name: () => Loc.Tr("Hive Doorway Plug {1}", "C")),
+    ];
+
+    /// <summary>
     /// The string ids of every building the table lists, copies and town records, in table order (whether or not this load listed them; which are
     /// held back: <see cref="BuiltInBuildings.Withheld"/>).
     /// </summary>
     public static IReadOnlyList<string> Ids { get; } = [.. Entries.Select(e => e.Id)];
 
     /// <summary>
-    /// The copies' string ids.
+    /// The copies' string ids, including retired copies kept for save compatibility.
     /// </summary>
-    static readonly HashSet<string> CopyIds = new(Entries.Where(e => e.IsCopy).Select(e => e.Id), StringComparer.Ordinal);
+    static readonly HashSet<string> CopyIds = new(
+        Entries
+            .Concat(RetiredCopies)
+            .Where(e => e.IsCopy)
+            .Select(e => e.Id),
+        StringComparer.Ordinal);
 
     /// <summary>
     /// Whether <paramref name="id"/> is a copy this pass made in <paramref name="db"/>: a record only Meitou has, unlike the town records it lists.
     /// </summary>
-    public static bool IsCopy(GameDatabase db, string id) => CopyIds.Contains(id) && db.BuiltInRecords.Contains(id);
+    public static bool IsCopy(GameDatabase db, string id) =>
+        (CopyIds.Contains(id) || id.EndsWith(FullSizeSuffix, StringComparison.Ordinal)) && db.BuiltInRecords.Contains(id);
+
+    /// <summary>
+    /// The full-size copy of the tier V wall, wall piece or gate <paramref name="id"/>, for the ones built before v0.54.0 gave tier V its smaller
+    /// scale; null for any other record, or one <see cref="FixTierFiveWalls"/> left alone.
+    /// </summary>
+    public static GameRecord? FullSizeOf(GameDatabase db, string id) =>
+        db.BuiltInRecords.Contains(id + FullSizeSuffix) ? db.Find(id + FullSizeSuffix) : null;
+
+    /// <summary>
+    /// The game's own record behind a full-size copy, which is what a save names; any other id as it is.
+    /// </summary>
+    public static string WithoutFullSize(string id) =>
+        id.EndsWith(FullSizeSuffix, StringComparison.Ordinal) ? id[..^FullSizeSuffix.Length] : id;
 
     #endregion
 
     #region Adding
+
+    /// <summary>
+    /// Defensive Wall V (<c>gamedata.base</c>): <c>link length</c> 300 and mesh length 300 match tiers III/IV (scale 0.85), but <c>scale</c> is left
+    /// at 1 in the unused stock record.
+    /// </summary>
+    const string DefensiveWallV = "2940-Walls2.mod";
+
+    /// <summary>
+    /// Defensive Gate V (<c>gamedata.base</c>): <c>link length</c> 255 matches tiers III/IV (scale 0.85), but <c>scale</c> is left at 1 in the
+    /// unused stock record.
+    /// </summary>
+    const string DefensiveGateV = "2935-Walls2.mod";
+
+    /// <summary>
+    /// The scale shared by Defensive Wall/Gate III, IV and Ramp III-V.
+    /// </summary>
+    const float TierFiveWallScale = 0.85f;
+
+    /// <summary>
+    /// The bool of a MATERIAL_SPEC (Meitou's own) that draws its meshes without their vertex colours, which the game multiplies every building's
+    /// texture by.
+    /// </summary>
+    public const string NoVertexColours = "meitou no vertex colours";
 
     /// <summary>
     /// Adds a copy of each copied table building to <paramref name="db"/> and lists each table building, copy or town record, in its research's
@@ -335,7 +363,7 @@ public static class StockBuildings
     internal static void Add(GameDatabase db)
     {
         var claimed = Claimed(db);
-        var made = Made(db);
+        var made = Made(db, Entries);
         var listed = Listed(db, made, claimed);
         foreach (var (record, entry) in made.Values)
         {
@@ -347,16 +375,87 @@ public static class StockBuildings
             if (!entry.IsCopy) db.MarkBuiltIn(record.StringId);
             ResearchGate.Enable(db, entry.Research, record.StringId);
         }
+
+        foreach (var (record, _) in Made(db, RetiredCopies).Values)
+        {
+            db.AddBuiltIn(record);
+            if (!claimed.Contains(record.StringId)) db.MarkBuiltIn(record.StringId);
+        }
+
+        FixTierFiveWalls(db, listed);
     }
 
     /// <summary>
-    /// The record each present table building lists, by town id: its copy (made here, not yet added to <paramref name="db"/>, references to other
-    /// copied town buildings pointing at their copies) or the town record itself. A copy priced like a player building that is gone is not made.
+    /// Sets <c>scale</c> to <see cref="TierFiveWallScale"/> on the listed tier V defensive wall (with its subsections: Short, Connector, Wedge) and
+    /// gate when they still carry the unfinished stock value 1. Tiers III, IV and Ramp V all use 0.85 with the same <c>link length</c> (300, 47, 255)
+    /// and unscaled mesh length, so upgrading IV to V at scale 1 stretches each segment 45 units past its slot and overlaps the next segment (#4050).
+    /// No vanilla zone file places these records; records claimed by a mod's research, and any whose <c>scale</c> a mod set, are untouched. Each
+    /// changed record keeps a copy at scale 1, listed nowhere, for the walls already built at that size (#4113). Their meshes' vertex colours, left
+    /// black as unfinished, are not drawn (<see cref="LeaveOutVertexColours"/>).
     /// </summary>
-    static Dictionary<string, (GameRecord Record, Entry Entry)> Made(GameDatabase db)
+    static void FixTierFiveWalls(GameDatabase db, HashSet<string> listed)
+    {
+        var records = new HashSet<GameRecord>(ReferenceEqualityComparer.Instance);
+        if (listed.Contains(DefensiveWallV) && db.Find(DefensiveWallV) is { Type: FcsRecordType.Building } wall)
+        {
+            records.Add(wall);
+            foreach (var sub in wall.GetReferences("wall subsections"))
+                if (db.Find(sub.TargetStringId) is { Type: FcsRecordType.Building } piece) records.Add(piece);
+        }
+
+        if (listed.Contains(DefensiveGateV) && db.Find(DefensiveGateV) is { Type: FcsRecordType.Building } gate) records.Add(gate);
+
+        LeaveOutVertexColours(db, records);
+        records.RemoveWhere(r => MathF.Abs(r.GetFloat("scale") - 1f) >= 1e-4f);
+        AddFullSize(db, records);
+        foreach (var record in records) record.FloatTable["scale"] = TierFiveWallScale;
+    }
+
+    /// <summary>
+    /// Marks the materials of <paramref name="records"/> and their parts with <see cref="NoVertexColours"/> (engine choice, #4188): the tier V
+    /// meshes run from black to white along each piece and have a black walkway, which tiers III and IV do not.
+    /// </summary>
+    static void LeaveOutVertexColours(GameDatabase db, HashSet<GameRecord> records)
+    {
+        foreach (var record in records)
+        {
+            var parts = record.GetReferences("parts").Select(p => db.Find(p.TargetStringId)).OfType<GameRecord>();
+            foreach (var material in parts.Prepend(record).SelectMany(r => r.GetReferences("material")))
+                if (db.Find(material.TargetStringId) is { Type: FcsRecordType.MaterialSpec } spec) spec.BoolTable[NoVertexColours] = true;
+        }
+    }
+
+    /// <summary>
+    /// Adds the full-size copies of <paramref name="records"/>, referring to each other as the records do. What snaps to one of the records (the
+    /// ramps) also snaps to its copy.
+    /// </summary>
+    static void AddFullSize(GameDatabase db, HashSet<GameRecord> records)
+    {
+        var copies = records.ToDictionary(r => r.StringId, r => r.StringId + FullSizeSuffix, StringComparer.Ordinal);
+        foreach (var record in records)
+        {
+            var copy = Clone(record, copies[record.StringId], null);
+            Retarget(copy, copies);
+            db.AddBuiltIn(copy);
+            db.MarkBuiltIn(copy.StringId);
+        }
+
+        foreach (var building in db.OfType(FcsRecordType.Building).ToList())
+        {
+            foreach (var target in building.GetReferences("snaps to").ToList())
+                if (copies.TryGetValue(target.TargetStringId, out string? copy)) building.ReferenceList("snaps to")[copy] = target.Values;
+        }
+    }
+
+    /// <summary>
+    /// The record each present building of <paramref name="entries"/> lists, by town id: its copy (made here, not yet added to
+    /// <paramref name="db"/>, references to other copied town buildings pointing at their copies) or the town record itself. A copy priced like a
+    /// player building that is gone is not made.
+    /// </summary>
+    static Dictionary<string, (GameRecord Record, Entry Entry)> Made(GameDatabase db, Entry[] entries)
     {
         var made = new Dictionary<string, (GameRecord Record, Entry Entry)>(StringComparer.Ordinal);
-        foreach (var entry in Entries)
+        foreach (var entry in entries)
         {
             if (db.Find(entry.Town) is not { Type: FcsRecordType.Building } town) continue;
             if (entry.IsCopy && db.Find(entry.Id) is not null) continue;
@@ -437,11 +536,21 @@ public static class StockBuildings
     /// </summary>
     static GameRecord Copy(GameDatabase db, GameRecord town, Entry entry)
     {
-        var copy = new GameRecord(entry.Id, FcsRecordType.Building, entry.Name?.Invoke() ?? town.BaseName, town.DefinedBy);
-        if (entry.Name is null && town.Name != town.BaseName) copy.Translate(town.Name);
-
-        GameDatabase.CopyFields(town, copy);
+        var copy = Clone(town, entry.Id, entry.Name?.Invoke());
         Price(db, town, entry, copy);
+        return copy;
+    }
+
+    /// <summary>
+    /// A record with every field, reference and instance of the building <paramref name="record"/> under the string id <paramref name="id"/>, named
+    /// <paramref name="name"/> (null: as the building, translated as it is).
+    /// </summary>
+    static GameRecord Clone(GameRecord record, string id, string? name)
+    {
+        var copy = new GameRecord(id, FcsRecordType.Building, name ?? record.BaseName, record.DefinedBy);
+        if (name is null && record.Name != record.BaseName) copy.Translate(record.Name);
+
+        GameDatabase.CopyFields(record, copy);
         return copy;
     }
 

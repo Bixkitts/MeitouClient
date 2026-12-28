@@ -93,6 +93,11 @@ public sealed class HeldItem
     /// The character whose inventory window holds it (none: no one).
     /// </summary>
     public CharacterId Actor { get; init; } = CharacterId.None;
+    /// <summary>
+    /// Whether it was lifted for the open trade out of a machine <see cref="Actor"/> does not reach: it may be sold or go back, but goes to no other
+    /// window or character before the actor reaches that machine.
+    /// </summary>
+    public bool ForTrade { get; init; }
 }
 
 /// <summary>
@@ -115,14 +120,21 @@ public sealed record HeldItemView(string Record, string Name, string Material, D
     public string Tags { get; init; } = "";
 
     /// <summary>
+    /// The item's full tooltip view (quality, level, crafter, charges, tags) for linking the held item in chat.
+    /// </summary>
+    public InventoryItemView? Tooltip { get; init; }
+
+    /// <summary>
     /// The view of <paramref name="held"/>.
     /// </summary>
     public static HeldItemView Of(HeldItem held)
             => new(held.Item.Record, held.Item.Name, held.Item.MaterialId, held.Item.Type, held.Item.EquipmentSection, held.Item.Quantity,
         held.Item.Width, held.Item.Height, held.Item.ChargeFraction, held.From, held.Item.Contents?.Items.Count ?? -1)
     {
-        WornOnlyBy = held.Item.WornOnlyBy, WornNeverBy = held.Item.WornNeverBy, Colour = held.Item.ColourId, Rotated = held.Item.Rotated,
+        WornOnlyBy = held.Item.WornOnlyBy, WornNeverBy = held.Item.WornNeverBy, Colour = held.Item.ColourId,
+        DyeEnabled = held.Item.DyeEnabled, Rotated = held.Item.Rotated,
         AttachSlot = held.Item.AttachSlot, ModTag = held.Item.ModTag, Tags = held.Item.Tags,
+        Tooltip = InventoryItemView.Of(-1, held.Item),
     };
 
     /// <summary>
@@ -140,6 +152,11 @@ public sealed record HeldItemView(string Record, string Name, string Material, D
     /// The COLOR_DATA it is dyed with (<see cref="ItemInstance.ColourId"/>).
     /// </summary>
     public string Colour { get; init; } = "";
+
+    /// <summary>
+    /// Explicit faction dye choice for this item. Null follows the equipment dye setting.
+    /// </summary>
+    public bool? DyeEnabled { get; init; }
     /// <summary>
     /// The held item's attach slot (<see cref="ItemInstance.AttachSlot"/>): the equipment sections of that type take it.
     /// </summary>
@@ -191,7 +208,8 @@ public sealed record LiftItem(CharacterId Actor, ItemOwner From, InventoryItemTo
 public sealed record PlaceHeld(ItemOwner Into, string Section, int X, int Y) : HeldCommand;
 
 /// <summary>
-/// Gives the held item to <see cref="Target"/>, a character in the world (<c>FUN_1407136a0</c>): added where it fits in its inventory.
+/// Gives the held item to <see cref="Target"/>, the squad member whose portrait it was let go over (<c>FUN_1407136a0</c>): added where it fits in
+/// its inventory. An item made on the mouse (<see cref="ItemOwner.Nowhere"/>) goes to any character in the world.
 /// </summary>
 public sealed record GiveHeld(CharacterId Target) : HeldCommand;
 

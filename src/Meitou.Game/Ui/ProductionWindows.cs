@@ -431,24 +431,11 @@ sealed class ProductionWindows(PlayerInterface player)
         return b.UseAccess switch
         {
             Data.Gameplay.AccessTier.Public => true,
-            Data.Gameplay.AccessTier.Coalition => viewer == b.Owner || IsTreatyAlly(snap, viewer, b.Owner) || IsCoalitionMate(snap, viewer, b.Owner),
-            Data.Gameplay.AccessTier.Ally => viewer == b.Owner || IsTreatyAlly(snap, viewer, b.Owner),
+            Data.Gameplay.AccessTier.Coalition => DiplomacySection.IsTacticalAlly(snap, viewer, b.Owner),
+            Data.Gameplay.AccessTier.Ally => viewer == b.Owner || DiplomacySection.TreatyOf(snap, viewer, b.Owner) == Data.Gameplay.FactionTreaty.Allied,
             _ => viewer == b.Owner,
         };
     }
-
-    /// <summary>
-    /// Whether <paramref name="a"/> and <paramref name="b"/> hold a permanent alliance treaty in <paramref name="snap"/>.
-    /// </summary>
-    static bool IsTreatyAlly(WorldSnapshot snap, int a, int b) =>
-        snap.Treaties.Any(t => ((t.First == a && t.Second == b) || (t.First == b && t.Second == a))
-            && t.Treaty == Data.Gameplay.FactionTreaty.Allied);
-
-    /// <summary>
-    /// Whether <paramref name="a"/> and <paramref name="b"/> share an active coalition in <paramref name="snap"/>.
-    /// </summary>
-    static bool IsCoalitionMate(WorldSnapshot snap, int a, int b) =>
-        a != b && snap.Coalitions.Any(c => c.Members.Contains(a) && c.Members.Contains(b));
 
     /// <summary>
     /// The machine of a focused site: a natural site's (a rock's, once mined, is no registry building), a town building's or a complete building's;
@@ -512,8 +499,8 @@ sealed class ProductionWindows(PlayerInterface player)
     }
 
     /// <summary>
-    /// The original's generic container window: caption STORAGE, the limited item as heading, and Max Capacity (red "(Full)" once the stack is
-    /// full).
+    /// The original's generic container window: caption STORAGE, what a limited storage holds as heading, and for one limited to a single item Max
+    /// Capacity (red "(Full)" once the stack is full) in ARRANGE's place (<see cref="MachineData.StorageWindow"/>).
     /// </summary>
     void BindStorageScreen(string id, MachineSnapshot? m, UiBindings b)
     {
@@ -524,8 +511,10 @@ sealed class ProductionWindows(PlayerInterface player)
         if (m is { StorageCapacity: > 0 } cap)
         {
             bool full = m.Storage?.Items.FirstOrDefault()?.Quantity >= cap.StorageCapacity;
-            string capacity = cap.StorageCapacity.ToString("N0", CultureInfo.InvariantCulture);
-            b.Text["CapacityText"] = $"Max Capacity: {capacity}" + (full ? " (Full)" : "");
+
+            // The original's two messages joined as it joins them (FUN_14014eb60, Verified): "Max Capacity:" and "Full", the second in brackets.
+            string capacity = Loc.Tr("Max Capacity:") + " " + Loc.Format("{1,num}", cap.StorageCapacity);
+            b.Text["CapacityText"] = full ? capacity + " (" + Loc.Tr("Full") + ")" : capacity;
 
             // The original paints the whole line red once the stack is full (the exact red is Unknown; read off its screenshot).
             if (full)
@@ -535,11 +524,7 @@ sealed class ProductionWindows(PlayerInterface player)
 
         b.Disabled.Remove("ArrangeButton");
         if (m is { StorageCapacity: > 0 }) b.Hidden.Add("ArrangeButton");
-        else
-        {
-            b.Actions["ArrangeButton"] = "ArrangeButton";
-            b.Hidden.Add("TypeText");
-        }
+        else b.Actions["ArrangeButton"] = "ArrangeButton";
 
         if (m?.StorageSize is { } size)
         {
@@ -726,11 +711,16 @@ sealed class ProductionWindows(PlayerInterface player)
     internal static (int Width, int Height)? FurnaceSize(MachineSnapshot? m) => m is { Furnace: not null, Inputs.Count: 0 } ? m.StorageSize : null;
 
     /// <summary>
-    /// A bench's current craft: the queue's front while its progress is below 1 (docs/game/ui-screens.md "Selected building", crafting window); null:
-    /// none.
+    /// A bench's first runnable craft while its progress is below 1 (docs/game/ui-screens.md "Selected building", crafting window).
     /// </summary>
-    static (string Key, string Name, float Progress, float Hours)? CraftCurrent(CraftView craft) =>
-        craft.Queue is [var front, ..] && front.Progress < 1 ? front : null;
+    static (string Key, string Name, float Progress, float Hours)? CraftCurrent(CraftView craft)
+    {
+        int index = craft.ActiveIndex();
+        if (index < 0) return null;
+
+        var current = craft.Queue[index];
+        return current.Progress < 1 ? current : null;
+    }
 
     /// <summary>
     /// The faded picture of the item a slot expects (alpha 0.35), shown while the slot is empty.
@@ -766,6 +756,7 @@ sealed class ProductionWindows(PlayerInterface player)
         if (MachineKind(id) is "bench" or "storage")
         {
             AddStorageGrid(id, controls, m);
+            AddDecayWarning(controls, m.Site);
             return;
         }
 
@@ -778,6 +769,30 @@ sealed class ProductionWindows(PlayerInterface player)
         }
 
         AddOutputSlot(controls, m);
+        AddDecayWarning(controls, m.Site);
+    }
+
+    /// <summary>
+    /// Adds a decay warning strip beneath a container or machine window when its site has an active server expiry deadline.
+    /// </summary>
+    void AddDecayWarning(List<UiControl> controls, string siteId)
+    {
+        if (Building.SiteExpiry.ContainerWarning(player, siteId) is not { } warning) return;
+        if (controls.FirstOrDefault(c => c.Type == "Window") is not { } win) return;
+
+        float h = 24f * player.UiScale;
+        var bounds = new UiRect(win.Bounds.X, win.Bounds.Y + win.Bounds.Height + 2f * player.UiScale, win.Bounds.Width, h);
+        var props = new Dictionary<string, string>
+        {
+            ["FontName"] = "Kenshi_StandardFont_Medium",
+            ["FontPixels"] = Math.Max(8, (int)MathF.Round(12f * player.UiScale)).ToString(CultureInfo.InvariantCulture),
+            ["TextAlign"] = "Center",
+            ["TextColour"] = "1 0.80 0.42",
+            [UiTooltips.Type] = "0",
+            [UiTooltips.Text] = warning.Tooltip,
+        };
+        controls.Add(new(Building.SiteExpiry.ContainerBannerName, "TextBox", bounds, warning.Text, "", "", true, props,
+            new Vector4(0.18f, 0.11f, 0.05f, 0.94f), Pickable: true, Clip: null));
     }
 
     /// <summary>
@@ -833,7 +848,8 @@ sealed class ProductionWindows(PlayerInterface player)
                 new(area.X + item.X * area.Width / grid.Width, area.Y + item.Y * area.Height / grid.Height, item.Width * area.Width / grid.Width,
                     item.Height * area.Height / grid.Height),
                 item.Record, item.Material, item.Name, item.Quantity, MachineTip(item, m.Site), "MachineItem", 1000 + item.Index,
-                slot.Bounds.Intersect(slot.Clip ?? slot.Bounds), charge: item.Charge, colour: item.Colour, rotated: item.Rotated);
+                slot.Bounds.Intersect(slot.Clip ?? slot.Bounds), charge: item.Charge, colour: item.Colour, rotated: item.Rotated,
+                dyeEnabled: item.DyeEnabled);
         }
     }
 
@@ -933,7 +949,7 @@ sealed class ProductionWindows(PlayerInterface player)
                     new(g.Bounds.X + item.X * player.InventoryCell, g.Bounds.Y + item.Y * player.InventoryCellHeight, item.Width * player.InventoryCell,
                         item.Height * player.InventoryCellHeight),
                     item.Record, item.Material, item.Name, item.Quantity, MachineTip(item, m.Site), "MachineItem", 1000 + item.Index,
-                    g.Clip, charge: item.Charge, colour: item.Colour, rotated: item.Rotated);
+                    g.Clip, charge: item.Charge, colour: item.Colour, rotated: item.Rotated, dyeEnabled: item.DyeEnabled);
             }
         }
     }
@@ -964,7 +980,7 @@ sealed class ProductionWindows(PlayerInterface player)
             var area = new UiRect(ob.X, ob.Y, made.Width * cell, made.Height * player.InventoryCellHeight);
             var tip = TooltipRuntime.ItemTip.Of(made);
             player.ItemCells.AddItemCell(controls, "machine-out", area, made.Record, made.Material, made.Name, made.Quantity, tip, "MachineItem", 8,
-                clip, colour: made.Colour);
+                clip, colour: made.Colour, dyeEnabled: made.DyeEnabled);
             return;
         }
 
@@ -1095,12 +1111,14 @@ sealed class ProductionWindows(PlayerInterface player)
 
     /// <summary>
     /// A crafting bench's <c>Crafting:</c> line (CraftingBuilding slot 40 <c>FUN_1402ff070</c>, section 3, after Town): the label in Title, the value in
-    /// Main: the queue front's item (a weapon's type without its model), else <c>Nothing Queued</c> with the tooltip "Nothing has been ordered for crafting.".
+    /// Main: the active craft's item (a weapon's type without its model), else <c>Nothing Queued</c> with the tooltip
+    /// "Nothing has been ordered for crafting.".
     /// </summary>
     internal static PlayerInterface.HudLine CraftingLine(CraftView craft)
     {
-        if (craft.Queue is [var front, ..])
-            return new("Crafting:", craft.FrontName ?? front.Name, PlayerInterface.TitleColour, PlayerInterface.MainColour);
+        int index = craft.ActiveIndex();
+        if (index >= 0)
+            return new("Crafting:", craft.FrontName ?? craft.Queue[index].Name, PlayerInterface.TitleColour, PlayerInterface.MainColour);
 
         return new("Crafting:", "Nothing Queued", PlayerInterface.TitleColour, PlayerInterface.MainColour,
             Tooltip: "Nothing has been ordered for crafting.");
@@ -1387,6 +1405,12 @@ sealed class ProductionWindows(PlayerInterface player)
                 status = m.Status switch { 2 => "Working", 1 => "Output full", _ => "Idle" };
                 bad = m.Status == 1;
             }
+        }
+        else if (m is { Function: MachineData.MineFunction or MachineData.RefineryFunction, Efficiency: { } idle })
+        {
+            // A ProductionBuilding that makes nothing (Verified, the factory FUN_14057cc70 makes one of function 1 and 4 whatever it makes) reads
+            // the same chain; without an output operate (FUN_140298700) never sets its status to 0, so an empty input shows no Out of resource.
+            (status, bad) = ProductionStatus(m.Status, idle);
         }
     }
 
@@ -1957,8 +1981,8 @@ sealed class ProductionWindows(PlayerInterface player)
 
     // The overview's Craft tab (docs/game/ui-screens.md "Selected building", docs/game/buildings-production.md "Crafting"): STATIONS lists the
     // player's crafting benches, ITEMS its researched crafts (a click queues one; a row above the bench's tech level is red),
-    // QUEUE its queue (the original's list items, QueueRow: the X takes one off), Repeat Queue its repeat toggle, DESCRIPTION the hovered or last
-    // clicked craft's product (OptionDescription).
+    // QUEUE its queue (the original's list items, QueueRow: the X takes one off), Repeat Queue its repeat toggle, DESCRIPTION the last hovered
+    // craft's product (OptionDescription).
     /// <summary>
     /// The Craft tab's index in the overview's tabs.
     /// </summary>
@@ -2023,8 +2047,8 @@ sealed class ProductionWindows(PlayerInterface player)
     }
 
     /// <summary>
-    /// The crafting benches the tab lists (<see cref="Simulation.WorldSnapshot.CraftStations"/>: the player's faction's, its allies' and those marked
-    /// for public use).
+    /// The crafting benches the tab lists (<see cref="Simulation.WorldSnapshot.CraftStations"/>: those the player's faction may order
+    /// crafts at).
     /// </summary>
     internal List<MachineSnapshot> CraftStations()
     {
@@ -2141,18 +2165,32 @@ sealed class ProductionWindows(PlayerInterface player)
             && int.TryParse(over.Name.AsSpan(12), NumberStyles.None, CultureInfo.InvariantCulture, out int hoveredIndex)
             && hoveredIndex < craft.Queue.Count)
         {
+            HoverCraftQueue();
             QueueDescription(controls, _craftStation, craft, hoveredIndex, options);
             return;
         }
 
-        string? hovered = controls.LastOrDefault(IsHoveredCraftRow)?.Action;
-        string? focus = hovered is { } h ? h[(h.IndexOf(':') + 1)..] : _craftFocus;
+        if (controls.LastOrDefault(IsHoveredCraftRow)?.Action is { } hovered)
+            HoverCraftRow(hovered[(hovered.IndexOf(':') + 1)..]);
 
-        // A row clicked earlier may since have been hidden (another save, another bench's options): only a listed row has a description.
-        if (focus is null || options.FirstOrDefault(o => o.Key == focus && o.Listed) is not { } option) return;
+        // A row focused earlier may since have been hidden (another save, another bench's options): only a listed row has a description.
+        if (_craftFocus is not { } focus || options.FirstOrDefault(o => o.Key == focus && o.Listed) is not { } option) return;
 
         OptionDescription(controls, _craftStation, option);
     }
+
+    /// <summary>
+    /// An ITEMS row under the pointer becomes the focused craft, whose description stays after the pointer leaves, until another row is hovered
+    /// (the original's <c>mouseOverCraftList</c> on the row's mouse move, which nothing clears, <b>Verified</b>, decompile; docs/game/ui-screens.md
+    /// "Craft tab"). Both the faithful tab and Meitou's call it.
+    /// </summary>
+    internal void HoverCraftRow(string key) => _craftFocus = key;
+
+    /// <summary>
+    /// A queued craft under the pointer drops the focused craft: in the original its description (<c>FUN_1402be650</c>, <c>FUN_1402bcf60</c>)
+    /// replaces the row's, which only <c>mouseOverCraftList</c> writes, so it is back only when a row is hovered again (<b>Verified</b>, decompile).
+    /// </summary>
+    internal void HoverCraftQueue() => _craftFocus = null;
 
     /// <summary>
     /// The ITEMS rows (<c>FUN_1402be110</c>, <b>Verified</b>, decompile): a <c>DataPanelLine_Research</c> line per listed option, in the list's order
@@ -2214,7 +2252,7 @@ sealed class ProductionWindows(PlayerInterface player)
     }
 
     /// <summary>
-    /// The description of a hovered or last clicked ITEMS row (<c>FUN_1402b79b0</c>, <b>Verified</b>, decompile): the item the craft makes, armour
+    /// The description of the last hovered ITEMS row (<c>FUN_1402b79b0</c>, <b>Verified</b>, decompile): the item the craft makes, armour
     /// at the quality of level 40, a weapon of the row's model. Panel 2 gets <c>Estimated Craft Time:</c> (the item's hours, truncated, "{1,num} hr"
     /// or "hrs"), for armour <c>-Materials Cost:</c> and <c>-Fabrics Cost:</c>, for a weapon <c>-Materials Costs:</c>; then <c>FUN_1402b6b40</c>
     /// writes the item's first tooltip rows and the ingredients to Panel 1 and, for all but weapons, its second tooltip rows to Panel 2. Meitou:
@@ -2263,9 +2301,10 @@ sealed class ProductionWindows(PlayerInterface player)
                 ingredients.Add(new(item, per.ToString("0.##", CultureInfo.InvariantCulture), PlayerInterface.MainColour));
         }
 
-        var rows = new List<PlayerInterface.HudLine> { new(Loc.Tr("State:"), Loc.Tr("In production...")) };
+        bool paused = craft.BillAt(index)?.Active == false;
+        var rows = new List<PlayerInterface.HudLine> { new(Loc.Tr("State:"), paused ? Loc.Tr("Paused") : Loc.Tr("In production...")) };
         string? status = Machine(site)?.Status switch { 0 => "Out of resources", 1 => "Output full", 3 => "Upgrade required", _ => null };
-        if (status is not null) rows.Add(new(Loc.Tr("State:"), Loc.Tr(status), ValueColour: PlayerInterface.BadColour));
+        if (!paused && status is not null) rows.Add(new(Loc.Tr("State:"), Loc.Tr(status), ValueColour: PlayerInterface.BadColour));
 
         float left = (int)(hours * (1 - progress) * 10) * 0.1f;
         rows.Add(new(Loc.Tr("ETA:"), (left == 0 ? "<" : "") + Loc.Plural("{1,num} hr", "{1,num} hrs", (int)left, left)));
@@ -2309,6 +2348,25 @@ sealed class ProductionWindows(PlayerInterface player)
         var (first, second) = BuildCraftOptionLines(site, option);
         DatapanelLines(controls, "QueueDescriptionPanel1", first);
         DatapanelLines(controls, "QueueDescriptionPanel2", second);
+    }
+
+    /// <summary>
+    /// Full item tooltip at the bill's predicted quality or weapon model.
+    /// </summary>
+    internal List<PlayerInterface.HudLine> BuildBillItemLines(string site, int index, CraftOptionView option)
+    {
+        if (option.Product is not { } product) return BuildCraftOptionLines(site, option).Right;
+
+        var smith = player.Session.CurrentSnapshot.Smiths.GetValueOrDefault(site);
+        var tip = ProductTip(option, product, smith);
+        if (option.Kind == CraftKind.Weapon && smith is not null && index < smith.Entries.Count && smith.Entries[index] is { } prediction
+            && prediction.ModelId is { } model)
+            tip = tip with { Material = model, Level = prediction.ModelLevel };
+
+        var lines = player.TooltipRuntime.ItemLines(tip).Select(PanelLine).ToList();
+        lines.AddRange(CraftCostLines(option));
+        if (smith is not null) AddSmithLines(lines, option, smith);
+        return lines;
     }
 
     /// <summary>

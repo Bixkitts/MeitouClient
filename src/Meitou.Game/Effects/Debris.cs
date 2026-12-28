@@ -108,6 +108,22 @@ sealed class Debris(GameHost host)
     /// The burst pieces flying or lying.
     /// </summary>
     internal readonly List<Piece> Pieces = [];
+
+    /// <summary>
+    /// Clears transient flying debris, falling limbs, resting limb cache, and bolt tracers (e.g. on replay seek/rewind or live rewind exit).
+    /// </summary>
+    internal void ResetTransient()
+    {
+        Pieces.Clear();
+        Falls.Clear();
+        _boltsBefore.Clear();
+        _boltLaunches.Clear();
+        _boltHeads.Clear();
+        _trails.Clear();
+        _trailsGone.Clear();
+        RestLimbs.Clear();
+        host.Gpu?.DebrisPieces.Clear();
+    }
     /// <summary>
     /// Each race's severed limb meshes, by race id, read once.
     /// </summary>
@@ -373,7 +389,7 @@ sealed class Debris(GameHost host)
     /// </summary>
     internal void UpdateFalls(float tickSeconds)
     {
-        double clock = host.Session.ShownTick + host.Session.SimulationAlpha;
+        double clock = host.Session.ShownTickPosition;
         float tick = tickSeconds;
         for (int i = Falls.Count - 1; i >= 0; i--)
         {
@@ -555,7 +571,7 @@ sealed class Debris(GameHost host)
             _trails.Clear();
             return;
         }
-        double clock = (host.Session.ShownTick + host.Session.SimulationAlpha) * tickSeconds;
+        double clock = host.Session.ShownTickPosition * tickSeconds;
         foreach (var p in host.Session.CurrentSnapshot.Projectiles)
         {
             if (p.Stuck)
@@ -722,7 +738,7 @@ sealed class Debris(GameHost host)
     /// <summary>
     /// Adds the resting limbs not hidden (picked up) whose meshes are loaded to this frame's debris.
     /// </summary>
-    void AddRestingLimbs()
+    internal void AddRestingLimbs()
     {
         foreach (var (id, r) in RestLimbs)
             if (!host.GroundItemSync.HiddenGround.Contains(id) && host.Gpu.Debris?.Extent(r.Mesh, null, r.Look) is not null)

@@ -39,7 +39,7 @@ internal sealed class PreviewResolve : IDisposable
     /// The resolve's fragment shader: each destination pixel averages its <c>uScale</c> × <c>uScale</c> source samples, each tone mapped first and
     /// weighted by coverage, then grades and dithers per the look.
     /// </summary>
-    const string Fragment = "#version 330 core\n" + PostProcessShaders.AgX + """
+    const string Fragment = "#version 330 core\n" + PostProcessShaders.SoftShoulder + "\n" + PostProcessShaders.AgX + """
         in vec2 vUv;
         out vec4 fragColour;
         uniform sampler2D uSource;
@@ -48,13 +48,6 @@ internal sealed class PreviewResolve : IDisposable
         uniform float uToneMix, uSaturation, uContrast;
 
         float ign(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
-        vec3 shoulder(vec3 c)
-        {
-            const float K = 0.8;
-            float m = max(c.r, max(c.g, c.b));
-            if (m <= K) return c;
-            return c * ((K + (1.0 - K) * (1.0 - exp(-(m - K) / (1.0 - K)))) / m);
-        }
         vec3 aces(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
         vec3 hybrid(vec3 c)
         {
@@ -140,18 +133,19 @@ internal sealed class PreviewResolve : IDisposable
 
     /// <summary>
     /// A half-float colour target and its depth for <paramref name="width"/> × <paramref name="height"/> destination pixels at
-    /// <paramref name="look"/>'s supersampling.
+    /// <paramref name="look"/>'s supersampling. <paramref name="streamed"/>: they come and go, so their memory is kept apart from the long-lived
+    /// targets' and goes back whole (<see cref="TextureDesc"/>).
     /// </summary>
     public static (GpuTexture Colour, GpuTexture Depth, SampledTexture Sampled) Targets(IGpuContext gpu, int width, int height, PreviewLook look,
-        string name)
+        string name, bool streamed = false)
     {
         int s = Math.Max(look.Supersample, 1);
         var colour = gpu.CreateTexture(new TextureDesc(InternalFormat.Rgba16F, width * s, height * s,
-            Use: TextureUse.Sampled | TextureUse.ColourTarget, Name: name));
+            Use: TextureUse.Sampled | TextureUse.ColourTarget, Name: name, Streamed: streamed));
 
         // Sampled: the studio's occlusion reads it (CharacterRenderer.Studio).
         var depth = gpu.CreateTexture(new TextureDesc(InternalFormat.DepthComponent24, width * s, height * s,
-            Use: TextureUse.DepthTarget | TextureUse.Sampled, Name: name + " depth"));
+            Use: TextureUse.DepthTarget | TextureUse.Sampled, Name: name + " depth", Streamed: streamed));
         var sampled = new SampledTexture(gpu.Samplers.Get(SamplerDesc.Clamped(TextureMinFilter.Nearest, TextureMagFilter.Nearest)), colour.View());
         return (colour, depth, sampled);
     }

@@ -3,6 +3,7 @@ using InternalFormat = Meitou.Game.Rendering.Gpu.InternalFormat;
 using Meitou.Game.Rendering.Gi;
 using Meitou.Game.Rendering.Gpu;
 using Meitou.Game.Rendering.Gpu.Core;
+using Meitou.Game.Rendering.Profiling;
 
 namespace Meitou.Game.Rendering.Post;
 
@@ -114,6 +115,7 @@ public sealed unsafe partial class PostProcess
         if (!SsrSurfaces || _giAlbedo is null || _sceneColour is null || !_haveScene) return;
 
         MarkScene();
+        var span = GiDiagnostics.Begin(Gpu, _segment);
         EnsureSsr();
         RunSsrMarch();
         if (rays is not null && scene is not null && (_ssrHit!.Texture.Desc.Use & TextureUse.Storage) != 0)
@@ -128,6 +130,7 @@ public sealed unsafe partial class PostProcess
         a.P.ApplyGlobals();   // the atmosphere's uniforms, through the frame globals: each pixel's own reflection of the sky
         Draw(a.P, _sceneColour.Attachment, _sceneColour.Format, _width, _height, _width, _height, GiAddState);
         Stamp("ssr");
+        GiDiagnostics.End(Gpu, span, GiDiag.GpuReflections, _segment);
         CloseSegment();
     }
 
@@ -196,7 +199,8 @@ public sealed unsafe partial class PostProcess
         var rot = _viewRotation;
 
         return new GiProbes.ReflectionFrame(_ssrHit!.Texture, _giAlbedo!.Texture, _sceneDepth!.Texture, _eyeNow,
-            new(rot.M11, rot.M21, rot.M31), new(rot.M12, rot.M22, rot.M32), ViewWindow.BackFor(rot, _fovNow, _aspectNow),
+            new(rot.M11, rot.M21, rot.M31), new(rot.M12, rot.M22, rot.M32),
+            ViewWindow.DepthBack(rot, tanY * _aspectNow, tanY, JitterPixels, _width, _height),
             ViewWindow.Tan(tanY * _aspectNow, tanY), _planes, _width, _height, _giDivisor);
     }
 

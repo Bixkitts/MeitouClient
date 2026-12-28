@@ -24,6 +24,11 @@ sealed class EditorBarScene(GameHost host, CharacterEditorHost editor)
     internal EditorBar? EditorBar;
 
     /// <summary>
+    /// The world epoch <see cref="EditorBar"/> was placed in; -1 when none is placed.
+    /// </summary>
+    long _editorBarEpoch = -1;
+
+    /// <summary>
     /// No bar could be made for this opening of the editor (the data has none): the stage is used.
     /// </summary>
     bool _editorBarMissing;
@@ -101,7 +106,7 @@ sealed class EditorBarScene(GameHost host, CharacterEditorHost editor)
         try
         {
             WorldFrame.Draw(host.Gpu, host.Scene, host.Camera, host.Render, width, height, EditorBarHour,
-                (float)(host.Session.Clock.GameSeconds / 600 % 1e4), host.WorldOptions.FogDistance);
+                host.FrameRunner.ShownGameTime(), host.WorldOptions.FogDistance);
         }
         finally
         {
@@ -161,10 +166,17 @@ sealed class EditorBarScene(GameHost host, CharacterEditorHost editor)
     }
 
     /// <summary>
+    /// Whether a cached editor bar placed in <paramref name="barEpoch"/> belongs to the current world <paramref name="currentEpoch"/>.
+    /// </summary>
+    internal static bool BarMatchesEpoch(long barEpoch, long currentEpoch) => barEpoch >= 0 && barEpoch == currentEpoch;
+
+    /// <summary>
     /// The bar for this opening of the editor, placed once above the character first shown: its parts join the objects and its lamps the lights.
     /// </summary>
     EditorBar? EnsureEditorBar()
     {
+        long epoch = host.Session.Epoch;
+        if (EditorBar is not null && !BarMatchesEpoch(_editorBarEpoch, epoch)) ClearEditorBar();
         if (EditorBar is not null || _editorBarMissing) return EditorBar;
         if (host.PopData is not { } data || host.Scene.Database is not { } db || host.Scene.Objects is not { } world
             || host.ActiveObjects is not { } objects || host.Player.CharacterEditor.EditorFocus is not { } focus
@@ -178,6 +190,8 @@ sealed class EditorBarScene(GameHost host, CharacterEditorHost editor)
             return null;
         }
         EditorBar = bar;
+        _editorBarEpoch = epoch;
+        host.Gpu.PostChain?.ResetHistory();
         objects.AddRuntime(bar.Placement);
         var lamps = WorldLights.ForBuilding(db, world.Levels, new ResolvedBuilding(bar.Placement, record, bar.Origin, false), world.Layouts);
         for (int i = 0; i < lamps.Count; i++)
@@ -212,9 +226,11 @@ sealed class EditorBarScene(GameHost host, CharacterEditorHost editor)
         (EditorBarReady, _editorBarLaidOut) = (false, null);
         if (!host.Player.CharacterEditor.EditorOpen) _editorBarMissing = false;
         if (EditorBar is null) return;
+        host.Gpu.PostChain?.ResetHistory();
         if (host.ActiveObjects is { } objects && objects.Staged == EditorBar.Ground) objects.Staged = null;
         _editorCrowd.Clear();
         EditorBar = null;
+        _editorBarEpoch = -1;
         host.ActiveObjects?.RemoveRuntime(EditorBar.Key);
         host.ActiveLamps?.RemoveRuntime(EditorBar.Key);
     }
@@ -310,7 +326,11 @@ sealed class EditorBarScene(GameHost host, CharacterEditorHost editor)
         for (int i = 0; i < _editorCrowd.Count; i++)
         {
             var (look, at, yaw, clip) = _editorCrowd[i];
-            list.Add(new CharacterInstance(EditorCrowdKey + i, look, at, yaw, [new CharacterPose(clip, EditorClipTime(clip, now + i * 3.7f), 1)]));
+            var ik = EditorBar.SeatClips.Contains(clip) ? CharacterIkMode.None : CharacterIkMode.Full;
+            list.Add(new CharacterInstance(EditorCrowdKey + i, look, at, yaw, [new CharacterPose(clip, EditorClipTime(clip, now + i * 3.7f), 1)])
+            {
+                Ik = ik,
+            });
         }
     }
 

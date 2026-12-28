@@ -56,9 +56,21 @@ public interface IAppearanceSource
     CharacterAppearance? Create(string recordId, Loadout loadout, bool? shaved) => Create(recordId, loadout);
 
     /// <summary>
+    /// As <see cref="Create(string, Loadout, bool?)"/> with the character's <paramref name="headgearHair"/> override.
+    /// </summary>
+    CharacterAppearance? Create(string recordId, Loadout loadout, bool? shaved, HeadgearHairMode headgearHair) =>
+        Create(recordId, loadout, shaved);
+
+    /// <summary>
     /// The look of an ANIMAL_CHARACTER record wearing the CONTAINER <paramref name="backpackId"/> (null: no bag). Null: no look.
     /// </summary>
     CharacterAppearance? CreateAnimal(string recordId, string? backpackId) => null;
+
+    /// <summary>
+    /// The look of an ANIMAL_CHARACTER record of RACE <paramref name="raceId"/> (null: the record's default race) wearing the CONTAINER
+    /// <paramref name="backpackId"/> (null: no bag). Null: no look.
+    /// </summary>
+    CharacterAppearance? CreateAnimal(string recordId, string? backpackId, string? raceId) => CreateAnimal(recordId, backpackId);
 
     /// <summary>
     /// A random name for a <c>named</c> CHARACTER of the sex (<see cref="NamePool"/>); null: none (no lists).
@@ -78,10 +90,15 @@ public interface IAppearanceSource
 public sealed class GeneratedAppearances(GameDatabase db, string installRoot) : IAppearanceSource
 {
     /// <summary>
-    /// One look per ANIMAL_CHARACTER and worn bag (nothing of an animal's is rolled): every animal of a record wearing the same bag shares it, so the
-    /// renderer builds one asset per species and bag. The record's own look (as it is made) is keyed by the record id alone.
+    /// Cache key for shared animal appearances: record id, chosen RACE id, and worn backpack id (null: no bag).
     /// </summary>
-    readonly ConcurrentDictionary<string, CharacterAppearance?> _animals = new(StringComparer.Ordinal);
+    readonly record struct AnimalLookKey(string RecordId, string RaceId, string? BackpackId);
+
+    /// <summary>
+    /// One look per ANIMAL_CHARACTER, rolled RACE and worn bag: every animal of a record and race wearing the same bag shares it, so the renderer
+    /// builds one asset per species variant and bag.
+    /// </summary>
+    readonly ConcurrentDictionary<AnimalLookKey, CharacterAppearance?> _animals = new();
 
     /// <summary>
     /// The look of a CHARACTER or ANIMAL_CHARACTER record rolled from <paramref name="seed"/>, with no squad template.
@@ -97,11 +114,12 @@ public sealed class GeneratedAppearances(GameDatabase db, string installRoot) : 
             : Create(recordId, factionId, seed, templateId, [new GameReference(raceId, new ReferenceValues(1, 0, 0))]);
 
     /// <summary>
-    /// The look of a CHARACTER record rolled from <paramref name="seed"/> (<paramref name="templateId"/>: the squad template it is made for); an
-    /// animal's is its species' one look. Null, with a warning once per record, when the look cannot be built.
+    /// The look of a CHARACTER or ANIMAL_CHARACTER record rolled from <paramref name="seed"/> (<paramref name="templateId"/>: the squad template it
+    /// is made for; a template's <c>race override</c> applies only to CHARACTERs, matching <c>Faction::chooseARace</c>). Null, with a warning once
+    /// per record, when the look cannot be built.
     /// </summary>
     public CharacterAppearance? Create(string recordId, string? factionId, int seed, string? templateId) =>
-        Create(recordId, factionId, seed, templateId, db.Find(templateId ?? "")?.GetReferences("race override"), female: null, allowedRaces: null);
+        Create(recordId, factionId, seed, templateId, explicitRaceOverride: null, female: null, allowedRaces: null);
 
     /// <summary>
     /// As the 4-argument <c>Create</c>, applying <paramref name="options"/> (<see cref="SpawnOptions.RaceOverrides"/>,
@@ -112,7 +130,7 @@ public sealed class GeneratedAppearances(GameDatabase db, string installRoot) : 
         if (options is null || !options.HasLookOverrides)
             return Create(recordId, factionId, seed, templateId);
 
-        IReadOnlyList<GameReference>? raceOverride = null;
+        IReadOnlyList<GameReference>? explicitOverride = null;
         if (options.RaceOverrides is { Count: > 0 } explicitRaces)
         {
             List<GameReference>? refs = null;
@@ -122,26 +140,29 @@ public sealed class GeneratedAppearances(GameDatabase db, string installRoot) : 
                 refs ??= new List<GameReference>(explicitRaces.Count);
                 refs.Add(new GameReference(rw.RaceId, new ReferenceValues(rw.Weight, 0, 0)));
             }
-            raceOverride = refs;
+            explicitOverride = refs;
         }
-        raceOverride ??= db.Find(templateId ?? "")?.GetReferences("race override");
-        return Create(recordId, factionId, seed, templateId, raceOverride, options.Female, options.AllowedRaces);
+
+        return Create(recordId, factionId, seed, templateId, explicitOverride, options.Female, options.AllowedRaces);
     }
 
     /// <summary>
-    /// The look with <paramref name="raceOverride"/> (RACE references, the value 0 the weight) winning over the CHARACTER's races when it has any.
+    /// The look with <paramref name="explicitRaceOverride"/> (RACE references, value 0 the weight) winning over the record's races when given; a
+    /// squad template's <c>race override</c> applies only to CHARACTERs (<c>Faction::chooseARace</c> skips it for ANIMAL_CHARACTER).
     /// </summary>
-    CharacterAppearance? Create(string recordId, string? factionId, int seed, string? templateId, IReadOnlyList<GameReference>? raceOverride,
-        bool? female = null, IReadOnlySet<string>? allowedRaces = null)
+    CharacterAppearance? Create(string recordId, string? factionId, int seed, string? templateId,
+        IReadOnlyList<GameReference>? explicitRaceOverride, bool? female = null, IReadOnlySet<string>? allowedRaces = null)
     {
         try
         {
             if (db.Find(recordId) is { Type: FcsRecordType.AnimalCharacter } animal)
             {
-                return _animals.GetOrAdd(recordId, static (_, s) => BuildAnimal(() => CharacterAppearance.BuildAnimal(s.db, s.installRoot, s.animal)),
-                    (db, installRoot, animal));
+                var faction = factionId is not null ? CharacterAppearance.Find(db, factionId, FcsRecordType.Faction) : null;
+                var race = CharacterGenerator.ChooseAnimalRace(db, animal, seed, faction, explicitRaceOverride, allowedRaces);
+                return AnimalLook(animal, CharacterAppearance.DefaultAnimalBackpack(db, animal), race);
             }
 
+            var raceOverride = explicitRaceOverride ?? db.Find(templateId ?? "")?.GetReferences("race override");
             var options = new CharacterOptions
             {
                 Seed = seed,
@@ -161,17 +182,48 @@ public sealed class GeneratedAppearances(GameDatabase db, string installRoot) : 
     }
 
     /// <summary>
-    /// The look of an ANIMAL_CHARACTER wearing the CONTAINER <paramref name="backpackId"/> (null: none), shared by every animal of the record wearing
-    /// it; null when the record is no animal or its look cannot be built.
+    /// The look of an ANIMAL_CHARACTER wearing the CONTAINER <paramref name="backpackId"/> (null: none) using its default race; null when the record
+    /// is no animal or its look cannot be built.
     /// </summary>
-    public CharacterAppearance? CreateAnimal(string recordId, string? backpackId)
+    public CharacterAppearance? CreateAnimal(string recordId, string? backpackId) => CreateAnimal(recordId, backpackId, null);
+
+    /// <summary>
+    /// The look of an ANIMAL_CHARACTER of RACE <paramref name="raceId"/> (null: the record's default race) wearing the CONTAINER
+    /// <paramref name="backpackId"/> (null: none), shared by every animal of that record, race and bag; null when the record is no animal or its
+    /// look cannot be built.
+    /// </summary>
+    public CharacterAppearance? CreateAnimal(string recordId, string? backpackId, string? raceId)
     {
         if (db.Find(recordId) is not { Type: FcsRecordType.AnimalCharacter } animal) return null;
 
+        var race = raceId is not null && db.Find(raceId) is { Type: FcsRecordType.Race } chosen
+            ? chosen
+            : DefaultAnimalRace(animal);
+        if (race is null) return null;
+
         var backpack = backpackId is null ? null : db.Find(backpackId);
-        return _animals.GetOrAdd($"{recordId}|{backpackId}", static (_, s) =>
-            BuildAnimal(() => CharacterAppearance.BuildAnimal(s.db, s.installRoot, s.animal, s.backpack)), (db, installRoot, animal, backpack));
+        return AnimalLook(animal, backpack, race);
     }
+
+    /// <summary>
+    /// The shared look for <paramref name="animal"/> of <paramref name="race"/> wearing <paramref name="backpack"/> (null: none).
+    /// </summary>
+    CharacterAppearance? AnimalLook(GameRecord animal, GameRecord? backpack, GameRecord race) =>
+        _animals.GetOrAdd(
+            new AnimalLookKey(animal.StringId, race.StringId, backpack?.StringId),
+            static (_, s) => BuildAnimal(() => CharacterAppearance.BuildAnimal(s.db, s.installRoot, s.animal, s.backpack, s.race)),
+            (db, installRoot, animal, backpack, race));
+
+    /// <summary>
+    /// The fallback RACE for an ANIMAL_CHARACTER when no rolled or saved race id was given: its default race
+    /// (<see cref="CharacterAppearance.AnimalRaceId"/>), else Greenlander; null when neither exists in the database.
+    /// </summary>
+    GameRecord? DefaultAnimalRace(GameRecord animal) =>
+        CharacterAppearance.AnimalRaceId(animal) is { } id && db.Find(id) is { Type: FcsRecordType.Race } found
+            ? found
+            : db.Find(CharacterGenerator.DefaultRaceId) is { Type: FcsRecordType.Race } fallback
+                ? fallback
+                : null;
 
     /// <summary>
     /// An animal's look from <paramref name="build"/>; null when its record names no race.
@@ -226,13 +278,22 @@ public sealed class GeneratedAppearances(GameDatabase db, string installRoot) : 
     /// The look of a CHARACTER record dressed in <paramref name="loadout"/>, its head shaven or not as <paramref name="shaved"/> says (null: the
     /// record's own <c>shaved</c>); an animal's: its species' look. Null, with a warning, when it cannot be built.
     /// </summary>
-    public CharacterAppearance? Create(string recordId, Loadout loadout, bool? shaved)
+    public CharacterAppearance? Create(string recordId, Loadout loadout, bool? shaved) =>
+        Create(recordId, loadout, shaved, HeadgearHairMode.Default);
+
+    /// <summary>
+    /// The look of a CHARACTER record dressed in <paramref name="loadout"/>, with <paramref name="shaved"/> and <paramref name="headgearHair"/>
+    /// applied; an animal's: its species' look. Null, with a warning, when it cannot be built.
+    /// </summary>
+    public CharacterAppearance? Create(string recordId, Loadout loadout, bool? shaved, HeadgearHairMode headgearHair)
     {
         try
         {
-            if (db.Find(recordId) is { Type: FcsRecordType.AnimalCharacter }) return Create(recordId, null, loadout.Seed);
+            if (db.Find(recordId) is { Type: FcsRecordType.AnimalCharacter })
+                return CreateAnimal(recordId, loadout.Backpack?.Record.StringId, loadout.Race.StringId);
 
-            return CharacterAppearance.Build(db, installRoot, recordId, new CharacterOptions { Loadout = loadout, Shaved = shaved });
+            var options = new CharacterOptions { Loadout = loadout, Shaved = shaved, HeadgearHair = headgearHair };
+            return CharacterAppearance.Build(db, installRoot, recordId, options);
         }
         catch (Exception e) when (e is IOException or FcsFormatException or KeyNotFoundException or InvalidDataException or UnauthorizedAccessException)
         {
@@ -273,6 +334,7 @@ public sealed record TownSite(int Index, TownData Record, Vector3 Position, Zone
     internal void Replace(TownData? replacement)
     {
         Town = replacement is null ? Record : TakenOver(replacement);
+        SwapsTaken = false;
         Replacement = replacement;
         UnknownReplacement = null;
     }
@@ -318,6 +380,11 @@ public sealed record TownSite(int Index, TownData Record, Vector3 Position, Zone
     public string InstanceId { get; init; } = "";
 
     /// <summary>
+    /// The placement's state in the level data (<see cref="TownPlacement.StateId"/>); null for none.
+    /// </summary>
+    internal string? StateId { get; init; }
+
+    /// <summary>
     /// The town's placed buildings with their beds and nodes (<see cref="TownBuildings"/>), the AI's homes; empty when the host gave none. A building
     /// laid out afresh (<see cref="PopulationData.Relay"/>) takes its old one's place.
     /// </summary>
@@ -331,7 +398,17 @@ public sealed record TownSite(int Index, TownData Record, Vector3 Position, Zone
     /// <summary>
     /// The buildings as the boot laid them out, by key, of those laid out afresh since.
     /// </summary>
-    readonly Dictionary<string, TownBuilding> _booted = [];
+    Dictionary<string, TownBuilding> _booted = [];
+
+    /// <summary>
+    /// The town with lists of its own: its buildings can change without this one's changing.
+    /// </summary>
+    internal TownSite Separate()
+    {
+        var copy = this with { };
+        copy._booted = new(_booted);
+        return copy;
+    }
 
     /// <summary>
     /// Swaps the list for another (copy on write: readers on other threads hold the list they took, never one being changed); only
@@ -355,20 +432,99 @@ public sealed record TownSite(int Index, TownData Record, Vector3 Position, Zone
     }
 
     /// <summary>
-    /// The town's buildings as the boot laid them out (without mutating <see cref="_buildings"/> or <see cref="_booted"/>).
+    /// What the swaps of a town's replacements did to its list (<see cref="Swap"/>): the list <paramref name="Before"/> the first of them, the
+    /// buildings not made since (<see cref="TownStock.Gone"/>), and the keys of those only a swap <paramref name="Made"/>: the boot had none there.
     /// </summary>
-    internal IReadOnlyList<TownBuilding> BootedBuildings() =>
-        _booted.Count == 0 ? _buildings : [.. _buildings.Select(x => _booted.GetValueOrDefault(x.Key, x))];
+    sealed record SwapHistory(IReadOnlyList<TownBuilding> Before, IReadOnlyDictionary<string, TownBuilding> Gone, IReadOnlySet<string> Made);
 
     /// <summary>
-    /// The buildings laid out afresh go back to the boot's (a building the level editor cleared since stays cleared).
+    /// The swaps' history; null while the town has the boot's list. Replaced whole, so a save's or the navmesh's thread reads one state.
     /// </summary>
-    internal void ClearRelays()
-    {
-        if (_booted.Count == 0) return;
+    volatile SwapHistory? _swapped;
 
-        SetBuildings([.. _buildings.Select(x => _booted.GetValueOrDefault(x.Key) is { } old ? old : x)]);
+    /// <summary>
+    /// Whether the buildings are as the swaps of the version in place now left them (<see cref="TownSwaps"/>): a version's are taken once, however
+    /// often its zone is reset.
+    /// </summary>
+    internal bool SwapsTaken { get; set; }
+
+    /// <summary>
+    /// Whether a save's zone files name the buildings this town has, not the level data's: it is or was replaced, or it kept the buildings a
+    /// replacement gave it.
+    /// </summary>
+    internal bool HasOwnSwaps => Replacement is not null || SwapsTaken || _swapped is not null;
+
+    /// <summary>
+    /// The buildings the swaps left out, by key; null while the town has the boot's.
+    /// </summary>
+    internal IReadOnlyDictionary<string, TownBuilding>? SwappedOut => _swapped?.Gone;
+
+    /// <summary>
+    /// The town as its building swaps see it.
+    /// </summary>
+    internal SwappedTown ForSwaps => new(InstanceId, Position, Zone, Town, Record.Faction);
+
+    /// <summary>
+    /// The buildings after a swap take the place of the list; each one's booted building is kept as a relaid one's is.
+    /// </summary>
+    internal void Swap(TownStock stock)
+    {
+        var standing = stock.Standing.ToDictionary(b => b.Key, StringComparer.Ordinal);
+        var before = _swapped?.Before ?? _buildings;
+        var levels = before.Select(b => b.Key).ToHashSet(StringComparer.Ordinal);
+        foreach (var old in _buildings)
+            if (levels.Contains(old.Key) && !ReferenceEquals(standing.GetValueOrDefault(old.Key), old)) _booted.TryAdd(old.Key, old);
+
+        var known = _buildings.Select(b => b.Key).Concat(levels).ToHashSet(StringComparer.Ordinal);
+        var made = standing.Keys.Where(key => !known.Contains(key));
+        _swapped = new(before, stock.Gone, (_swapped?.Made ?? new HashSet<string>()).Concat(made).ToHashSet(StringComparer.Ordinal));
+        SetBuildings(stock.Standing);
+    }
+
+    /// <summary>
+    /// The town's buildings as the boot laid them out (without mutating <see cref="_buildings"/> or <see cref="_booted"/>): a building the level
+    /// editor cleared since stays cleared, one it placed stays, one only a swap made is left out.
+    /// </summary>
+    internal IReadOnlyList<TownBuilding> BootedBuildings()
+    {
+        if (_swapped is not { } swapped) return _booted.Count == 0 ? _buildings : [.. _buildings.Select(Booted)];
+
+        var now = _buildings.ToDictionary(b => b.Key, StringComparer.Ordinal);
+        var before = swapped.Before
+            .Where(b => now.ContainsKey(b.Key) || swapped.Gone.ContainsKey(b.Key))
+            .Select(b => now.GetValueOrDefault(b.Key, b));
+        var levels = swapped.Before.Select(b => b.Key).ToHashSet(StringComparer.Ordinal);
+        var placed = _buildings.Where(b => !levels.Contains(b.Key) && !swapped.Made.Contains(b.Key));
+        return [.. before.Select(Booted), .. placed];
+    }
+
+    /// <summary>
+    /// The building the boot laid out in <paramref name="b"/>'s place.
+    /// </summary>
+    TownBuilding Booted(TownBuilding b) => _booted.GetValueOrDefault(b.Key, b);
+
+    /// <summary>
+    /// The building the boot laid out at <paramref name="key"/>; null when it laid none.
+    /// </summary>
+    internal TownBuilding? BootedAt(string key)
+    {
+        if (_booted.TryGetValue(key, out var booted)) return booted;
+
+        return (_swapped?.Before ?? _buildings).FirstOrDefault(b => b.Key == key);
+    }
+
+    /// <summary>
+    /// The buildings laid out afresh or swapped go back to the boot's (<see cref="BootedBuildings"/>). Whether any was.
+    /// </summary>
+    internal bool ClearRelays()
+    {
+        SwapsTaken = false;
+        if (_booted.Count == 0 && _swapped is null) return false;
+
+        SetBuildings(BootedBuildings());
         _booted.Clear();
+        _swapped = null;
+        return true;
     }
 
     /// <summary>
@@ -405,6 +561,65 @@ public sealed class PopulationData
     public int BuildingsRevision => Volatile.Read(ref _buildingsRevision);
 
     /// <summary>
+    /// Index of the level buildings by instance id and full key, in site and building order. A bare id can occur in several zones.
+    /// </summary>
+    sealed record BuildingIndex(int Revision, ILookup<string, (TownBuilding Building, Vector3 Town)> Entries);
+
+    /// <summary>
+    /// Last complete index, shared by readers until the building lists change.
+    /// </summary>
+    volatile BuildingIndex? _buildingIndex;
+
+    /// <summary>
+    /// Candidates for a level host lookup. Preserve the scan order so equal distances still pick the first building.
+    /// </summary>
+    internal IEnumerable<(TownBuilding Building, Vector3 Town)> BuildingsNamed(string instance)
+    {
+        int revision = BuildingsRevision;
+        var index = _buildingIndex;
+        if (index is null || index.Revision != revision)
+        {
+            var entries = BuildingNames().ToLookup(static e => e.Name, static e => (e.Building, e.Town), StringComparer.Ordinal);
+            _buildingIndex = index = new BuildingIndex(revision, entries);
+        }
+
+        return index.Entries[instance];
+    }
+
+    /// <summary>
+    /// The one way to find which level building a bare instance id means: of the buildings with instance id or key <paramref name="instance"/>
+    /// (instance ids are unique only within a zone), the one nearest <paramref name="near"/> (X/Z) with its town's centre; null when no town has one.
+    /// Never qualify the id with the zone <paramref name="near"/> lies in, as a house on a zone border can be the next zone's.
+    /// </summary>
+    internal (TownBuilding Building, Vector3 Town)? NearestBuilding(string instance, Vector3 near)
+    {
+        (TownBuilding, Vector3)? nearest = null;
+        float best = float.MaxValue;
+        foreach (var (building, town) in BuildingsNamed(instance))
+        {
+            float d = Vector2.DistanceSquared(new(building.Position.X, building.Position.Z), new(near.X, near.Z));
+            if (d < best) (best, nearest) = (d, (building, town));
+        }
+
+        return nearest;
+    }
+
+    /// <summary>
+    /// Both names accepted by a host lookup, once each.
+    /// </summary>
+    IEnumerable<(string Name, TownBuilding Building, Vector3 Town)> BuildingNames()
+    {
+        foreach (var town in Sites)
+        {
+            foreach (var building in town.Buildings)
+            {
+                yield return (building.InstanceId, building, town.Position);
+                if (building.Key != building.InstanceId) yield return (building.Key, building, town.Position);
+            }
+        }
+    }
+
+    /// <summary>
     /// Puts <paramref name="building"/> into the list of the town with placement id <paramref name="town"/>, replacing one of its key; the town's
     /// index, -1 when there is no such town.
     /// </summary>
@@ -436,9 +651,21 @@ public sealed class PopulationData
     }
 
     /// <summary>
-    /// The placed towns, by site index.
+    /// The placed towns, by site index. The level editor's town edits swap the list whole (<see cref="PutTown"/>), never shorter and with every
+    /// other town at its index.
     /// </summary>
-    public required IReadOnlyList<TownSite> Sites { get; init; }
+    public required IReadOnlyList<TownSite> Sites { get => Volatile.Read(ref _sites); init => _sites = value; }
+
+    /// <summary>
+    /// The placed towns as placements, those the level editor deleted left out.
+    /// </summary>
+    internal IEnumerable<TownPlacement> Placements =>
+        Sites.Where(s => s.InstanceId.Length > 0).Select(s => new TownPlacement(s.InstanceId, s.Record.Id, s.Position, s.StateId));
+
+    /// <summary>
+    /// The list behind <see cref="Sites"/>.
+    /// </summary>
+    IReadOnlyList<TownSite> _sites = [];
 
     /// <summary>
     /// The factions, by faction index.
@@ -485,30 +712,22 @@ public sealed class PopulationData
     }
 
     /// <summary>
-    /// The keys of town <paramref name="site"/>'s buildings any human faction owns (<see cref="Locks.FixtureRegistry.PlayerOwnedIn"/> of each).
+    /// The buildings kept out of resident housing by any human faction, or the game data's player before a game starts.
     /// </summary>
     public HashSet<string> PlayerOwnedIn(World world, int site)
     {
-        var factions = PlayerFactionsOf(world);
-        var owned = world.Fixtures.PlayerOwnedIn(this, site, factions[0]);
+        if (!world.Player.Exists) return world.Fixtures.PlayerOwnedIn(this, site, PlayerFaction);
 
-        for (int i = 1; i < factions.Length; i++) owned.UnionWith(world.Fixtures.PlayerOwnedIn(this, site, factions[i]));
-        return owned;
+        return world.Fixtures.HumanHomes(world, this, site);
     }
 
     /// <summary>
     /// Whether any human faction's ownership keeps a resident of another faction out of building <paramref name="key"/> of town
-    /// <paramref name="site"/> (<see cref="Locks.FixtureRegistry.KeepsResidentsOut"/> for each).
+    /// <paramref name="site"/> (<see cref="Locks.FixtureRegistry.HumansKeepResidentsOut"/>); before a game starts, the game data's player's.
     /// </summary>
-    public bool KeepsResidentsOut(World world, int site, string key)
-    {
-        foreach (int player in PlayerFactionsOf(world))
-        {
-            if (world.Fixtures.KeepsResidentsOut(this, site, key, player)) return true;
-        }
-
-        return false;
-    }
+    public bool KeepsResidentsOut(World world, int site, string key) => world.Player.Exists
+        ? world.Fixtures.HumansKeepResidentsOut(world, this, site, key)
+        : world.Fixtures.KeepsResidentsOut(this, site, key, PlayerFaction);
 
     /// <summary>
     /// The human faction that owns the placed town <paramref name="site"/>, else the player's (<see cref="PlayerFactionOf"/>): the faction whose
@@ -586,24 +805,39 @@ public sealed class PopulationData
     internal int SitesVersion => _siteFactionsVersion;
 
     /// <summary>
-    /// The placed towns in a grid for the nearest-town question (<see cref="TownSiteIndex"/>), made again when a site's town was replaced. The parallel
-    /// phases may ask: two threads at worst make it twice.
+    /// The placed towns but the nest markers and the null ones in a grid for the nearest-town question (<see cref="TownSiteIndex"/>), made again when
+    /// a site's town was replaced. The parallel phases may ask: two threads at worst make it twice.
     /// </summary>
-    internal TownSiteIndex TownIndex
-    {
-        get
-        {
-            var made = _townIndex;
-            if (made is not null && made.Version == _siteFactionsVersion) return made;
+    internal TownSiteIndex TownIndex =>
+        IndexOf(ref _townIndex, static type => type is not (TownType.NestMarker or TownType.Null));
 
-            return _townIndex = new TownSiteIndex(Sites, _siteFactionsVersion);
-        }
+    /// <summary>
+    /// <see cref="TownIndex"/> over the placed towns that are no nest, the null ones among them: the towns a building may belong to
+    /// (<see cref="Construction.TownLookup.NearestKey"/>).
+    /// </summary>
+    internal TownSiteIndex NonNestIndex =>
+        IndexOf(ref _nonNestIndex, static type => type is not (TownType.Nest or TownType.NestMarker));
+
+    /// <summary>
+    /// The index kept in <paramref name="kept"/>, made again when a site's town was replaced since.
+    /// </summary>
+    TownSiteIndex IndexOf(ref TownSiteIndex? kept, Predicate<TownType> counts)
+    {
+        var made = kept;
+        if (made is not null && made.Version == _siteFactionsVersion) return made;
+
+        return kept = new TownSiteIndex(Sites, _siteFactionsVersion, counts);
     }
 
     /// <summary>
     /// The last <see cref="TownIndex"/>.
     /// </summary>
     TownSiteIndex? _townIndex;
+
+    /// <summary>
+    /// The last <see cref="NonNestIndex"/>.
+    /// </summary>
+    TownSiteIndex? _nonNestIndex;
 
     /// <summary>
     /// The last answer of <see cref="PlacedSitesOwnedBy"/>.
@@ -629,7 +863,7 @@ public sealed class PopulationData
     {
         var s = Sites[site];
         s.Replace(replacement);
-        if (site < _siteFactions.Length) _siteFactions[site] = s.Town.Faction is { } fid ? FactionIndex(fid) : -1;
+        if (site < _siteFactions.Length) _siteFactions[site] = FactionOfTown(s);
         _siteFactionsVersion++;
     }
 
@@ -693,6 +927,59 @@ public sealed class PopulationData
     }
 
     /// <summary>
+    /// The replaced towns' building swaps; null without level data.
+    /// </summary>
+    public TownSwaps? Swaps { get; set; }
+
+    /// <summary>
+    /// The buildings of town <paramref name="site"/> and those not made there (<see cref="TownSwaps"/>).
+    /// </summary>
+    internal TownStock StockOf(int site)
+    {
+        var town = Sites[site];
+        return town.SwappedOut is { } gone ? new(town.Buildings, gone) : Swaps!.Booted(town.InstanceId, town.Buildings);
+    }
+
+    /// <summary>
+    /// The BUILDING of each building of the replaced towns that the swaps decide (<see cref="TownSwaps.Decides"/>) or have changed, by zone and
+    /// instance id, "" for one not made there now: what a save's zone files name.
+    /// </summary>
+    internal Dictionary<ZoneCoordinate, Dictionary<string, string>> SwapTargets()
+    {
+        var targets = new Dictionary<ZoneCoordinate, Dictionary<string, string>>();
+        foreach (var site in Sites)
+        {
+            if (!site.HasOwnSwaps) continue;
+
+            foreach (var b in site.Buildings)
+            {
+                if (TownSwaps.Decides(site.ForSwaps, b) || site.BootedAt(b.Key)?.BuildingId != b.BuildingId)
+                    Of(b.Zone)[b.InstanceId] = b.BuildingId;
+            }
+
+            foreach (var b in site.SwappedOut?.Values ?? []) Of(b.Zone)[b.InstanceId] = "";
+        }
+
+        return targets;
+
+        Dictionary<string, string> Of(ZoneCoordinate zone)
+        {
+            if (!targets.TryGetValue(zone, out var ofZone)) targets[zone] = ofZone = new(StringComparer.Ordinal);
+            return ofZone;
+        }
+    }
+
+    /// <summary>
+    /// Puts <paramref name="stock"/> in the place of town <paramref name="site"/>'s buildings; the caches of the lists follow.
+    /// </summary>
+    internal void SwapBuildings(int site, TownStock stock)
+    {
+        Sites[site].Swap(stock);
+        lock (_turrets) _turrets.Remove(site);
+        Interlocked.Increment(ref _buildingsRevision);
+    }
+
+    /// <summary>
     /// Lays building <paramref name="b"/> of town <paramref name="site"/>, laid out as a ruin, out standing (<see cref="TownBuildings.Stand"/>): the
     /// new building takes its place in <see cref="TownSite.Buildings"/> and is returned; <paramref name="b"/> itself when it is laid out standing or
     /// there are no layouts.
@@ -716,12 +1003,143 @@ public sealed class PopulationData
         Interlocked.Increment(ref _buildingsRevision);
     }
 
+    #region Towns placed while the world runs
+
+    /// <summary>
+    /// The list of <see cref="Sites"/> holds copies of its own (<see cref="TownSite.Separate"/>), not the boot's towns.
+    /// </summary>
+    bool _ownSites;
+
+    /// <summary>
+    /// This data with the towns of <paramref name="sites"/> (the boot's), for the next world: a shallow copy sharing every other member, so the
+    /// running world keeps its towns whatever the level editor does to the copy's (<see cref="PutTown"/>, <see cref="RemoveTown"/>).
+    /// </summary>
+    internal PopulationData WithSites(IReadOnlyList<TownSite> sites)
+    {
+        var copy = (PopulationData)MemberwiseClone();
+        copy._ownSites = false;
+        copy._sites = sites;
+        copy._siteFactions = [.. sites.Select(FactionOfTown)];
+        copy._turrets = [];
+        copy.TownsChanged();
+        return copy;
+    }
+
+    /// <summary>
+    /// This data with town lists of its own, as the boot laid the buildings out, and <paramref name="layouts"/>: the next world's, whose buildings
+    /// the level editor lays out before it starts (<see cref="LayOut"/>).
+    /// </summary>
+    internal PopulationData WithLayouts(BuildingLayouts? layouts)
+    {
+        var sites = Sites.Select(s => s.Separate()).ToList();
+        foreach (var site in sites) site.ClearRelays();
+
+        var copy = WithSites(sites);
+        copy._ownSites = true;
+        copy._buildingIndex = null;
+        copy.Layouts = layouts;
+        copy.Swaps = Swaps?.WithLayouts(layouts);
+        return copy;
+    }
+
+    /// <summary>
+    /// Puts <paramref name="laid"/> in the place of the building of its key in every town, as if the boot had laid it out so.
+    /// </summary>
+    internal void LayOut(IReadOnlyDictionary<string, TownBuilding> laid)
+    {
+        foreach (var site in Sites)
+            if (site.Buildings.Any(b => laid.ContainsKey(b.Key))) site.SetBuildings([.. site.Buildings.Select(b => laid.GetValueOrDefault(b.Key, b))]);
+
+        Interlocked.Increment(ref _buildingsRevision);
+    }
+
+    /// <summary>
+    /// Places a town of the level editor, or stands the one of its instance id elsewhere (docs/game/level-editor.md "Town placement"): its index, a
+    /// new town's after all others; -1 when the data has no such TOWN. Its buildings stay as they are listed.
+    /// </summary>
+    internal int PutTown(TownPlacement town, IReadOnlyList<ZoneCoordinate> zones)
+    {
+        if (Db.Find(town.TownId) is not { Type: FcsRecordType.Town } record) return -1;
+
+        int index = SiteNamed(town.InstanceId);
+        var placed = SiteOf(index >= 0 ? index : Sites.Count, TownData.From(record), town, zones);
+        SetSite(index < 0 ? placed : Sites[index] with { Position = placed.Position, Zone = placed.Zone, Coverage = placed.Coverage });
+        return placed.Index;
+    }
+
+    /// <summary>
+    /// Takes a town of the level editor off the map: its place in the list stays, as a town without a name, a faction, a radius or residents, which
+    /// everything that looks for towns passes over (<see cref="TownType.Null"/>). Its index, -1 when no town has the instance id.
+    /// </summary>
+    internal int RemoveTown(string instance)
+    {
+        int index = SiteNamed(instance);
+        if (index < 0) return -1;
+
+        var gone = Sites[index];
+        var nothing = new TownData { Id = gone.Record.Id, Name = "", Type = TownType.Null };
+        SetSite(new TownSite(index, nothing, gone.Position, gone.Zone) { Buildings = gone.Buildings });
+        return index;
+    }
+
+    /// <summary>
+    /// The index of the town with placement id <paramref name="instance"/>; -1 for none.
+    /// </summary>
+    int SiteNamed(string instance) =>
+        instance.Length == 0 ? -1 : Sites.FirstOrDefault(s => s.InstanceId == instance)?.Index ?? -1;
+
+    /// <summary>
+    /// Puts <paramref name="site"/> at its index, or after the last town.
+    /// </summary>
+    void SetSite(TownSite site)
+    {
+        var sites = _ownSites ? Sites.ToList() : [.. Sites.Select(s => s.Separate())];
+        var factions = _siteFactions.ToList();
+
+        if (site.Index == sites.Count)
+        {
+            sites.Add(site);
+            factions.Add(FactionOfTown(site));
+        }
+        else
+        {
+            sites[site.Index] = site;
+            factions[site.Index] = FactionOfTown(site);
+        }
+
+        _ownSites = true;
+        _siteFactions = [.. factions];
+        Volatile.Write(ref _sites, sites);
+        TownsChanged();
+    }
+
+    /// <summary>
+    /// The faction index of a town as it is now; -1 for none.
+    /// </summary>
+    int FactionOfTown(TownSite site) => site.Town.Faction is { } id ? FactionIndex(id) : -1;
+
+    /// <summary>
+    /// Whatever was worked out from the list of towns is worked out again.
+    /// </summary>
+    void TownsChanged()
+    {
+        lock (_turrets) _turrets.Clear();
+        _siteFactionsVersion++;
+        Interlocked.Increment(ref _buildingsRevision);
+    }
+
+    #endregion
+
     /// <summary>
     /// Every building back to the boot's layouts (with <see cref="ClearReplacements"/>, a new game or a save starting).
     /// </summary>
     void ClearRelays()
     {
-        foreach (var s in Sites) s.ClearRelays();
+        bool changed = false;
+        foreach (var s in Sites) changed |= s.ClearRelays();
+        if (changed) Interlocked.Increment(ref _buildingsRevision);   // a list the swaps changed is another one again
+
+        _buildingIndex = null;
         lock (_turrets) _turrets.Clear();
     }
 
@@ -768,9 +1186,29 @@ public sealed class PopulationData
     public ISightSource? Sight { get; set; }
 
     /// <summary>
+    /// Backing field for <see cref="Roads"/> so the level editor can replace the network safely while readers inspect it.
+    /// </summary>
+    RoadNetwork? _roads;
+
+    /// <summary>
     /// The road network squads travel by, off screen here and on screen through the walkability's long routes (null: none, they go straight).
     /// </summary>
-    public RoadNetwork? Roads { get; init; }
+    public RoadNetwork? Roads { get => Volatile.Read(ref _roads); init => _roads = value; }
+
+    /// <summary>
+    /// Replaces <see cref="Roads"/> in place on the running world (the level editor's <see cref="DebugSetRoads"/>).
+    /// </summary>
+    internal void SetRoads(RoadNetwork? roads) => Volatile.Write(ref _roads, roads);
+
+    /// <summary>
+    /// This data with <paramref name="roads"/> for the next world: a shallow copy so the running world keeps its own road network.
+    /// </summary>
+    internal PopulationData WithRoads(RoadNetwork? roads)
+    {
+        var copy = (PopulationData)MemberwiseClone();
+        copy._roads = roads;
+        return copy;
+    }
 
     /// <summary>
     /// The new-game options that change the body mechanics (hunger time, chance of death...).
@@ -811,9 +1249,14 @@ public sealed class PopulationData
     readonly ConcurrentDictionary<string, int> _housedFaction = new(StringComparer.Ordinal);
 
     /// <summary>
+    /// Whether a BUILDING record is a house a faction may hold as a plot, by record id (<see cref="Construction.PropertyScope"/>).
+    /// </summary>
+    internal ConcurrentDictionary<string, bool> PlotHouses { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>
     /// The turret buildings of each site, cached by <see cref="Turrets"/> (locked: the AI asks from worker threads).
     /// </summary>
-    readonly Dictionary<int, IReadOnlyList<TownBuilding>> _turrets = [];
+    Dictionary<int, IReadOnlyList<TownBuilding>> _turrets = [];
 
     /// <summary>
     /// The turret buildings of the site (<see cref="TownBuilding.Turret"/>), in placement order; empty for no site, no building data or none. Cached:
@@ -861,10 +1304,9 @@ public sealed class PopulationData
     /// <summary>
     /// The trader's next town (the town chooser <c>FUN_14092c5e0</c> as <c>Package_WanderingTrader</c> calls it, docs/game/ai.md "Package classes",
     /// Verified by code): towns other than <paramref name="exclude"/> of type town, village, slave camp or military (mask 0x6c) or any player town
-    /// (<paramref name="outposts"/>), public or of <paramref name="faction"/>, not hostile to it and not in its <c>no-go zones</c>; the 4 nearest to
-    /// <paramref name="at"/> (X/Z), one drawn uniformly by <paramref name="roll"/>. None when there is none. Placed towns come before the outposts in
-    /// a tie (engine choice: the original's order over its two lists is <b>Unknown</b>). Unread here: the town faction's flags +0x1d0 and type +0x34
-    /// (8 only for 8) and a faction test <c>FUN_1406b26d0</c> (<b>Unknown</b>).
+    /// (<paramref name="outposts"/>), public or of <paramref name="faction"/>, whose faction takes the trader (<see cref="TakesTrader"/>) and not in its <c>no-go zones</c>; the 4
+    /// nearest to <paramref name="at"/> (X/Z), one drawn uniformly by <paramref name="roll"/>. None when there is none. Placed towns come before the
+    /// outposts in a tie (engine choice: the original's order over its two lists is <b>Unknown</b>).
     /// </summary>
     public CampaignTown TraderTown(int faction, Vector2 at, CampaignTown exclude, IReadOnlyList<Construction.PlayerTown> outposts, ulong roll)
     {
@@ -872,7 +1314,7 @@ public sealed class PopulationData
         Span<(float D, CampaignTown Town)> best = stackalloc (float, CampaignTown)[4];
         int n = 0;
         bool Eligible(Vector2 centre, int theirs, bool open) =>
-            (open || theirs == faction) && !(faction >= 0 && theirs >= 0 && Relations.IsHostile(faction, theirs))
+            (open || theirs == faction) && TakesTrader(theirs, faction)
             && !(fd is { NoGoZones.Count: > 0 } && BiomeGroupAt(centre) is { } group && fd.NoGoZones.Any(z => z.Id == group));
 
         static void Offer(Span<(float D, CampaignTown Town)> best, ref int n, float d, CampaignTown town)
@@ -907,6 +1349,27 @@ public sealed class PopulationData
         }
 
         return n == 0 ? CampaignTown.None : best[Rng.Int(roll, n)].Town;
+    }
+
+    /// <summary>
+    /// Whether a travelling trader of <paramref name="faction"/> may pick a town of <paramref name="owner"/> (<c>FUN_14092c5e0</c>, <b>Verified</b>):
+    /// the owner is not hostile to it, no <c>not real</c> faction, a bandit one only for a bandit trader, and one hostile by default (below -30) only
+    /// when it is the trader's ally. True where a faction is unknown.
+    /// </summary>
+    bool TakesTrader(int owner, int faction)
+    {
+        if (faction < 0 || !Relations.Knows(owner)) return true;
+        if (Relations.IsHostile(owner, faction)) return false;
+
+        var town = Relations.Record(owner);
+        if (town.NotReal) return false;
+        if (town.FundamentalType == FundamentalType.Bandit
+            && !(Relations.Knows(faction) && Relations.Record(faction).FundamentalType == FundamentalType.Bandit))
+        {
+            return false;
+        }
+
+        return !(town.DefaultRelation < FactionRelations.HostileThreshold) || Relations.IsAlly(owner, faction);
     }
 
     /// <summary>
@@ -983,6 +1446,12 @@ public sealed class PopulationData
     /// when absent.
     /// </summary>
     public int WildlifeFaction => FactionIndex("3943-gamedata.base");
+
+    /// <summary>
+    /// Whether human faction <paramref name="human"/> has joined the Shinobi Thieves (<c>14491-rebirth.mod</c>, the Thieves Guild): its rank there
+    /// is above 0, as the faction's dialogue tests it (DC_FACTION_RANK; docs/game/factions-squads-towns.md "Faction rank").
+    /// </summary>
+    public bool ThievesGuildMember(int human) => Relations.RankOf(human, FactionIndex("14491-rebirth.mod")) > 0;
 
     /// <summary>
     /// The first faction, in load order, whose <c>squads</c> or <c>squad default</c> lists the squad template (<c>FUN_1402e7d10</c>), or -1. The map
@@ -1123,15 +1592,9 @@ public sealed class PopulationData
         {
             if (db.Find(p.TownId) is not { Type: FcsRecordType.Town } record) continue;
 
-            var zone = WorldLayout.ZoneOf(p.Position.X, p.Position.Z);
-            var town = TownData.From(record);
-            sites.Add(new TownSite(sites.Count, town, p.Position, zone)
+            sites.Add(SiteOf(sites.Count, TownData.From(record), p, townZones?.GetValueOrDefault(p.InstanceId) ?? []) with
             {
-                Buildings = buildings is not null && buildings.TryGetValue(p.InstanceId, out var list) ? list : [],
-                InstanceId = p.InstanceId,
-                Coverage = town.Type != TownType.Nest && townZones is not null && townZones.TryGetValue(p.InstanceId, out var listed)
-                    ? CoverageOf(zone, listed)
-                    : [],
+                Buildings = buildings?.GetValueOrDefault(p.InstanceId) ?? [],
             });
         }
 
@@ -1157,6 +1620,20 @@ public sealed class PopulationData
     }
 
     /// <summary>
+    /// The town of <paramref name="placement"/> at <paramref name="index"/>, with the zones its level state lists and no buildings.
+    /// </summary>
+    static TownSite SiteOf(int index, TownData town, TownPlacement placement, IReadOnlyList<ZoneCoordinate> zones)
+    {
+        var zone = WorldLayout.ZoneOf(placement.Position.X, placement.Position.Z);
+        return new TownSite(index, town, placement.Position, zone)
+        {
+            InstanceId = placement.InstanceId,
+            StateId = placement.StateId,
+            Coverage = town.Type != TownType.Nest ? CoverageOf(zone, zones) : [],
+        };
+    }
+
+    /// <summary>
     /// The factions the player's GAMESTATE_FACTION of the level data knows (<see cref="KnownAtNewGame"/>), null when the level data names none.
     /// </summary>
     static IReadOnlyList<int>? LevelKnownOf(GameDatabase? level, IReadOnlyList<FactionData> factions, int player, Dictionary<string, int> byId)
@@ -1173,7 +1650,7 @@ public sealed class PopulationData
     /// <summary>
     /// The listed zones a town keeps: the first 6 inside the grid, none when one is more than 2 zones from its own (docs/game/ui-screens.md "Map").
     /// </summary>
-    static IReadOnlyList<ZoneCoordinate> CoverageOf(ZoneCoordinate own, List<ZoneCoordinate> listed)
+    static IReadOnlyList<ZoneCoordinate> CoverageOf(ZoneCoordinate own, IReadOnlyList<ZoneCoordinate> listed)
     {
         var kept = new List<ZoneCoordinate>();
         foreach (var z in listed)

@@ -12,7 +12,8 @@ internal sealed partial class CharacterRenderer
 {
     /// <summary>
     /// One mesh group of a character's part as the traced scene skins it: the group and its drawn level, the part's model relative to the
-    /// character's anchor, the instance flags of what the look hides (<see cref="HiddenFlags"/>), its morph base, the cut-out the shadow draws use
+    /// character's anchor (M44: the body's hidden regions, <see cref="HiddenRegionsValue"/>), the instance flags of what the look hides
+    /// (<see cref="HiddenFlags"/>), its morph base, the cut-out the shadow draws use
     /// (map, threshold, channel: 0 none), and what a reflection shows (diffuse and head maps, packed tint).
     /// </summary>
     internal readonly record struct RayPart(GpuObjectPart Group, int Level, Matrix4x4 Model, uint Flags, uint MorphBase, uint AlphaMap,
@@ -57,9 +58,14 @@ internal sealed partial class CharacterRenderer
         public bool Interior;
 
         /// <summary>
-        /// How far the character's sphere is from the eye.
+        /// Radius used to schedule surface lighting. In a crowd this measures the body without the extra reach of weapons and extended limbs.
         /// </summary>
-        public float Distance;
+        public float LightRadius;
+
+        /// <summary>
+        /// Distance from the eye to the surface used for lighting cadence.
+        /// </summary>
+        public float LightDistance;
 
         /// <summary>
         /// The update its palette's pose was made in: the same while the pose is held (frozen, or thinned by its size on screen).
@@ -98,6 +104,11 @@ internal sealed partial class CharacterRenderer
     internal GpuBufferBinding RayMorphs => _content.Morphs.Binding(Gpu.Frame);
 
     /// <summary>
+    /// The GPU-baked bulge deltas (the colour pass's binding 10; falls back to <see cref="RayMorphs"/> when unused).
+    /// </summary>
+    internal GpuBufferBinding RayBulgeDeltas => _content.Bulges.Binding(Gpu.Frame, _content.Morphs.Binding(Gpu.Frame));
+
+    /// <summary>
     /// The characters this update placed within <paramref name="range"/> of <paramref name="eye"/> whose shadow can be in view
     /// (<see cref="Live.OffScreen"/>), nearest first, at most <paramref name="max"/>, with their shown parts at the levels the colour pass draws.
     /// The list's entries are reused. Render thread, after <see cref="Update"/>.
@@ -123,7 +134,7 @@ internal sealed partial class CharacterRenderer
         {
             if (_rayPool.Count <= into.Count) _rayPool.Add(new RayCharacter());
             var c = _rayPool[into.Count];
-            RayCharacterOf(in _live[_rayOrder[k].Live], _rayOrder[k].Distance, c);
+            RayCharacterOf(in _live[_rayOrder[k].Live], _rayOrder[k].Distance, _rayOrder.Count > max, c);
             if (c.Parts.Count > 0) into.Add(c);
         }
     }
@@ -131,9 +142,9 @@ internal sealed partial class CharacterRenderer
     /// <summary>
     /// Fills <paramref name="c"/> with live character <paramref name="l"/>: its key, anchor, palette, pose, shown parts and the sphere they fit in.
     /// </summary>
-    void RayCharacterOf(in Live l, float distance, RayCharacter c)
+    void RayCharacterOf(in Live l, float distance, bool crowded, RayCharacter c)
     {
-        (c.Key, c.Anchor, c.BoneBase, c.Distance, c.Centre, c.Radius) = (l.Key, l.World.Translation, (uint)l.BoneBase, distance, l.Centre, l.Radius);
+        (c.Key, c.Anchor, c.BoneBase, c.Centre) = (l.Key, l.World.Translation, (uint)l.BoneBase, l.Centre);
         c.Pose = l.State.Posed;
         c.Interior = l.Interior;
         c.Parts.Clear();
@@ -141,25 +152,30 @@ internal sealed partial class CharacterRenderer
         // The parts are placed relative to the update's eye; relative to the anchor here, so the character's structure keeps its precision and its
         // shape while it walks.
         var shift = _partOrigin - c.Anchor;
-        var parts = l.Asset.Parts;
+        var rows = l.Asset.Rows;
         float radius = l.Radius;
-        for (int p = 0; p < parts.Count; p++)
+        for (int p = 0; p < rows.Length; p++)
         {
+            ref readonly var part = ref rows[p];
             ref readonly var f = ref _partFrames[l.PartBase + p];
             if (!f.Shows) continue;
-            AddRayPart(in l, parts[p], in f, shift, c);
-            if (parts[p].Shared) continue;
-            var at = Vector3.Transform(parts[p].Mesh.Centre, f.Model) + _partOrigin;
-            radius = MathF.Max(radius, Vector3.Distance(at, l.Centre) + parts[p].Mesh.Radius * f.Scale);
+
+            AddRayPart(in l, in part, in f, shift, c);
+            if (part.Shared) continue;
+
+            var at = Vector3.Transform(part.Mesh.Centre, f.Instance.Model) + _partOrigin;
+            radius = MathF.Max(radius, Vector3.Distance(at, l.Centre) + part.Mesh.Radius * f.Scale);
         }
 
         c.Radius = radius * 1.1f;
+        c.LightRadius = crowded ? MathF.Min(l.Radius, l.Asset.Height * l.Scale * 0.5f) : c.Radius;
+        c.LightDistance = crowded ? distance + (l.Radius - c.LightRadius) : distance;
     }
 
     /// <summary>
     /// Adds the mesh groups of <paramref name="part"/> at the level the colour pass draws, unless its cut-out has not streamed in yet.
     /// </summary>
-    void AddRayPart(in Live l, AssetPart part, in PartFrame f, Vector3 shift, RayCharacter c)
+    void AddRayPart(in Live l, in PartRow part, in PartFrame f, Vector3 shift, RayCharacter c)
     {
         ref readonly var record = ref part.Material.Record;
         if ((record.Flags & CharacterShaders.AlphaPending) != 0) return;   // not drawn until its cut-out streams in
@@ -171,19 +187,24 @@ internal sealed partial class CharacterRenderer
         uint diffuse = (record.Flags & CharacterShaders.HasDiffuse) != 0 ? record.Tex[CharacterShaders.SlotDiffuse] : 0;
         uint head = (record.Flags & CharacterShaders.HasHead) != 0 ? record.Tex[CharacterShaders.SlotHeadDiffuse] : 0;
         uint tint = RayTint(in record, hair);
-        var model = f.Model;
+
+        // The matrix alone (its w holds the blood and glow of the draw row once a view was gathered), the body's hidden regions in M44 (the kernels
+        // read the matrix's xyz only).
+        var model = f.Instance.Model;
+        (model.M14, model.M24, model.M34, model.M44) = (0, 0, 0, HiddenRegionsValue(in part, in l));
         model.Translation += shift;
 
         // The drawn level (the colour pass's rule): a surface's ray leaves the same triangles it drew, so its own body shadows it only where it
         // really does.
-        int level = !GeneratedLod ? FileLevel(part, f.FileLod) : GeneratedLevel(part, f.Lod * LodBias * LensLod, depth: false);
-        uint flags = HiddenFlags(part, l.Asset);
-        uint morphs = part.Morphed ? l.Asset.MorphBase : 0;
+        int level = !GeneratedLod ? FileLevel(in part, f.Lod) : GeneratedLevel(in part, f.Lod * LodBias * LensLod, depth: false);
         var groups = part.Mesh.Parts;
         for (int g = 0; g < groups.Count; g++)
         {
             if (GroupLevel(groups[g], level) is int lv && groups[g].Count[lv] >= 3)
-                c.Parts.Add(new RayPart(groups[g], lv, model, flags, morphs, map, cut, channel, diffuse, head, tint));
+            {
+                uint morphs = MorphBaseOf(l.Asset, in part, g);
+                c.Parts.Add(new RayPart(groups[g], lv, model, part.Hidden, morphs, map, cut, channel, diffuse, head, tint));
+            }
         }
     }
 

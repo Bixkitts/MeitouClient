@@ -167,7 +167,7 @@ sealed class TutorialPanel(PlayerInterface player)
         if (manager.Update(dt, () => TutorialPoll(false)) is { Count: > 0 } started)
         {
             foreach (int id in started) TutorialFlashes[id] = 1;
-            player.InterfaceSounds.Sound("Thing_Complete");
+            player.InterfaceSounds.Chime();
         }
 
         foreach (int id in TutorialFlashes.Keys.ToArray())
@@ -369,7 +369,7 @@ sealed class TutorialPanel(PlayerInterface player)
     void AddTutorialLines(List<UiControl> controls, IReadOnlyList<int> active)
     {
         float scale = player.UiScale, lineHeight = MathF.Round(TutorialLineHeight * scale);
-        float width = MathF.Round(player.Width * TutorialListWidth);
+        float width = MathF.Round(player.Width * TutorialListWidth * player.InterfaceScale);
         float y = player.Height * TutorialListHeight;
         for (int k = active.Count - 1; k >= 0; k--)
         {
@@ -473,7 +473,7 @@ sealed class TutorialPanel(PlayerInterface player)
             if (_tutorials?.Activate(_tutorialsRow) == true)
             {
                 TutorialFlashes[_tutorialsRow] = 1;
-                player.InterfaceSounds.Sound("Thing_Complete");
+                player.InterfaceSounds.Chime();
             }
         }
     }

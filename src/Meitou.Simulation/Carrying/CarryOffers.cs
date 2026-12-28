@@ -24,7 +24,13 @@ public readonly record struct CarryOffer(
     int TargetFaction,
     string CarrierName,
     string TargetName,
-    long Expires);
+    long Expires)
+{
+    /// <summary>
+    /// The banner asks for a sparring match instead of a lift.
+    /// </summary>
+    public bool Sparring { get; init; }
+}
 
 /// <summary>
 /// The pending pick-up offers between human factions (docs/simulation.md "Carrying, rescue and looting"; <b>Engine</b>): runtime state of the
@@ -58,6 +64,11 @@ public sealed class CarryOffers
     #endregion
 
     #region Queries & mutations
+
+    /// <summary>
+    /// Lifetime of a pick-up or sparring offer on the simulation clock.
+    /// </summary>
+    public static long LifeTicks(double tickSeconds) => Math.Max(1L, (long)Math.Round(LifeSeconds / tickSeconds));
 
     /// <summary>
     /// The offers involving <paramref name="faction"/> as either carrier or target faction.
@@ -155,7 +166,7 @@ public sealed class CarryOffers
         }
 
         var carrierCold = table.Cold(carrierSlot)!;
-        if (targetCold.Medical is { Incapacitated: true }
+        if (Bodies.CharacterFacts.Down(targetCold)
             && world.Players.Relations?.IsTacticalAlly(carrierFaction.Index, targetFaction.Index) == true
             && CarrySystem.ConsentLiftable(world, targetCold, carrierCold)
             && carry.StartConsentedPickUp(world, carrierSlot, command.Target))
@@ -164,7 +175,7 @@ public sealed class CarryOffers
             return;
         }
 
-        long expires = world.Tick + Math.Max(1L, (long)Math.Round(LifeSeconds / world.Settings.TickSeconds));
+        long expires = world.Tick + LifeTicks(world.TickSeconds);
         var offer = new CarryOffer(
             table.IdOf(carrierSlot),
             command.Target,
@@ -236,13 +247,14 @@ public sealed class CarryOffers
     }
 
     /// <summary>
-    /// Whether <paramref name="target"/> may be offered a pick-up by <paramref name="carrierFaction"/>: alive, not down, of a carriable race,
-    /// free, carrying no one, not carried, and not hostile or at war.
+    /// Whether <paramref name="target"/> may be offered a pick-up by <paramref name="carrierFaction"/>: alive, of a carriable race, carrying
+    /// no one, not carried, and not hostile or at war. A prisoner needs an unlocked cage.
     /// </summary>
-    static bool OfferableTarget(World world, CharacterCold target, int carrierFaction)
+    internal static bool OfferableTarget(World world, CharacterCold target, int carrierFaction)
     {
-        if (target is not { IsPlayer: true, Medical: { Dead: false }, Race.Carriable: true, IsImprisoned: false }) return false;
-        if (Bodies.CharacterFacts.Down(target) || !target.CarriedBy.IsNone || !target.Carrying.IsNone) return false;
+        if (target is not { IsPlayer: true, Medical.Dead: false, Race.Carriable: true }) return false;
+        if (target.IsImprisoned && CarrySystem.InOpenCage(world, target) is null) return false;
+        if (!target.CarriedBy.IsNone || !target.Carrying.IsNone) return false;
 
         return !HostileFactions(world, carrierFaction, target.Faction);
     }

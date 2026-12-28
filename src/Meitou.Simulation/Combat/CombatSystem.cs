@@ -1,4 +1,5 @@
 using System.Numerics;
+using Meitou.Data;
 using Meitou.Data.Gameplay;
 using Meitou.Data.Gameplay.Ai;
 using Meitou.Data.Gameplay.Bodies;
@@ -22,12 +23,13 @@ namespace Meitou.Simulation.Combat;
 /// <item><b>Apply</b> (serial, in the commit's order: target, source, system, sequence): the outcome from the defender's reaction progress
 /// ("blocked", "dodged" or "hit", combat.md), then for a hit the damage packet, part choice, armour, toughness and the medical hit, a stagger for a
 /// heavy hit, and XP for both sides.</item>
-/// <item><b>Move</b>: faces the target and, with <see cref="CombatOptions.SelfApproach"/>, walks up to it.</item>
+/// <item><b>Move</b>: faces the target, or as its swing, defence or stumble has it, and, with <see cref="CombatOptions.SelfApproach"/>, walks up
+/// to the target.</item>
 /// </list>
 /// Everything random is a function of (seed, character, kind, counter) so the result does not depend on the thread count. Stats, bodies and gear
 /// change only here in the commit and in the owner's own Act (the medical tick); other characters only read the <see cref="CombatSlot"/> copy.
 /// </summary>
-public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner, ITaskHandler, IOrderOwner
+public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner, ITaskHandler, IOrderOwner, ICharacterDeathObserver
 {
     /// <summary>
     /// The <see cref="Effect.Kind"/> of a blow: <c>Arg</c> is the blow (1 or 2) and <c>Amount</c> the attacker's attack number.
@@ -98,6 +100,10 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
     /// </summary>
     long _indexedTick = -1;
     /// <summary>
+    /// <see cref="CharacterTable.LifecycleVersion"/> at the last <see cref="Sync"/> pass (-1: never).
+    /// </summary>
+    long _syncedLifecycle = -1;
+    /// <summary>
     /// The character table high water <see cref="_index"/> was built for on <see cref="_indexedTick"/>.
     /// </summary>
     int _indexedSize;
@@ -105,6 +111,10 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
     /// The entries the alerts put on the engaged lists (<see cref="PushAlerted"/>).
     /// </summary>
     readonly AlertedAttackers _alerted = new();
+    /// <summary>
+    /// Who holds each character's attack slots.
+    /// </summary>
+    readonly AttackSlotTable _attackSlots = new();
 
     #region Configuration
 
@@ -134,13 +144,13 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
         this._lengths = lengths;
         Settings = settings ?? new CombatOptions();
         UseAttackSlots(Settings.AttackSlots);
-        LateDefences = Settings.LateDefences;
         GunnerFacesBarrel = Settings.GunnerFacesBarrel;
         PunchReachFix = Settings.PunchReachFix;
         AnimalMovesFix = Settings.AnimalMovesFix;
         ArmOutKickFix = Settings.ArmOutKickFix;
         TurretAssault = Settings.TurretAssault;
         IndoorTargetsNeedSight = Settings.IndoorTargetsNeedSight;
+        GatesStopShots = Settings.GatesStopShots;
         StuckLimit = Math.Clamp(Settings.StuckLimit, RangedTuning.MinStuckLimit, RangedTuning.MaxStuckLimit);
         _xp = new XpService(constants, options);
     }
@@ -158,9 +168,14 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
 
     /// <summary>
     /// Sets <see cref="AttackSlots"/> to a setting's value, or to the loaded CONSTANTS <c>max num attack slots</c> for null (the Faithful meaning,
-    /// <c>FUN_1406661d0</c>, <b>Verified</b>).
+    /// <c>FUN_1406661d0</c>, <b>Verified</b>), clamped to 1..<see cref="MaxAttackSlots"/> as the original's <c>CombatClass</c> constructor does.
     /// </summary>
-    public void UseAttackSlots(int? slots) => AttackSlots = Math.Max(1, slots ?? _combat.MaxNumAttackSlots);
+    public void UseAttackSlots(int? slots) => AttackSlots = Math.Clamp(slots ?? _combat.MaxNumAttackSlots, 1, MaxAttackSlots);
+
+    /// <summary>
+    /// What <see cref="UseAttackSlots"/> takes for null under the game data <paramref name="db"/>: its CONSTANTS <c>max num attack slots</c>, clamped.
+    /// </summary>
+    public static int LoadedAttackSlots(GameDatabase db) => Math.Clamp(CombatConstants.FromDatabase(db).MaxNumAttackSlots, 1, MaxAttackSlots);
 
     /// <summary>
     /// Stuck bolts kept in the world per bolt mesh (the settings' <c>harpoonLimit</c>, <see cref="CombatOptions.StuckLimit"/>): past it the one that
@@ -173,9 +188,14 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
     }
 
     /// <summary>
-    /// A late but successfully rolled dodge or block still counts (<see cref="CombatOptions.LateDefences"/>); off is the game's rule.
+    /// Kept for compiled mods. Defences always start on the tick they are chosen.
     /// </summary>
-    public bool LateDefences { get; set; }
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public bool LateDefences
+    {
+        get => false;
+        set { }
+    }
 
     /// <summary>
     /// A turret's gunner faces along the barrel as the gun turns (<see cref="CombatOptions.GunnerFacesBarrel"/>); off is the game's facing.
@@ -208,6 +228,12 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
     /// Meitou fix; docs/game/combat.md "Line of fire and the hit shape"); off: the line of fire alone decides, as the game does.
     /// </summary>
     public bool IndoorTargetsNeedSight { get; set; }
+
+    /// <summary>
+    /// A gate's leaf that is not open stops the lines of fire, the closing ray and bolts (<see cref="CombatOptions.GatesStopShots"/>, Meitou option;
+    /// docs/game/combat.md "Line of fire and the hit shape"); off: they pass it, as the game's do.
+    /// </summary>
+    public bool GatesStopShots { get; set; }
 
     /// <summary>
     /// A fist attack whose <c>attack distance</c> is negative but above -100 (base data: "ma badpunch", -4, the only punch up to martial arts 20)
@@ -426,6 +452,7 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
 
         hasher.Add(_log.Count);
         _alerted.Hash(ref hasher);
+        _attackSlots.Hash(ref hasher);
         _projectiles.Hash(ref hasher);
         _turretManning.Hash(ref hasher);
         _modMoves?.Hash(ref hasher);
@@ -438,6 +465,8 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
     bool Sync(CharacterTable table)
     {
         int n = table.HighWater;
+        if (_syncedLifecycle == table.LifecycleVersion && _read.Length >= n && _inFight.Length >= _read.Length) return false;
+
         if (_read.Length < n) GrowStateArrays(n);
         if (_inFight.Length < _read.Length) _inFight = new bool[_read.Length];
 
@@ -450,9 +479,11 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
 
             _read[i] = CombatSlot.Fresh(generation);
             _zones.Clear(i);
+            _attackSlots.Forget(i);
             changed = true;
         }
 
+        _syncedLifecycle = table.LifecycleVersion;
         return changed;
     }
 
@@ -495,11 +526,16 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
     {
         var table = world.Characters;
         Sync(table);
+        world.Players.Sparring.Step(world, this);
+
         int now = (int)world.Tick;
         foreach (var command in commands)
         {
             switch (command)
             {
+                case SparCommand spar:
+                    world.Players.Sparring.Handle(world, this, spar);
+                    break;
                 case AttackOrder order:
                     AttackOrderInput(world, table, order, now);
                     break;
@@ -507,7 +543,7 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
                     ShootAtInput(world, table, shoot);
                     break;
                 case StopCommand stop:
-                    foreach (var id in stop.Characters) Disengage(world, id);
+                    foreach (var id in stop.Characters) LeaveFight(world, id, force: true);
                     break;
 
                 // A move or follow order replaces the fight (the original's new task drops the fight task, and a new movement goal clears the
@@ -530,21 +566,32 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
     /// </summary>
     void AttackOrderInput(World world, CharacterTable table, AttackOrder order, int now)
     {
+        if (OfferWarForAttack(world, table, order)) return;
+
         // NPC relations change through blows (Deeds). Between clans, an unprovoked fight declares war when it starts. Other attacks can be an
         // assault. Whether the victim is in melee combat mode is read before the order engages anyone.
         bool victimFighting = VictimFighting(table, order.Target);
         foreach (var id in order.Attackers)
         {
-            // The player's pick (row 5) is an order: it goes into the attacker's queue. Another fight (a reaction's, a goal's) starts at once.
-            if (order.Picked)
+            // The player's pick (row 5) and Attack All (row 16) are orders: they go into the attacker's queue. Another fight (a reaction's, a
+            // goal's) starts at once.
+            if (order.Picked || order.All)
             {
                 if (table.TryResolveNext(id, out int a))
                 {
-                    var entry = new OrderEntry(order.Unprovoked ? TaskType.UnprovokedFocusedMeleeAttack : TaskType.FocusedMeleeAttack, this)
+                    if (!order.Queued && world.Players.Sparring.Opponent(a) is { } opponent)
+                    {
+                        if (!order.Unprovoked && table.TryResolveNext(order.Target, out int target) && target == opponent) continue;
+                        world.Players.Sparring.Interrupt(world, this, a);
+                    }
+
+                    var row = order.All ? TaskType.AttackEnemies
+                        : order.Unprovoked ? TaskType.UnprovokedFocusedMeleeAttack : TaskType.FocusedMeleeAttack;
+                    var entry = new OrderEntry(row, this)
                     {
                         Target = order.Target,
                         Seat = order.Seat,
-                        Detail = new PickedAttack(order, victimFighting, world.Tick),
+                        Detail = order.All ? null : new PickedAttack(order, victimFighting, world.Tick),
                     };
                     PlayerOrders.Give(world, a, entry, order.Queued);
                 }
@@ -554,6 +601,34 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
 
             if (Engage(world, table, id, order, now)) Assaulted(world, table, id, order, victimFighting);
         }
+    }
+
+    /// <summary>
+    /// A picked unprovoked attack blocked by mutual war proposes war between the two factions once for the selection.
+    /// Leave attacks that can proceed in the PvP zone to the normal order queue.
+    /// </summary>
+    static bool OfferWarForAttack(World world, CharacterTable table, AttackOrder order)
+    {
+        if (!order.Picked || !order.Unprovoked || !world.Players.MutualWar || world.Players.Mode != PlayerMode.FreeClans) return false;
+        if (!table.TryResolveNext(order.Target, out int target) || table.Cold(target) is not { IsPlayer: true } victim) return false;
+        if (world.Players.SeatOf(order) is not { Faction: { } own } || world.SystemOf<Population.PopulationSystem>() is not { Data: var data })
+            return false;
+
+        bool blocked = false;
+        foreach (var id in world.Ordered(order, order.Attackers))
+        {
+            if (!table.TryResolveNext(id, out int slot) || world.Players.OfCharacter(table.Cold(slot)) != own) continue;
+            if (!ClanShield.Shields(world, slot, target)) return false;
+
+            blocked = true;
+        }
+
+        if (!blocked) return false;
+
+        var proposal = new WarDeclareBlocCommand(victim.Faction, IncludeAllies: false) { Seat = order.Seat, Tick = order.Tick };
+        world.Players.Wars.Apply(world, data, proposal);
+
+        return true;
     }
 
     /// <summary>
@@ -575,15 +650,48 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
     }
 
     /// <summary>
+    /// Queues and starts a focused melee attack order for a consensual sparring match (<see cref="Sparring"/>), so the chooser's order step holds
+    /// the fighter in combat against jobs and 14 Idleness sheathing. False when the order cannot start.
+    /// </summary>
+    internal bool OrderSpar(World world, int slot, CharacterId target)
+    {
+        var table = world.Characters;
+        var me = table.IdOf(slot);
+        var order = new AttackOrder([me], target) { Picked = true, Tick = world.Tick, Source = TaskSource.Order, Cause = "sparring" };
+        var entry = new OrderEntry(TaskType.FocusedMeleeAttack, this)
+        {
+            Target = target,
+            Detail = new PickedAttack(order, false, world.Tick, Sparring: true),
+        };
+
+        return PlayerOrders.Give(world, slot, entry, queued: false, show: false).CanRun
+            && table.Cold(slot) is { InCombat: true } cold && cold.Running?.Target == target && HasSparOrder(cold, target);
+    }
+
+    /// <summary>
+    /// Whether <paramref name="cold"/>'s front order is a sparring attack on <paramref name="opponent"/>.
+    /// </summary>
+    internal static bool HasSparOrder(CharacterCold cold, CharacterId opponent) =>
+        cold.OrderQueue.Front is { Row: TaskType.FocusedMeleeAttack, Detail: PickedAttack { Sparring: true } } front && front.Target == opponent;
+
+    /// <summary>
+    /// Drops a sparring attack order from <paramref name="slot"/>'s queue when its match ends, leaving any replacement order untouched.
+    /// </summary>
+    internal static void DropSparOrder(World world, int slot, CharacterId opponent)
+    {
+        if (world.Characters.Cold(slot) is { } cold && HasSparOrder(cold, opponent)) cold.OrderQueue.PopFront();
+    }
+
+    /// <summary>
     /// The fight of an Assault order (101, 248: <see cref="Ai.EngineOrders"/>, serial): the character in <paramref name="slot"/> attacks the member
-    /// its finder picked, the task's row the order's. False when it cannot fight.
+    /// its finder picked, the task's row the order's; also Attack All's. False when it cannot fight.
     /// </summary>
     internal bool EngageOrder(World world, int slot, CharacterId pick, TaskType row, string cause)
     {
         var table = world.Characters;
         Sync(table);
         var me = table.IdOf(slot);
-        var order = new AttackOrder([me], pick) { Tick = world.Tick, Source = TaskSource.Order, Cause = cause };
+        var order = new AttackOrder([me], pick) { Tick = world.Tick, Source = TaskSource.Order, Cause = cause, Finder = true };
 
         return Engage(world, table, me, order, (int)world.Tick, row);
     }
@@ -596,28 +704,11 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
     bool Engage(World world, CharacterTable table, CharacterId attacker, AttackOrder order, int now, TaskType? ordered = null)
     {
         var target = order.Target;
-        if (!table.TryResolveNext(attacker, out int a) || !table.TryResolveNext(target, out int t) || a == t) return false;
+        if (!table.TryResolveNext(attacker, out int a) || !CanEngage(world, a, target, now, order.Picked, order.Defensive, order.Finder))
+            return false;
 
         var cold = table.Cold(a)!;
-        var tc = table.Cold(t)!;
-        if (cold.Fighter is null || cold.Stats is null || cold.Medical is null || cold.Race is null || tc.Medical is null) return false;
-        if (cold.Medical.Incapacitated || tc.Medical.Incapacitated) return false;
-
-        // a carried mate does not fight (a prisoner neither: rows 5, 13 and 16 are not registered for the imprisoned; it may still be attacked,
-        // engine choice)
-        if (!cold.CarriedBy.IsNone) return false;
-
-        // A fighter turns on no one it found no path to lately unless the player picked it (isPathImpossible in every finder's score,
-        // docs/game/combat.md "Target score"): a mate that is called in on a sighting or an attack and cannot reach the enemy (a cage, a locked room)
-        // would otherwise stand at the nearest spot for ever.
-        if (!order.Picked && PursuitSystem.PathImpossible(cold, target, now)) return false;
-
-        // No melee row runs on a target in deep water, nor row 4 for a fighter in it (SwimBarred).
-        if (SwimBarred(cold, tc, order.Picked)) return false;
-
-        // A code mod may refuse the fight (docs/modding.md "Engagements").
-        if (!world.CombatEngageFilters.Allows(world, a, t, EngageKind.Start, order.Picked, order.Defensive)) return false;
-
+        int t = target.Slot;
         var (row, source) = ordered is { } own
             ? (own, TaskSource.Order)
             : order.Picked
@@ -636,13 +727,47 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
     }
 
     /// <summary>
-    /// The event log's cause of a fight whose order gives none: the player's pick, else an attack order with no cause (the player's attack on all, a
-    /// battle or a tool's order).
+    /// Whether <see cref="Engage"/> starts the fight of the character in <paramref name="a"/> on <paramref name="target"/> now: also the check of the
+    /// orders whose finder picks whom they fight (16, 101, 248), so one that would be refused waits queued (its plan fails) and is not lost by a
+    /// start that starts nothing. Under those (<paramref name="finder"/>) a fighter in deep water itself may start, as such a fight goes on in it
+    /// (<see cref="FightSwimBarred"/>). A pure read; serial phases.
+    /// </summary>
+    internal static bool CanEngage(World world, int a, CharacterId target, long now, bool picked = false, bool defensive = false, bool finder = false)
+    {
+        var table = world.Characters;
+        if (!table.TryResolveNext(target, out int t) || a == t) return false;
+
+        var cold = table.Cold(a)!;
+        var tc = table.Cold(t)!;
+        if (cold.Fighter is null || cold.Stats is null || cold.Medical is null || cold.Race is null || tc.Medical is null) return false;
+        if (cold.Medical.Incapacitated || tc.Medical.Incapacitated) return false;
+
+        // a carried mate does not fight (a prisoner neither: rows 5, 13 and 16 are not registered for the imprisoned; it may still be attacked,
+        // engine choice)
+        if (!cold.CarriedBy.IsNone) return false;
+
+        // A fighter turns on no one it found no path to lately unless the player picked it (isPathImpossible in every finder's score,
+        // docs/game/combat.md "Target score"): a mate that is called in on a sighting or an attack and cannot reach the enemy (a cage, a locked room)
+        // would otherwise stand at the nearest spot for ever.
+        if (!picked && PursuitSystem.PathImpossible(cold, target, now)) return false;
+
+        if (world.BossLeash.Refuses(cold, table.Next[a].Position, table.Next[t].Position)) return false;
+
+        // No melee row runs on a target in deep water, nor row 4 for a fighter in it (SwimBarred).
+        if (SwimBarred(cold, tc, picked || finder)) return false;
+
+        // A code mod may refuse the fight (docs/modding.md "Engagements").
+        return world.CombatEngageFilters.Allows(world, a, t, EngageKind.Start, picked, defensive);
+    }
+
+    /// <summary>
+    /// The event log's cause of a fight whose order gives none: the player's pick, else an attack order with no cause (a battle's or
+    /// a tool's).
     /// </summary>
     static string DefaultCause(AttackOrder order) =>
         order.Picked
             ? "the player's order"
-            : "an attack order (the player's on all, a battle's or a tool's)";
+            : "an attack order (a battle's or a tool's)";
 
     /// <summary>
     /// Whether the victim is in melee combat mode, read before an order engages anyone (an attack on a fighting character is a lesser assault).
@@ -666,19 +791,19 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
     }
 
     /// <summary>
-    /// The player's attack order in a queue: the command, and the victim's combat mode when it was given (read again when the order starts on a
-    /// later tick).
+    /// The player's attack order in a queue: the command, the victim's combat mode when it was given (read again when the order starts on a
+    /// later tick), and whether it belongs to an active consensual sparring match (never saved).
     /// </summary>
-    sealed record PickedAttack(AttackOrder Order, bool VictimFighting, long Tick);
+    sealed record PickedAttack(AttackOrder Order, bool VictimFighting, long Tick, bool Sparring = false);
 
     /// <summary>
     /// The save kind of an order: Saved: the pick is rebuilt from its attacker and target; the victim's combat mode is read when the order starts (a
-    /// tick that is never the world's).
+    /// tick that is never the world's). Sparring orders are runtime-only and are not saved.
     /// </summary>
-    int IOrderOwner.SaveKind(OrderEntry order) => order.Detail is PickedAttack or null ? 0 : -1;
+    int IOrderOwner.SaveKind(OrderEntry order) => order.Detail is PickedAttack { Sparring: false } or null ? 0 : -1;
 
     /// <summary>
-    /// The detail of a saved attack order: the pick rebuilt for 5 and 61; none for 4, an engine order's attack, and 16, a loaded entry's.
+    /// The detail of a saved attack order: the pick rebuilt for 5 and 61; none for 4, an engine order's attack, and 16, whose finder picks.
     /// </summary>
     object? IOrderOwner.LoadDetail(World world, CharacterId self, TaskType row, int kind, CharacterId target) =>
         row is TaskType.FocusedMeleeAttack or TaskType.UnprovokedFocusedMeleeAttack ? Picked(world, self, row, target) : null;
@@ -692,11 +817,11 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
     /// <summary>
     /// The attack order (row 5) needs a target that is there, awake and has a body (else it leaves the queue), and an attacker able to fight: a
     /// fighter, awake, not carried (<see cref="Engage"/>), and a target out of deep water (row 5's list B, <see cref="SwimBarred"/>; the order
-    /// waits in the queue).
+    /// waits in the queue). Attack All (16) has a check of its own (<see cref="AggroSystem.AttackEntryCheck"/>).
     /// </summary>
     OrderCheck IOrderOwner.CanRun(World world, int slot, OrderEntry order)
     {
-        if (order.Row == TaskType.AttackEnemies) return world.SystemOf<AggroSystem>()?.AttackEntryCheck(world, slot) ?? OrderCheck.Blocked();
+        if (order.Row == TaskType.AttackEnemies) return world.SystemOf<AggroSystem>()?.AttackEntryCheck(world, slot, order) ?? OrderCheck.Blocked();
 
         var table = world.Characters;
         if (!table.TryResolveNext(order.Target, out int t) || t == slot || table.Cold(t)!.Medical is not { Incapacitated: false })
@@ -710,20 +835,41 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
     }
 
     /// <summary>
-    /// A started attack order is planned again each update: its target gone into deep water ends the fight and the order waits queued until it is
-    /// out (row 5's list B, <see cref="SwimBarred"/>).
+    /// A started attack order is planned again each update: deep water that bars its fight ends the fight, and the order waits queued until it can
+    /// run again (<see cref="FightSwimBarred"/>).
     /// </summary>
-    bool IOrderOwner.StillHolds(World world, int slot, OrderEntry order)
-    {
-        if (order.Row == TaskType.AttackEnemies) return true;   // the fight is on the finder's pick, not on the saved hand
+    bool IOrderOwner.StillHolds(World world, int slot, OrderEntry order) => !FightSwimBarred(world, slot);
 
+    /// <summary>
+    /// Whether deep water bars the running fight of an order (the plan step's list B test, <see cref="SwimBarred"/>), read on the task's own target:
+    /// of 16, 101 and 248 the finder's pick, not the order's hand. Only a target in it does; a fighter that has to swim there goes on under any
+    /// order. Engine choice: 4, 16, 101 and 248 fight as row 4, whose list B is read to end the fight of a swimming fighter too (state 139), which was
+    /// not seen in the original; a squad sent across a river would stop in the middle of it.
+    /// </summary>
+    internal static bool FightSwimBarred(World world, int slot)
+    {
         var table = world.Characters;
-        return !table.TryResolveNext(order.Target, out int t) || !SwimBarred(table.Cold(slot)!, table.Cold(t), focused: true);
+        var cold = table.Cold(slot)!;
+        var target = cold.Running is { } run && table.TryResolveNext(run.Target, out int t) ? table.Cold(t) : null;
+        return SwimBarred(cold, target, focused: true);
     }
 
     /// <summary>
+    /// The melee row of the character's kind: 227 for an animal, 4 for anyone else (rows 4 and 227 are registered for those kinds only). The one
+    /// way to choose it.
+    /// </summary>
+    internal static TaskType MeleeRow(CharacterCold cold) =>
+        SquadRegistry.IsAnimal(cold) ? TaskType.MeleeAttackAnimal : TaskType.MeleeAttack;
+
+    /// <summary>
+    /// Attack All (16) is asked again when its fight ends, until its desire is 0 (<see cref="OrderDesire"/>: its finder takes nobody any more).
+    /// </summary>
+    bool IOrderOwner.Repeats(World world, int slot, OrderEntry order) => order.Row == TaskType.AttackEnemies;
+
+    /// <summary>
     /// Starts the attack order: the player's pick (5, 61) as it was given; an engine order's 4 Attacking (DA 29 outside the speaker's town) as a fight
-    /// of that row with the order's provenance; a loaded 16 entry as 4 on the enemy its finder picks now (row 16's effect 6 is 4's).
+    /// of that row with the order's provenance; 16 as the melee row (<see cref="MeleeRow"/>) on the enemy its finder
+    /// picks now (row 16's effect 6 is that row's).
     /// </summary>
     void IOrderOwner.Start(World world, int slot, OrderEntry order)
     {
@@ -732,7 +878,7 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
         if (order.Row == TaskType.AttackEnemies)
         {
             if (world.SystemOf<AggroSystem>()?.AttackEntryPick(world, slot) is { IsNone: false } foe)
-                EngageOrder(world, slot, foe, TaskType.MeleeAttack, "a loaded attack order");
+                EngageOrder(world, slot, foe, MeleeRow(table.Cold(slot)!), "an order to attack all");
             return;
         }
 
@@ -771,6 +917,7 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
 
         medical.KnockOut(KnockDownSeconds);
         tc.GettingUpUntil = 0;
+        tc.StaggeredUntil = 0;
     }
 
     /// <summary>
@@ -783,6 +930,52 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
     static void HitReplan(CharacterCold dc, long tick, bool fightOff)
     {
         if (fightOff && dc.Ai is { } mind && !CharacterFacts.GettingUp(dc, tick)) mind.AskReplan();
+    }
+
+    /// <summary>
+    /// The same replan for one attacked on its fight's way through a door or wall (<see cref="Locks.LockSystem.BashesForFight"/>) or waiting for the
+    /// check that gives it one (<see cref="PursuitSystem.BashesFirst"/>): the original's
+    /// melee task does not run while the plan walks there and bashes, so its fight is off for both attack handlers (<c>FUN_140999f00</c>,
+    /// <c>FUN_140999d50</c>, <b>Verified</b>), which skip one getting up. Its fight chooses its target again at once, the attacker among the
+    /// candidates. The bash goes on while its door still leads to the pick (<see cref="BashServes"/>; <c>FUN_140506b10</c> keeps an equal task),
+    /// else it ends. Serial phases.
+    /// </summary>
+    internal void BasherReplans(World world, int i, CharacterCold cold)
+    {
+        ref var s = ref Live(world)[i];
+        bool bashes = Meitou.Simulation.Locks.LockSystem.BashesForFight(in world.Characters.Next[i], cold);
+        if (!bashes && !WaitsToBash(world, i, cold, in s)) return;
+        if (cold is not { Medical: { Incapacitated: false }, Fighter: not null } || CharacterFacts.GettingUp(cold, world.Tick)) return;
+
+        int pick = ChooseTarget(world, i, s, cold);
+        if (pick < 0 || pick == s.TargetSlot) return;
+
+        if (bashes && !BashServes(world, i, cold, in s, pick)) Meitou.Simulation.Locks.LockSystem.StopBash(world.Characters, i, cold);
+        s.PickTick = (int)world.Tick + PickTicks(world, cold);
+        Retarget(ref s, pick, world.Characters.Previous[pick].Generation, (int)world.Tick);
+        world.Characters.Next[i].TaskTime = 0;
+    }
+
+    /// <summary>
+    /// Whether fighter <paramref name="i"/> has no bash yet, or none just now, while a shut door or gate keeps its melee fight from starting
+    /// (<see cref="PursuitSystem.BashesFirst"/>).
+    /// </summary>
+    bool WaitsToBash(World world, int i, CharacterCold cold, in CombatSlot s) =>
+        cold is { InCombat: true, Bashing: null } && world.Characters.Next[i].Task == (byte)CharacterTask.Attack
+        && s.TargetSlot >= 0 && world.Characters.TryResolveNext(new CharacterId(s.TargetSlot, s.TargetGeneration), out int t)
+        && PursuitSystem.BashesFirst(world, this, cold, in s, i, t);
+
+    /// <summary>
+    /// Whether the door or wall fighter <paramref name="i"/> bashes also shuts it from target <paramref name="t"/>: a house's door when the target is in
+    /// that house (on the fighter's way out, <see cref="CharacterCold.DoorWay"/>, when it is not), a gate or wall when the way to the target is locked
+    /// too (<see cref="PursuitSystem.BashesFirst"/>).
+    /// </summary>
+    bool BashServes(World world, int i, CharacterCold cold, in CombatSlot s, int t)
+    {
+        if (world.Fixtures.Find(cold.Bashing!) is not { IsGate: false } door) return PursuitSystem.BashesFirst(world, this, cold, in s, i, t);
+
+        bool inside = door.Building == world.Sight.LocationBuildingOf(t);
+        return cold.DoorWay is not null ? !inside : inside && PursuitSystem.BashesFirst(world, this, cold, in s, i, t);
     }
 
     #endregion
@@ -819,13 +1012,17 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
         bool picked = request.Row is TaskType.FocusedMeleeAttack or TaskType.UnprovokedFocusedMeleeAttack;
         bool between = _scheduledTick == world.Tick && _swappedTick != world.Tick;
         ref var s = ref (between ? ref _write[a] : ref _read[a]);
+        bool kept = cold.InCombat && (!s.Picked && !picked || s.Picked && picked && s.TaskSlot == t && s.TaskGeneration == target.Generation);
         StartSlot(world, cold, ref s, t, target.Generation, picked, now);
+        if (!kept) _attackSlots.Release(table.IdOf(a), TimedSlots(world, a), CharacterId.None);   // the start empties its slots (FUN_1406659b0 mode 0)
+        if (!kept) (cold.Steer ??= new SteerState()).Begin(cold);
         if (between) _read[a] = s;
+        _indexedTick = -1;
 
         // The fight's first path is asked for at once: the wait an idle or wandering character was in (3 to 10 s) is not the pursuit's repath timer
         // (PursuitSystem), and left in it the fighter stood there until it ran out.
         if (table.Next[a].Task != (byte)CharacterTask.Attack) table.Next[a].TaskTime = 0;
-        table.Next[a].Task = (byte)CharacterTask.Attack;
+        table.SetTask(a, CharacterTask.Attack);
         cold.InCombat = true;
         cold.DrawnWeapon = s.Ranged ? HandHold.OfCategory((int)WeaponCategory.Bow).Weapon : MeleeDrawn(cold.Fighter!);
         world.SystemOf<AggroSystem>()?.MarkFighting(world, a, t);
@@ -848,12 +1045,15 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
             s.NextBlow = 0;
             s.ReactTech = -1;
             s.Engaged = false;
+            s.Approaching = false;
+            s.AskTick = 0;
             s.LastTech = -1;
             s.PauseUntil = Math.Max(s.PauseUntil, now + dead);
             s.ReadyTick = Math.Max(s.ReadyTick, s.PauseUntil);
         }
         else if (!cold.InCombat)
         {
+            s.AskTick = 0;
             if (s.DeadTicks > 0)
             {
                 s.PauseUntil = Math.Max(s.PauseUntil, now + s.DeadTicks);
@@ -869,6 +1069,7 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
         if (s.TargetSlot != t || s.TargetGeneration != generation)
         {
             s.Engaged = false;
+            s.Approaching = false;
             s.LastTech = -1;
         }
 
@@ -890,7 +1091,7 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
 
     /// <summary>
     /// The end of the fight task (<c>Character::endCombatMode</c>, <c>FUN_1406659b0</c> mode 2), from any serial phase: the target, swing and
-    /// reaction dropped in both state arrays, remaining dead-time stored, then <see cref="EndFight(CharacterTable, int)"/>.
+    /// reaction dropped in both state arrays, remaining dead-time stored, then <see cref="EndFight(CharacterTable, int, long)"/>.
     /// </summary>
     internal void Disengage(World world, CharacterId id)
     {
@@ -907,8 +1108,12 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
         int count = Math.Min(_read.Length, table.HighWater);
         for (int slot = 0; slot < count; slot++)
         {
-            int target = _read[slot].TargetSlot;
-            if (target < 0 || !table.Next[slot].Alive || SideOf(world, slot) is not { } side || SideOf(world, target) is not { } other) continue;
+            var fought = new CharacterId(_read[slot].TargetSlot, _read[slot].TargetGeneration);
+            if (!table.TryResolveKept(fought, out int target) || !table.Next[slot].Alive || SideOf(world, slot) is not { } side
+                || SideOf(world, target) is not { } other)
+            {
+                continue;
+            }
 
             if (side == a && other == b || side == b && other == a) Disengage(world, slot);
         }
@@ -940,9 +1145,10 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
 
             Drop(ref _read[slot], dead);
             Drop(ref _write[slot], dead);
+            _indexedTick = -1;
         }
 
-        EndFight(table, slot);
+        EndFight(table, slot, world.Tick);
 
         static void Drop(ref CombatSlot s, int dead)
         {
@@ -952,18 +1158,24 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
             s.NextBlow = 0;
             s.ReactTech = -1;
             s.Engaged = false;
+            s.Approaching = false;
+            s.AskTick = 0;
             s.Picked = false;
             s.DeadTicks = dead;
         }
     }
 
     /// <summary>
-    /// Takes a character out of its fight when it is in one or still has a target.
+    /// Release both sparring partners on a replacement order, even if movement has already ended the mover's attack task.
     /// </summary>
-    void LeaveFight(World world, CharacterId id)
+    void LeaveFight(World world, CharacterId id, bool force = false)
     {
         var table = world.Characters;
-        if (table.TryResolveNext(id, out int slot) && (table.Cold(slot)!.InCombat || _read[slot].TargetSlot >= 0)) Disengage(world, slot);
+        if (!table.TryResolveNext(id, out int slot)) return;
+
+        if (force || table.Cold(slot)!.InCombat || _read[slot].TargetSlot >= 0) Disengage(world, slot);
+
+        world.Players.Sparring.Interrupt(world, this, slot);
     }
 
     /// <summary>
@@ -992,22 +1204,24 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
     /// it is out of it, by a new <see cref="CombatSlot.ListEpoch"/> the fighters read (<see cref="CombatSlot.JoinedEpoch"/>); they keep their target
     /// and ask again.
     /// </summary>
-    static void EndFight(CharacterTable table, int slot, ref CombatSlot s)
+    static void EndFight(CharacterTable table, int slot, ref CombatSlot s, long tick)
     {
         var cold = table.Cold(slot)!;
         if (cold.InCombat) s.ListEpoch++;
 
         s.TaskSlot = -1;
-        EndFight(table, slot);
+        EndFight(table, slot, tick);
     }
 
     /// <summary>
     /// Ends a character's fight task: its combat flags cleared, an NPC without a mind of its own sheathes, the attack task steps to idle, and it is
     /// decided again.
     /// </summary>
-    static void EndFight(CharacterTable table, int slot)
+    static void EndFight(CharacterTable table, int slot, long tick)
     {
         var cold = table.Cold(slot)!;
+        if (cold.InCombat) cold.CombatEndedTick = tick;
+
         cold.Ordered = false;
         cold.InCombat = false;
         cold.CombatRunning = false;
@@ -1038,7 +1252,7 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
     {
         bool synced = Sync(world.Characters);
         int n = world.Characters.HighWater;
-        Array.Copy(_read, _write, n);
+        CopyStates(world, n);
         _zones.Copy(n);
         _scheduledTick = world.Tick;
         _projectiles.Fly(world, this);
@@ -1049,11 +1263,51 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
             _indexedTick = world.Tick;
             _indexedSize = n;
         }
+
+        StandFromThreat(world);
+        ExpireSlots(world);
     }
 
     /// <summary>
-    /// The move step (parallel): each fighter faces its target and, with <see cref="CombatOptions.SelfApproach"/>, walks up to its standing gap
-    /// through the nav agent unless busy (down, swinging, defending, stunned or shooting).
+    /// Slots per worker job of <see cref="CopyStates"/>.
+    /// </summary>
+    const int CopyBlock = 512;
+
+    /// <summary>
+    /// Starts this tick's states of the first <paramref name="count"/> slots as the last tick's, on the workers: a state is a few hundred bytes.
+    /// </summary>
+    void CopyStates(World world, int count) =>
+        world.ParallelFor((count + CopyBlock - 1) / CopyBlock, World.ParallelFromJobs, job =>
+        {
+            int from = job * CopyBlock;
+            Array.Copy(_read, from, _write, from, Math.Min(CopyBlock, count - from));
+        });
+
+    /// <summary>
+    /// Standing up from staying low under an immediate melee threat within 40 (<c>Character::threadedUpdatePeriodic</c> <c>FUN_1405d00b0</c>
+    /// reading <c>+0x2b0</c>, <c>FUN_1404378f0</c>, <b>Verified</b>): clears <see cref="MedicalState.StayingLow"/> so <see cref="BeforeAct"/> runs
+    /// the posture 1 to 0 get-up (<see cref="BodyEvents.StoodUp"/>). Serial, before <see cref="BeforeAct"/>.
+    /// </summary>
+    void StandFromThreat(World world)
+    {
+        var table = world.Characters;
+        var next = table.Next;
+        const byte mask = (byte)(PostureBits.Incapacitated | PostureBits.StayingLow);
+        const byte wanted = (byte)PostureBits.StayingLow;
+        foreach (int i in table.MaskSlots(ColdColumn.Posture, mask, wanted))
+        {
+            if (!next[i].Alive || table.Cold(i) is not { Medical: { StayingLow: true, Incapacitated: false, Crawling: false } medical } cold)
+                continue;
+            if (!cold.CarriedBy.IsNone || cold.InSomething != global::Meitou.Simulation.Locks.HeldState.None) continue;
+
+            if (ImmediateThreat(world, i)) medical.StayingLow = false;
+        }
+    }
+
+    /// <summary>
+    /// The move step (parallel): each fighter faces its target, or turns only as its swing, defence or stumble has it (<see cref="FaceTechnique"/>),
+    /// and, with <see cref="CombatOptions.SelfApproach"/>, walks up to its standing gap through the nav agent unless busy (down, swinging,
+    /// defending, stunned or shooting).
     /// </summary>
     public void Move(World world, Partition part)
     {
@@ -1062,11 +1316,19 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
         var next = table.Next;
         float dt = world.TickSeconds;
         int now = (int)world.Tick;
-        for (int i = part.Start; i < part.End; i++)
+        foreach (int i in world.Stepping(part))
         {
-            if (!prev[i].Alive || !world.Steps(i) || next[i].Task != (byte)CharacterTask.Attack) continue;
+            if (next[i].Task != (byte)CharacterTask.Attack) continue;
 
             ref readonly var s = ref _read[i];
+            ref var n = ref next[i];
+            if (s.AttackTech >= 0 || s.ReactTech >= 0 || !s.Ranged && now < s.StunUntil)
+            {
+                FaceTechnique(world, i, ref n);
+                if (Settings.SelfApproach) n.Velocity = default;
+                continue;
+            }
+
             int t = s.TargetSlot;
             if (t < 0 || t >= prev.Length || !prev[t].Alive || prev[t].Generation != s.TargetGeneration) continue;
 
@@ -1078,7 +1340,6 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
             if (distance < 1e-3f) continue;
 
             var dir = delta / distance;
-            ref var n = ref next[i];
 
             // Facing the target would undo a turn toward a waypoint. A walker more than 90 degrees off the waypoint cannot step
             // (MovementSystem.Turn). Leading a runner also leaves the heading to movement, which faces the resolved step.
@@ -1090,7 +1351,7 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
 
             // A crossbowman stands while it aims or reloads and walks up only while closing in.
             bool shooting = s.Ranged && s.RangedState != (byte)RangedStates.Closing;
-            bool busy = s.Down || s.AttackTech >= 0 || s.ReactTech >= 0 || now < s.StunUntil || shooting;
+            bool busy = s.Down || now < s.StunUntil || shooting;
             float gap = distance - CombatTuning.Footprint(cold) - CombatTuning.Footprint(table.Cold(t));
             float stand = CombatTuning.StandGap(s.Reach, cold.Fighter?.WeaponLength ?? 0, cold.CombatRunning);
             if (busy || gap <= stand)
@@ -1143,6 +1404,7 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
     /// </summary>
     public void SlowWorld(World world)
     {
+        world.Players.Sparring.FinishInterrupted(world, this);
         BodyOrders.Pass(world);
         RepeatAssaults(world);
         (_read, _write) = (_write, _read);
@@ -1157,19 +1419,34 @@ public sealed partial class CombatSystem : ITickSystem, IStateHashed, ITaskOwner
     /// </summary>
     void RepeatAssaults(World world)
     {
+        var table = world.Characters;
         if (Crimes is null) return;
 
-        var table = world.Characters;
-        for (int s = 0; s < table.HighWater; s++)
+        bool indexed = _indexedTick == world.Tick && _indexedSize == table.HighWater && !_index.SkippedTargets;
+        if (indexed)
         {
-            if (!table.Next[s].Alive || table.Cold(s) is not { Running: { Task: CharacterTask.Attack, Row: TaskType.UnprovokedFocusedMeleeAttack } })
-                continue;
-
-            var fight = StateOf(table.IdOf(s));
-            if (fight.TargetSlot < 0 || !table.TryResolveNext(new CharacterId(fight.TargetSlot, fight.TargetGeneration), out int victim)) continue;
-
-            Crimes.Assault(world, s, victim, VictimFighting(table, table.IdOf(victim)));
+            for (int k = 0; k < _index.AttackerCount; k++) RepeatAssaultSlot(world, table, _index.AttackerSlot(k));
+            return;
         }
+
+        int limit = Math.Min(table.HighWater, _read.Length);
+        for (int s = 0; s < limit; s++)
+            if (_read[s].TargetSlot >= 0) RepeatAssaultSlot(world, table, s);
+    }
+
+    /// <summary>
+    /// Re-books an unprovoked focused melee attack for slot <paramref name="s"/> when its fight is still active in <see cref="StateOf"/>.
+    /// </summary>
+    void RepeatAssaultSlot(World world, CharacterTable table, int s)
+    {
+        if (!table.Next[s].Alive) return;
+        if (table.Cold(s) is not { Running: { Task: CharacterTask.Attack, Row: TaskType.UnprovokedFocusedMeleeAttack } })
+            return;
+
+        var fight = StateOf(table.IdOf(s));
+        if (fight.TargetSlot < 0 || !table.TryResolveNext(new CharacterId(fight.TargetSlot, fight.TargetGeneration), out int victim)) return;
+
+        Crimes!.Assault(world, s, victim, VictimFighting(table, table.IdOf(victim)));
     }
 
     #endregion

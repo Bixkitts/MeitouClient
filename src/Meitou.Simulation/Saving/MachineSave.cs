@@ -67,24 +67,86 @@ public static class MachineSave
     const string PartialVal = "craft partial item val ";
 
     /// <summary>
-    /// Writes every machine into its building's state (after <see cref="BuildingSave.Write"/>).
+    /// Writes every machine into its building's state (after <see cref="BuildingSave.Write"/>), indexing each zone once and running distinct zones in
+    /// parallel.
     /// </summary>
     public static void Write(SaveGame game, World world)
     {
         if (world.Machines.Count == 0) return;
 
+        var byZone = new Dictionary<ZoneCoordinate, (SaveZone Zone, List<(BuildSite Site, Machine Machine)> Machines)>();
+        var groups = new List<(SaveZone Zone, List<(BuildSite Site, Machine Machine)> Machines)>();
         foreach (var m in world.Machines.All)
         {
-            if (world.Buildings.Find(m.Site) is not { } site || !game.Zones.TryGetValue(site.Zone, out var zone) || zone.BuildingList is not { } list)
+            if (world.Buildings.Find(m.Site) is not { } site || !game.Zones.TryGetValue(site.Zone, out var zone) || zone.BuildingList is null)
                 continue;
 
-            var file = zone.File;
-            string stateId = site.Id + StateSuffix;
-            var state = file.Records.FirstOrDefault(r => r.StringId == stateId && r.RecordType == FcsRecordType.GamestateBuilding);
-            var instance = list.Instances.FirstOrDefault(i => i.Id == site.Id);
-            if (state is null || instance is null) continue;
+            if (!byZone.TryGetValue(site.Zone, out var group))
+            {
+                group = (zone, []);
+                byZone[site.Zone] = group;
+                groups.Add(group);
+            }
 
-            WriteKeys(state, m, world.GameHours);
+            group.Machines.Add((site, m));
+        }
+
+        if (groups.Count == 0) return;
+
+        if (groups.Count == 1)
+        {
+            WriteZone(groups[0].Zone, groups[0].Machines, world.GameHours);
+            return;
+        }
+
+        var parentOwners = SavedKit.OwnerNotes;
+        var parentFactions = SavedKit.Factions;
+        var localOwners = parentOwners is null ? null : new List<(SaveItem Item, StolenMark Mark)>[groups.Count];
+        world.ParallelFor(groups.Count, i =>
+        {
+            var prevOwners = SavedKit.OwnerNotes;
+            var prevFactions = SavedKit.Factions;
+            var owned = localOwners is null ? null : localOwners[i] = [];
+            SavedKit.OwnerNotes = owned;
+            SavedKit.Factions = parentFactions;
+            try
+            {
+                WriteZone(groups[i].Zone, groups[i].Machines, world.GameHours);
+            }
+            finally
+            {
+                SavedKit.OwnerNotes = prevOwners;
+                SavedKit.Factions = prevFactions;
+            }
+        });
+
+        if (parentOwners is not null && localOwners is not null)
+        {
+            foreach (var list in localOwners)
+                if (list is { Count: > 0 }) parentOwners.AddRange(list);
+        }
+    }
+
+    /// <summary>
+    /// Writes one zone's machines using a single per-zone index of building states and instances.
+    /// </summary>
+    static void WriteZone(SaveZone zone, List<(BuildSite Site, Machine Machine)> machines, double gameHours)
+    {
+        var file = zone.File;
+        var list = zone.BuildingList!;
+        var states = new Dictionary<string, FcsRecord>(file.Records.Count, StringComparer.Ordinal);
+        foreach (var r in file.Records)
+            if (r.RecordType == FcsRecordType.GamestateBuilding) states.TryAdd(r.StringId, r);
+
+        var instances = new Dictionary<string, FcsInstance>(list.Instances.Count, StringComparer.Ordinal);
+        foreach (var inst in list.Instances) instances.TryAdd(inst.Id, inst);
+
+        foreach (var (site, m) in machines)
+        {
+            if (!states.TryGetValue(site.Id + StateSuffix, out var state) || !instances.TryGetValue(site.Id, out var instance))
+                continue;
+
+            WriteKeys(state, m, gameHours);
             if (ItemsToWrite(m, file, instance) is { } items) WriteInventory(file, site, instance, items);
         }
     }
@@ -106,6 +168,19 @@ public static class MachineSave
 
         return Items(m);
     }
+
+    /// <summary>
+    /// Whether the machine differs from one just made, which a save that names it nowhere would load: it holds items, a started unit or a drawn
+    /// input, a bench's queue, repeat switch or remembered levels, or a farm's harvested plants. A farm's growth alone does not count (its first is
+    /// random, and it grows with nobody there), nor does a battery bank's charge (its town's frame moves it).
+    /// </summary>
+    internal static bool Differs(Machine m) =>
+        Array.Exists(m.Inputs, i => i.Count > 0 || i.Level > 0 || i.Strays.Count > 0)
+        || m.Output is { } o && (o.Count > 0 || o.Progress > 0)
+        || m.Craft is { } c && (c.Queue.Count > 0 || c.Done.Count > 0 || c.Repeat || c.Partial.Count > 0)
+        || m.Farm is { Harvested: > 0 }
+        || m.Storage is { Items.Count: > 0 }
+        || m.BurnLevel > 0;
 
     /// <summary>
     /// Notes the machine's items once its saved inventory is read (<see cref="ChangedItems"/>), using <paramref name="factions"/> so items whose
@@ -141,6 +216,19 @@ public static class MachineSave
 
         if (saveItems.Count == 0)
         {
+            if (inventoryId is null)
+            {
+                while (inventory is not null)
+                {
+                    SaveInventory.Replace(file, inventory, [], IdOf);
+                    file.Records.Remove(inventory);
+                    inventory = ListedInventory(file, instance);
+                    if (inventory is not null) instance.States.Remove(inventory.StringId);
+                }
+
+                return null;
+            }
+
             if (inventory is null) return null;
             SaveInventory.Replace(file, inventory, [], IdOf);
             file.Records.Remove(inventory);
@@ -237,13 +325,13 @@ public static class MachineSave
     /// </summary>
     static void WriteCraft(FcsRecord state, Machine m, CraftState c)
     {
-        foreach (var key in state.Strings.Keys.Where(k => k.StartsWith("current", StringComparison.Ordinal)).ToList())
+        foreach (var key in state.Strings.Keys.Where(k => k.StartsWith("current", StringComparison.Ordinal) || k.StartsWith("meitou bill ", StringComparison.Ordinal)).ToList())
             state.Strings.Remove(key);
 
         foreach (var key in state.Floats.Keys.Where(k => k.StartsWith("current prog", StringComparison.Ordinal)).ToList())
             state.Floats.Remove(key);
 
-        foreach (var key in state.Ints.Keys.Where(k => k.StartsWith("crit", StringComparison.Ordinal)).ToList())
+        foreach (var key in state.Ints.Keys.Where(k => k.StartsWith("crit", StringComparison.Ordinal) || k.StartsWith("meitou bill ", StringComparison.Ordinal)).ToList())
             state.Ints.Remove(key);
 
         foreach (var key in state.Strings.Keys.Where(k => k.StartsWith(PartialSid, StringComparison.Ordinal)).ToList())
@@ -254,6 +342,9 @@ public static class MachineSave
 
         state.Floats["num crafts"] = c.Queue.Count;
         state.Bools["repeat"] = c.Repeat;
+        if (c.Bound is { } bound && c.Queue.Exists(job => job.Bill is not null))
+            state.Strings["meitou bill bound"] = bound;
+
         for (int k = 0; k < c.Queue.Count; k++)
         {
             string n = k.ToString(CultureInfo.InvariantCulture);
@@ -261,6 +352,14 @@ public static class MachineSave
             state.Strings["currentExtraData" + n] = c.Queue[k].Option.Model ?? "";
             state.Floats["current prog" + n] = c.Queue[k].Progress;
             state.Ints["crit" + n] = c.Queue[k].Critical;
+            if (c.Queue[k].Bill is not { } bill) continue;
+
+            state.Strings["meitou bill id " + n] = bill.Id.ToString("N");
+            state.Strings["meitou bill name " + n] = bill.Settings.Name;
+            state.Ints["meitou bill remaining " + n] = bill.Settings.Remaining;
+            state.Ints["meitou bill target " + n] = bill.Settings.StockTarget ?? -1;
+            state.Ints["meitou bill resume " + n] = bill.Settings.ResumeAt ?? -1;
+            state.Ints["meitou bill paused " + n] = bill.StockPaused ? 1 : 0;
         }
 
         WritePartial(state, m, c);
@@ -332,15 +431,15 @@ public static class MachineSave
     static SaveItem StorageItem(ItemInstance item) => SavedKit.FromItem(item, item.Section == "main" ? StorageSection : item.Section);
 
     /// <summary>
-    /// Reads the machines of the player buildings the world holds (after <see cref="BuildingSave.Read"/>); an unfinished one keeps its stock too (an
-    /// upgrade being built).
+    /// Reads the machines of the player buildings the world holds (after <see cref="BuildingSave.Read"/>), and those of the town's own the level
+    /// editor placed (<see cref="ProductionSystem.GetsMachine"/>); an unfinished one keeps its stock too (an upgrade being built).
     /// </summary>
     public static void Read(SaveGame save, World world, ProductionSystem production, ItemFactory factory)
     {
         var states = HeldSave.BuildingStates(save);
         foreach (var site in world.Buildings.All)
         {
-            if (site.Owner != world.Player.Faction) continue;
+            if (site.Owner != world.Player.Faction && !TownPowerSite(world, production, site)) continue;
 
             var state = states.GetValueOrDefault(BuildingKey.Of(site.Zone, site.Id));
             if (Restore(world, production, site, state) is { } m) ReadInventory(save, site, m, factory);
@@ -349,6 +448,13 @@ public static class MachineSave
         world.Machines.RecountPriorities();
         world.Machines.Touch();
     }
+
+    /// <summary>
+    /// Whether <paramref name="site"/> is a town's own power building the level editor placed, whose machine this save's zones hold (a clan's
+    /// buildings come from its sidecar, <see cref="ClanBuildingSave"/>).
+    /// </summary>
+    static bool TownPowerSite(World world, ProductionSystem production, BuildSite site) =>
+        !world.Players.IsPlayed(site.Owner) && production.Data(site.Record) is { } data && ProductionSystem.GetsMachine(world, site, data);
 
     /// <summary>
     /// Makes the machine of a site (null: its record is none) with the keys of its saved building state (none: a machine as new). The caller puts
@@ -360,7 +466,7 @@ public static class MachineSave
         if (state is null) return m;
 
         ReadKeys(state, m, site.Complete);
-        if (m.Craft is not null) ReadCraft(state, m, production);
+        ReadCraft(state, m, production);
         return m;
     }
 
@@ -458,11 +564,13 @@ public static class MachineSave
         section.StartsWith("in", StringComparison.Ordinal) && int.TryParse(section.AsSpan(2), CultureInfo.InvariantCulture, out int n) ? n : -1;
 
     /// <summary>
-    /// Reads a crafting bench's repeat flag, remembered ingredient levels and finished crafts.
+    /// Reads a crafting bench's repeat flag, remembered ingredient levels and queued crafts; nothing for a machine that is no bench.
     /// </summary>
-    static void ReadCraft(FcsRecord state, Machine m, ProductionSystem production)
+    internal static void ReadCraft(FcsRecord state, Machine m, ProductionSystem production)
     {
-        m.Craft!.Repeat = state.Bools.GetValueOrDefault("repeat");
+        if (m.Craft is not { } craft) return;
+
+        craft.Repeat = state.Bools.GetValueOrDefault("repeat");
 
         // The remembered ingredient levels, read before any bind so the sections keep their saved levels (consumption amount-k).
         for (int k = 0, size = state.Ints.GetValueOrDefault("craft partial item size"); k < size; k++)
@@ -480,8 +588,31 @@ public static class MachineSave
 
             string? model = state.Strings.GetValueOrDefault("currentExtraData" + n) is { Length: > 0 } x ? x : null;
             byte critical = (byte)Math.Clamp(state.Ints.GetValueOrDefault("crit" + n, 2), 0, 2);
-            production.RestoreCraft(m, item, model, state.Floats.GetValueOrDefault("current prog" + n), critical);
+            var bill = ReadBill(state, m.Site, n);
+            production.RestoreCraft(m, item, model, state.Floats.GetValueOrDefault("current prog" + n), critical, bill);
         }
+
+        if (state.Strings.TryGetValue("meitou bill bound", out var bound)) production.RestoreCraftBinding(m, bound);
+    }
+
+    /// <summary>
+    /// Loads the bill extension, supplying a stable ID for an early fixed-quantity bill saved before IDs were added.
+    /// </summary>
+    static CraftBill? ReadBill(FcsRecord state, string site, string index)
+    {
+        if (!state.Ints.TryGetValue("meitou bill remaining " + index, out int remaining)) return null;
+
+        if (!Guid.TryParse(state.Strings.GetValueOrDefault("meitou bill id " + index), out var id) || id == Guid.Empty)
+        {
+            var data = System.Text.Encoding.UTF8.GetBytes(site + "\\n" + index);
+            id = new Guid(System.Security.Cryptography.SHA256.HashData(data).AsSpan(0, 16));
+        }
+
+        int target = state.Ints.GetValueOrDefault("meitou bill target " + index, -1);
+        int resume = state.Ints.GetValueOrDefault("meitou bill resume " + index, -1);
+        var settings = new CraftBillSettings(state.Strings.GetValueOrDefault("meitou bill name " + index, ""), remaining,
+            target >= 0 ? target : null, resume >= 0 ? resume : null);
+        return new(id, settings.Normalize(), state.Ints.GetValueOrDefault("meitou bill paused " + index) != 0);
     }
 
     /// <summary>

@@ -6,9 +6,9 @@ namespace Meitou.Simulation.Replication;
 
 /// <summary>
 /// A server world's collector of what the host drains from the world's queues in a single player's game (docs/replication.md "World events"):
-/// it plugs its own queues into the world for the streams somebody wants, and at the end of each tick (and when a send is made, for what was
-/// posted between ticks) empties them into one immutable list of <see cref="WorldEvent"/>s stamped with their tick, each with its place and its
-/// audience, kept in <see cref="Log"/>. Nothing else may drain those queues of a world that has a collector: the host's own sink reads the log
+/// it plugs its own queues into the world for the streams somebody wants, and at the end of each tick (and in a paused step and when a send is
+/// made, for what was posted between ticks) empties them into one immutable list of <see cref="WorldEvent"/>s stamped with their tick, each with
+/// its place and its audience, kept in <see cref="Log"/>. Nothing else may drain those queues of a world that has a collector: the host's own sink reads the log
 /// instead (<c>Meitou.Game.Host.WorldSessionEvents</c>). Display only: nothing in the simulation reads the events, so they cannot change a run.
 /// </summary>
 public sealed class WorldEventCollector
@@ -24,6 +24,11 @@ public sealed class WorldEventCollector
     /// The streams the server's own host wants (<see cref="LocalWanted"/>).
     /// </summary>
     int _localWanted;
+
+    /// <summary>
+    /// The streams an active replay recorder wants (<see cref="ReplayWanted"/>).
+    /// </summary>
+    int _replayWanted;
 
     /// <summary>
     /// The world's sound queue while sounds are wanted.
@@ -104,11 +109,24 @@ public sealed class WorldEventCollector
     }
 
     /// <summary>
+    /// The streams an active replay recorder wants (independent of connected clients and the local host).
+    /// </summary>
+    public EventStreams ReplayWanted
+    {
+        get => (EventStreams)Volatile.Read(ref _replayWanted);
+        set
+        {
+            Volatile.Write(ref _replayWanted, (int)value);
+            Plug();
+        }
+    }
+
+    /// <summary>
     /// Plugs the queues of the wanted streams into the world and unplugs the others, which are emptied.
     /// </summary>
     void Plug()
     {
-        var wanted = Wanted | LocalWanted;
+        var wanted = Wanted | LocalWanted | ReplayWanted;
         World.Sounds = Choose(wanted, EventStreams.Sounds, _sounds);
         World.BloodMarks = Choose(wanted, EventStreams.Blood | EventStreams.Bursts, _blood);
         World.BlockSparks = Choose(wanted, EventStreams.Sparks, _sparks);
@@ -150,7 +168,20 @@ public sealed class WorldEventCollector
         Sweep();
         SealedFrom = _sealed;
         var ticks = Log.Since(_sealed, out _sealed);
-        var events = ticks.SelectMany(t => t.Events).ToArray();
+        if (ticks.Count == 0) return new WorldEventSend(World.Tick, [], Assets);
+        if (ticks.Count == 1 && ticks[0].Events is WorldEvent[] single) return new WorldEventSend(World.Tick, single, Assets);
+
+        int total = 0;
+        for (int i = 0; i < ticks.Count; i++) total += ticks[i].Events.Count;
+
+        var events = new WorldEvent[total];
+        int offset = 0;
+        for (int i = 0; i < ticks.Count; i++)
+        {
+            var batch = ticks[i].Events;
+            for (int j = 0; j < batch.Count; j++) events[offset++] = batch[j];
+        }
+
         return new WorldEventSend(World.Tick, events, Assets);
     }
 
@@ -168,14 +199,19 @@ public sealed class WorldEventCollector
     #region Per tick
 
     /// <summary>
+    /// Reusable buffer filled during <see cref="Collect"/> before copying non-empty batches into the log.
+    /// </summary>
+    readonly List<WorldEvent> _scratch = [];
+
+    /// <summary>
     /// Serial, at the end of a tick (<see cref="World.RunTick(bool, bool)"/>, before the tick count moves on): the events of the tick, stamped
     /// with the tick of the snapshot that shows them.
     /// </summary>
     internal void EndTick(World world) => Collect(world, world.Tick + 1);
 
     /// <summary>
-    /// Serial, between ticks (a send is being made): what was posted since the last tick ended (a mod's sound, a message of a paused game),
-    /// stamped with the tick the world shows now.
+    /// Serial, between ticks (a paused step, or a send is being made): what was posted since the last tick ended (a mod's sound, a message
+    /// of a paused game), stamped with the tick the world shows now.
     /// </summary>
     public void Sweep() => Collect(World, World.Tick);
 
@@ -184,17 +220,20 @@ public sealed class WorldEventCollector
     /// </summary>
     void Collect(World world, long stamp)
     {
-        var events = new List<WorldEvent>();
-        DrainSounds(world, stamp, events);
-        DrainBlood(stamp, events);
-        DrainSparks(world, stamp, events);
-        DrainFloaters(stamp, events);
-        DrainHits(stamp, events);
-        DrainMessages(world, stamp, events);
-        DrainSaid(world, stamp, events);
-        DrainKnockouts(world, stamp, events);
-        DrainFaults(world, stamp, events);
-        Log.Add(stamp, events);
+        _scratch.Clear();
+        DrainSounds(world, stamp, _scratch);
+        DrainBlood(stamp, _scratch);
+        DrainSparks(world, stamp, _scratch);
+        DrainFloaters(stamp, _scratch);
+        DrainHits(stamp, _scratch);
+        DrainMessages(world, stamp, _scratch);
+        DrainSaid(world, stamp, _scratch);
+        DrainKnockouts(world, stamp, _scratch);
+        DrainFaults(world, stamp, _scratch);
+        if (_scratch.Count == 0) return;
+
+        Log.Add(stamp, _scratch.ToArray());
+        _scratch.Clear();
     }
 
     #endregion
@@ -238,6 +277,15 @@ public sealed class WorldEventCollector
         if (sound.Posted is { Loose: true } loose && (Assets?.IdOf(loose.Event) is null)) return null;
         if (HandleIdOf(sound) is not { } handleId) return null;
 
+        if (sound.Kind == SoundKind.Traded)
+            return new SoundWorldEvent(stamp, EventAudience.OfSeat(sound.TradingSeat), in sound, handleId);
+
+        // Character_Pick_Up_Ground plays 2D UI-mixer sounds (Inventory_Open + an item sound, no 3D attenuation), so scope it to the picker's faction.
+        if (sound.Kind == SoundKind.PickedUp)
+            return FactionOf(world, sound.Subject) is { } picker
+                ? new SoundWorldEvent(stamp, EventAudience.OfFaction(picker), sound.Position, in sound, handleId)
+                : null;
+
         if (IsInterfaceKind(sound.Kind))
             return InterfaceAudience(world, sound) is { } audience ? new SoundWorldEvent(stamp, audience, in sound, handleId) : null;
 
@@ -275,7 +323,7 @@ public sealed class WorldEventCollector
     /// </summary>
     void DrainBlood(long stamp, List<WorldEvent> into)
     {
-        bool all = ((Wanted | LocalWanted) & EventStreams.Blood) != 0;
+        bool all = ((Wanted | LocalWanted | ReplayWanted) & EventStreams.Blood) != 0;
         while (_blood.TryDequeue(out var mark))
         {
             if (all || mark.Kind == BloodMarkKind.Explosion) into.Add(new BloodWorldEvent(stamp, in mark));

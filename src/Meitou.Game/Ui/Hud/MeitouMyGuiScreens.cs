@@ -8,7 +8,7 @@ namespace Meitou.Game.Ui.Hud;
 
 /// <summary>
 /// Native Meitou UI renderer for the remaining MyGUI-driven windows (<c>tutorials</c>, <c>feedback</c>, <c>character-trade</c>,
-/// <c>leveleditor</c>) and HUD overlays (left-edge tutorial hint strip and top-right <c>FEEDBACK</c> button).
+/// <c>leveleditor</c>) and HUD overlays (left-edge tutorial hint strip and top-right shortcuts).
 /// Renders directly from the arranged controls so every slider, morph, list, text edit, dropdown, and shortcut stays 100% intact while using
 /// unified Meitou rust plates, folded worn-parchment headers, weathered dark iron wells, forged buttons, and Kenshi tickboxes.
 /// </summary>
@@ -45,18 +45,27 @@ internal sealed class MeitouMyGuiScreens
     /// Returns whether <paramref name="screenId"/> is rendered natively by this class in Meitou UI mode.
     /// </summary>
     public static bool HandlesScreen(string screenId) => screenId is "tutorials" or "feedback" or "leveleditor"
+        or Multiplayer.TicketWindow.Screen
         || screenId == TradeWindows.CharacterTradeScreen
         || screenId == DevTools.DebugCharactersLayout.Screen
         || screenId == DevTools.DebugItemsLayout.Screen
         || screenId == DevTools.DebugSpawnLayout.Screen
         || screenId == DevTools.DebugResearchLayout.Screen
-        || screenId == Editor.LevelTransformWindow.Screen;
+        || screenId == Editor.LevelTransformWindow.Screen
+        || screenId == Editor.LevelRecordWindow.Screen
+        || screenId == Editor.LevelFogWindow.Screen
+        || screenId == Editor.LevelLayoutWindow.Screen;
 
     /// <summary>
-    /// Returns whether a non-screen overlay <paramref name="c"/> (left-edge tutorial strip or top-right Feedback button) is rendered natively by
+    /// Returns whether a non-screen overlay <paramref name="c"/> (left-edge tutorial strip or top-right shortcuts) is rendered natively by
     /// this class in Meitou UI mode.
     /// </summary>
-    public static bool HandlesOverlayControl(UiControl c) => c.Name == FeedbackPanel.FeedbackButton || IsTutorialOverlay(c);
+    public static bool HandlesOverlayControl(UiControl c) => IsShortcut(c) || IsTutorialOverlay(c);
+
+    /// <summary>
+    /// Both top-right shortcuts share the forged button style.
+    /// </summary>
+    static bool IsShortcut(UiControl c) => c.Name is FeedbackPanel.FeedbackButton or FeedbackPanel.AdminHelpButton;
 
     /// <summary>
     /// Whether <paramref name="c"/> belongs to the tutorial hint strip or popup (<see cref="DrawOverlays"/>).
@@ -71,7 +80,7 @@ internal sealed class MeitouMyGuiScreens
 
     /// <summary>
     /// Draws the left-edge tutorial hint strip and floating tutorial popup (<c>tutorial-window-*</c>) from <paramref name="controls"/> onto
-    /// <paramref name="canvas"/> with smooth slide-in and pop-in animations. The <c>FEEDBACK</c> button is <see cref="DrawFeedbackButton"/>'s.
+    /// <paramref name="canvas"/> with smooth slide-in and pop-in animations. See <see cref="DrawShortcuts"/> for the buttons.
     /// </summary>
     public bool DrawOverlays(KitCanvas canvas, PlayerInterface player, IReadOnlyList<UiControl> controls, float baseScale)
     {
@@ -167,28 +176,31 @@ internal sealed class MeitouMyGuiScreens
     }
 
     /// <summary>
-    /// Draws the top-right <c>FEEDBACK</c> button (<see cref="FeedbackPanel.AddFeedbackButton"/>) from <paramref name="controls"/>: the last of the
-    /// frontend layer, over the HUD, the title menu, the Esc menu and every dialog, wherever the classic screens show it (the Graphics settings'
-    /// hidden HUD included), as its press is taken before anything else; returns whether it was drawn.
+    /// Draw the top-right shortcuts above the other screens in the same positions used for input.
     /// </summary>
-    public bool DrawFeedbackButton(KitCanvas canvas, PlayerInterface player, IReadOnlyList<UiControl> controls, float baseScale)
+    public bool DrawShortcuts(KitCanvas canvas, PlayerInterface player, IReadOnlyList<UiControl> controls, float baseScale)
     {
         if (!player.UiVisible) return false;
 
-        // The frame adds the button among its last controls (PlayerInterface.AddFrameControls), so look from the end.
+        float drawScale = player.FeedbackPanel.UsesHudLayout
+            ? baseScale * player.HudComposer!.Layout.GetOrCreate(HudLayoutConfig.FeedbackButtonId).Scale
+            : baseScale;
+        float prevScale = canvas.Scale;
+        bool drew = false;
+        canvas.Scale = drawScale;
+
         for (int i = controls.Count - 1; i >= 0; i--)
         {
             var c = controls[i];
-            if (c.Name != FeedbackPanel.FeedbackButton || MeitouPanelHelpers.TooSmall(c)) continue;
+            if (!IsShortcut(c) || MeitouPanelHelpers.TooSmall(c)) continue;
 
-            float prevScale = canvas.Scale;
-            canvas.Scale = baseScale;
             canvas.Input.CoverWith(c);
-            DrawForgedButton(canvas, c, player.Mouse, canvas.Input.LeftDown, primary: false, danger: false, baseScale);
-            canvas.Scale = prevScale;
-            return true;
+            DrawForgedButton(canvas, c, player.Mouse, canvas.Input.LeftDown, primary: false, danger: false, drawScale);
+            drew = true;
         }
-        return false;
+
+        canvas.Scale = prevScale;
+        return drew;
     }
 
     /// <summary>
@@ -555,11 +567,11 @@ internal sealed class MeitouMyGuiScreens
             float padX = 6f * s, padY = 4f * s;
             float innerW = MathF.Max(16f, c.Bounds.Width - padX * 2f);
             float innerH = MathF.Max(1f, c.Bounds.Height - padY * 2f);
-            var lines = canvas.Renderer.WrapText(plain, innerW, px);
+            var lines = UiPainter.IsTypedCaption(c) ? canvas.Renderer.WrapEditText(plain, innerW, px) : canvas.Renderer.WrapText(plain, innerW, px);
             float step = lineH + 1f;
             bool focused = c.Properties.GetValueOrDefault("Focused") == "true";
-            int[][]? map = focused && lines.Count > 0 ? UiPainter.MapLineIndices(plain, lines, wrap: true) : null;
-            float drawY = c.Bounds.Y + padY - WrappedEditScroll(c, plain, map, innerH, step);
+            int[][]? map = focused && lines.Count > 0 ? UiPainter.MapLineIndices(plain, lines) : null;
+            float drawY = c.Bounds.Y + padY - MeitouControlPainter.WrappedEditScroll(c, plain, map, lines.Count, innerH, step);
             var wrappedOrigin = new Vector2(c.Bounds.X + padX, drawY);
 
             canvas.Renderer.PushClip(c.Bounds);
@@ -577,37 +589,6 @@ internal sealed class MeitouMyGuiScreens
         _painter.PaintEditCaret(canvas.Renderer, c, plain, c.Bounds, origin, px, lineH, colour);
         canvas.Renderer.DrawText(plain, origin.X, origin.Y, px, colour);
         canvas.Renderer.PopClip();
-    }
-
-    /// <summary>
-    /// Reads the non-negative <c>TextScroll</c> property from <paramref name="c"/> when present.
-    /// </summary>
-    static bool TryReadTextScroll(UiControl c, out float scroll)
-    {
-        if (c.Properties.TryGetValue("TextScroll", out string? scrollText)
-            && float.TryParse(scrollText, NumberStyles.Float, CultureInfo.InvariantCulture, out float parsed))
-        {
-            scroll = MathF.Max(0f, parsed);
-            return true;
-        }
-
-        scroll = 0f;
-        return false;
-    }
-
-    /// <summary>
-    /// Vertical scroll for a wrapped edit box: explicit <c>TextScroll</c> when given, else enough to keep the caret line in view when focused.
-    /// </summary>
-    static float WrappedEditScroll(UiControl c, string plain, int[][]? map, float innerH, float step)
-    {
-        if (TryReadTextScroll(c, out float scroll)) return scroll;
-        if (map is null) return 0f;
-
-        int caret = int.TryParse(c.Properties.GetValueOrDefault("CaretIndex"), NumberStyles.Integer, CultureInfo.InvariantCulture, out int v)
-            ? Math.Clamp(v, 0, plain.Length)
-            : plain.Length;
-        var (caretLine, _) = UiPainter.IndexToLineCol(map, caret);
-        return MathF.Max(0f, (caretLine + 1) * step - innerH);
     }
 
     /// <summary>
@@ -721,11 +702,6 @@ internal sealed class MeitouMyGuiScreens
     }
 
     /// <summary>
-    /// How far wrapped non-edit text is scrolled up: the control's <c>TextScroll</c>, else 0.
-    /// </summary>
-    static float WrappedTextScroll(UiControl c) => TryReadTextScroll(c, out float scroll) ? scroll : 0f;
-
-    /// <summary>
     /// Draws aligned single-line or wrapped text from a <see cref="UiControl"/>.
     /// </summary>
     static void DrawControlText(KitCanvas canvas, UiControl c, bool onPaper, float s)
@@ -740,7 +716,7 @@ internal sealed class MeitouMyGuiScreens
         if (IsWrapped(c, plain))
         {
             float innerW = MathF.Max(16f, c.Bounds.Width - padX * 2f);
-            float drawY = c.Bounds.Y + padY - WrappedTextScroll(c);
+            float drawY = c.Bounds.Y + padY - MeitouControlPainter.TextScroll(c);
 
             canvas.Renderer.PushClip(c.Bounds);
             canvas.Renderer.DrawWrappedText(plain, c.Bounds.X + padX, drawY, innerW, px, col);
@@ -872,7 +848,8 @@ internal sealed class MeitouMyGuiScreens
     /// Whether <paramref name="c"/> is the focal primary confirmation button for <paramref name="screenId"/>.
     /// </summary>
     static bool IsPrimaryAction(string screenId, UiControl c) =>
-        (screenId == "editor" && c.Name.Contains("confirm", StringComparison.OrdinalIgnoreCase))
+        (screenId == Multiplayer.TicketWindow.Screen && c.Name == "SubmitTicket")
+        || (screenId == "editor" && c.Name.Contains("confirm", StringComparison.OrdinalIgnoreCase))
         || (screenId == "feedback" && c.Name.Contains("send", StringComparison.OrdinalIgnoreCase));
 
     #endregion

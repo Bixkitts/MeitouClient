@@ -24,7 +24,7 @@ internal static class OrderStep
     /// Whether the chooser is off for the character (<c>FUN_1405d00b0</c>): it is carried, or out cold (not playing dead) or dead. A pure read.
     /// </summary>
     public static bool Down(CharacterCold cold) =>
-        !cold.CarriedBy.IsNone || cold.Medical is { Dead: true } or { Unconscious: true, PlayingDead: false };
+        !cold.CarriedBy.IsNone || cold.Medical is { Dead: true } or { OutCold: true };
 
     /// <summary>
     /// Whether an NPC's order holds it now (<see cref="CharacterCold.OrderWins"/>, its queue not emptied since, and the sources do not decide it):
@@ -146,11 +146,8 @@ internal static class OrderStep
 
     /// <summary>
     /// Whether the order step asks for the character now, outside its think turn (the original's order step runs on every AI update): its front
-    /// not tried yet or its task ended, or (not paused) a front that leaves at this update (<see cref="PlayerOrders.PopsNow"/>).
+    /// not tried yet or its task ended.
     /// </summary>
-    public static bool Asks(World world, int slot, CharacterCold cold, bool paused)
-    {
-        bool front = cold.OrderQueue.Front is { } f && (!f.Tried || f.Started && !PlayerOrders.Runs(world, slot, f));
-        return front || !paused && PlayerOrders.PopsNow(world, slot);
-    }
+    public static bool Asks(World world, int slot, CharacterCold cold) =>
+        cold.OrderQueue.Front is { } f && (!f.Tried || f.Started && !PlayerOrders.Runs(world, slot, f));
 }

@@ -128,7 +128,7 @@ public static partial class FoliageGrassShaders
             precise float d2 = dx * dx + dz * dz;
             float d = CrSqrt(d2);
             precise float reach = pt.range;
-            if (view.motionScale > 0.0) reach = min(reach, pt.sway * view.motionScale);   // the motion pass: only blades that move enough to show
+            if (view.motionScale > 0.0) reach = min(reach, max(pt.sway * view.motionScale, view.appear.z));   // the motion pass: swaying or bending blades
             if (d >= reach) return;
             precise float minY = slot.yMin;
             precise float maxY = slot.yMax;
@@ -314,8 +314,12 @@ public static partial class FoliageGrassShaders
     /// <summary>
     /// The blades' colour program, with the interior cut and the GI resolve's surface output, as <see cref="FoliageShaders.GrassFragmentNative"/>.
     /// </summary>
-    public static string GrassFragmentGpu() => Gi.GiResolveShaders.WithAlbedo(Fragment(InteriorMaskRenderer.WithCut(FoliageShaders.GrassFragment)),
-        inShader: true);
+    public static string GrassFragmentGpu() => GrassFragmentGpu(LightingMode.Full);
+    /// <summary>
+    /// <see cref="GrassFragmentGpu()"/> built for <paramref name="lighting"/>.
+    /// </summary>
+    internal static string GrassFragmentGpu(LightingMode lighting) => Gi.GiResolveShaders.WithAlbedo(
+        Fragment(LeanLighting.Define(InteriorMaskRenderer.WithCut(FoliageShaders.GrassFragment), lighting)), inShader: true);
     /// <summary>
     /// <see cref="FoliageShaders.GrassMotionVertex"/> reading its patch row.
     /// </summary>

@@ -18,6 +18,10 @@ static class CharacterSurface
         vec3 surfaceSun(vec3 sun, float sunScale, vec3 diffuseAlbedo, float share);
         vec3 surfaceSunTraced(vec3 sun, vec3 diffuseAlbedo);
         vec3 surfaceSpecular(vec3 l);
+        vec3 surfaceLampSpecular(vec3 l, vec3 glint);
+        float hairShare = 0.0;                    // how much of the fragment is hair, beard or fur, painted ones too, whatever parts are on
+        float eyeShare = 0.0;                     // eyes: how much of the fragment is eyeball (set in main before kenshiLight)
+        vec3 surfaceAlbedo = vec3(0.0);           // the fragment's albedo as it is lit (surfaceLampSpecular)
         vec3 surfaceAmbient(vec3 sky);
         float surfaceSkin();
 
@@ -31,7 +35,13 @@ static class CharacterSurface
     /// <summary>
     /// What the surface adds to the sun's and the sky's light, after <see cref="SunAnchor"/>.
     /// </summary>
-    const string SunHook = "if (surfaceOn) { vec3 surfaceSky = surfaceAmbient(envDiffuse); float skinPart = surfaceSkin(); lit += surfaceSun(sun, am.a * 2.0, albedo * fresnelDiffuse, 1.0 - tracedShare) + surfaceSky - skinPart * sun * sunGlint / ATMO_PI; ambientGlossOut += dot(surfaceSky, vec3(0.2126, 0.7152, 0.0722)); if (tracedShare > 0.0) tracedSunOut += surfaceSunTraced(tracedSun, albedo * fresnelDiffuse) - skinPart * tracedSun * sunGlint / ATMO_PI; }";
+    const string SunHook = """
+        #ifdef LIGHTING_NO_PROBES
+        if (surfaceOn) { vec3 surfaceSky = surfaceAmbient(envDiffuse); float specMask = clamp(surfaceSkin() + eyeShare, 0.0, 1.0); lit += surfaceSun(sun, am.a * 2.0, albedo * fresnelDiffuse, 1.0) + surfaceSky - specMask * sun * sunGlint / ATMO_PI - eyeShare * envSpecular; ambientGlossOut += dot(surfaceSky, vec3(0.2126, 0.7152, 0.0722)) - eyeShare * glossTaken; }
+        #else
+        if (surfaceOn) { vec3 surfaceSky = surfaceAmbient(envDiffuse); float specMask = clamp(surfaceSkin() + eyeShare, 0.0, 1.0); lit += surfaceSun(sun, am.a * 2.0, albedo * fresnelDiffuse, 1.0 - tracedShare) + surfaceSky - specMask * sun * sunGlint / ATMO_PI - eyeShare * envSpecular; ambientGlossOut += dot(surfaceSky, vec3(0.2126, 0.7152, 0.0722)) - eyeShare * glossTaken; if (tracedShare > 0.0) tracedSunOut += surfaceSunTraced(tracedSun, albedo * fresnelDiffuse) - specMask * tracedSun * sunGlint / ATMO_PI; }
+        #endif
+        """;
 
     /// <summary>
     /// The line of the atmosphere text that <see cref="LampHook"/> follows: a lamp's specular.
@@ -41,7 +51,7 @@ static class CharacterSurface
     /// <summary>
     /// What the surface adds to a lamp's specular, after <see cref="LampAnchor"/>.
     /// </summary>
-    const string LampHook = "if (surfaceOn) specular += radiance * (surfaceSpecular(l) - surfaceSkin() * glint);";
+    const string LampHook = "if (surfaceOn || hairShare > 0.0) specular += radiance * surfaceLampSpecular(l, glint);";
 
     /// <summary>
     /// The atmosphere text with the two hooks only the character fragment has, so no other program's text changes.
@@ -71,7 +81,7 @@ static class CharacterSurface
         bool strandFlipped = false;
         float strandGrain = 0.5, strandStrength = 0.0;    // hair: the texture's brightness (it shifts the lobes along the strand) and the highlight's height
         vec3 skinSunBand = vec3(0.0);                     // skin: what the table adds to the sun's N.L (skinDiffuse)
-        float eyeShare = 0.0, eyeWiden = 0.0;             // eyes: how much of the fragment is eyeball; the pixel's normal variance on the lobe's alpha squared
+        float eyeWiden = 0.0;                             // eyes: the pixel's normal variance on the cornea catchlight lobe's alpha squared
         float clothSheen = 0.0;                           // cloth: the sheen's height (PartMaterial.Sheen, never over the metal the colour map marks)
         vec3 clothTint = vec3(1.0);
         float metalShare = 0.0, metalGloss = 0.0;         // metal: how much of the fragment is bare metal, and its gloss
@@ -125,7 +135,8 @@ static class CharacterSurface
         }
 
         // How much of a fragment is bare metal. A worn item says so in its colour map (metal); nothing marks it on a robot's body or a held item, so there it is what shines
-        // and has no colour of its own: rust and paint are saturated, and rust is matte. wornMetal: a worn plate's own metalness, -1 for none.
+        // and has no colour of its own: rust and paint are saturated, and rust is matte. wornMetal: a worn plate's own metalness or a robot body's
+        // metal share (the character's Metal shine), -1 for none.
         float surfaceMetal(float metal, vec3 albedo, inout float gloss, uint shading, bool mechanical, bool worn, bool mapped, float wornGlossMap, float heldGlossMap,
             float wornMetal)
         {
@@ -151,12 +162,16 @@ static class CharacterSurface
         // The sun on a metal where the game's lighting does not do it (the studio): GGX tinted by the metal's colour.
         vec3 metalLight(vec3 l)
         {
+            #ifdef CHAR_WORLD_ONLY
+            return vec3(0.0);
+            #else
             if (metalShare <= 0.0 || view.fogDistance >= 0.0) return vec3(0.0);
             float nl = dot(surfaceNormal, l);
             if (nl <= 0.0) return vec3(0.0);
             vec3 h = normalize(l + surfaceView);
             float a = max(1.0 - metalGloss, 0.12);
             return metalShare * metalTint * min(nl * lobeD(clamp(dot(surfaceNormal, h), 0.0, 1.0), a * a) * 0.6, 12.0);
+            #endif
         }
 
         vec3 skinHue()
@@ -165,7 +180,7 @@ static class CharacterSurface
             return hue * hue;
         }
         // How much of the fragment is skin lit by the skin's own lobe (skinLight): the hooks take the game's lobe off that share.
-        float skinRoughness = 0.5, skinRoughnessBias = 0.0, skinFuzz = 0.0, skinPoreResolved = 0.0;
+        float skinRoughness = 0.5, skinWetCoat = 0.0, skinRoughnessBias = 0.0, skinFuzz = 0.0, skinPoreResolved = 0.0;
         float surfaceSkin() { return (surfaceParts & 4u) != 0u ? skinShare : 0.0; }
         // Skin's reflection: one GGX lobe with the height-correlated Smith term, as measured skin is modelled (the roughness the fragment set, 0.5 dry; index
         // 1.4, 2.8 % at normal incidence). The game's lobe on skin has a chalk's width (its gloss map is 0.08 to 0.23) and an eighth of this lobe's energy, so
@@ -182,6 +197,15 @@ static class CharacterSurface
             float visible = 0.5 / (nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2));
             float fresnel = 0.028 + 0.972 * pow(1.0 - lh, 5.0);
             float spec = skinShare * (view.fogDistance > 0.0 ? ATMO_PI * ATMO_PI : ATMO_PI) * nl * a2 / (ATMO_PI * d * d) * visible * fresnel;
+            // Thin water-film glint when wet (IOR 1.33, F0 0.02): tight, modest punctual sheen over normal rough skin instead of a broad glossy-plastic lobe.
+            if (skinWetCoat > 0.0)
+            {
+                const float ca = 0.24 * 0.24, ca2 = ca * ca;
+                float cd = nh * nh * (ca2 - 1.0) + 1.0;
+                float cvis = 0.5 / (nl * sqrt(nv * nv * (1.0 - ca2) + ca2) + nv * sqrt(nl * nl * (1.0 - ca2) + ca2));
+                float cfres = 0.02 + 0.98 * pow(1.0 - lh, 5.0);
+                spec += skinWetCoat * skinShare * (view.fogDistance > 0.0 ? ATMO_PI * ATMO_PI : ATMO_PI) * nl * ca2 / (ATMO_PI * cd * cd) * cvis * cfres;
+            }
             float rim = 1.0 - nv;
             vec3 fuzz = skinFuzz * 0.18 * (rim * rim * rim) * nl * mix(vec3(1.0), skinHue(), 0.35);
             return vec3(spec) + fuzz;
@@ -204,30 +228,55 @@ static class CharacterSurface
             vec3 extra = skinHue() * skinShare * clamp(dot(surfaceNormal, l), 0.0, 1.0) * 0.5 * (sqrt(visible) - visible);
             vec3 through = skinThrough(l);
             if (max(skinSunBand.r, max(skinSunBand.g, skinSunBand.b)) + through.r + through.g + through.b < 1e-3) return extra;
+            #ifdef LIGHTING_LEAN
+            float entry = 1.0;
+            #else
             float chord = min(skinThickness, 2.0 * max(-dot(skinGeometric, l), 0.0) / max(skinCurvature, 0.25));
             float entry = kenshiShadow(vWorld + l * (min(chord, 1.0) + 0.1), l);
+            #endif
             return extra + skinSunBand * max(entry - visible, 0.0) * (1.0 - smoothstep(-0.05, 0.2, dot(skinGeometric, l))) + through * entry;
         }
 
-        // The tear film's catchlight (KenshiNative's eyes2): GGX at gloss 0.95 widened to the pixel (Tokuyoshi and Kaplanyan), F0 0.025, bounded: a lobe this sharp peaks at
-        // thousands of times its source, which is a flare.
+        // The tear film's catchlight (KenshiNative's eyes2): razor-tight GGX at cornea roughness 0.038 widened gently to the pixel, F0 0.025,
+        // bounded so direct sun and lamps read as a small crisp pinpoint without spilling a milky halo across the pupil.
         vec3 eyeLight(vec3 l)
         {
             float nl = dot(surfaceNormal, l);
             if (eyeShare <= 0.0 || nl <= 0.0) return vec3(0.0);
             vec3 h = normalize(l + surfaceView);
             float nh = clamp(dot(surfaceNormal, h), 0.0, 1.0), lh = clamp(dot(l, h), 0.0, 1.0);
-            const float a = 0.0595 * 0.0595;
+            const float a = 0.038 * 0.038;
             float a2 = a * a + eyeWiden;
             float denom = max(nh * nh * (a2 - 1.0) + 1.0, 1e-6);
             float k = sqrt(a2) * 0.5;
             float vis = 1.0 / (lh * lh * (1.0 - k * k) + k * k);
             float fresnel = 0.025 + 0.975 * pow(1.0 - lh, 5.0);
-            return vec3(eyeShare * min(nl * a2 / (ATMO_PI * denom * denom) * fresnel * vis / ATMO_PI, 4.0));
+            float scale = view.fogDistance > 0.0 ? 0.85 : 0.45;
+            return vec3(eyeShare * min(nl * a2 / (ATMO_PI * denom * denom) * fresnel * vis * scale, 3.5));
         }
 
         // What a light adds besides the game's lobes, per unit of its light (the sun's after its shadow, a lamp's radiance).
         vec3 surfaceSpecular(vec3 l) { return hairLight(l) + sheenLight(l) + eyeLight(l) + skinLight(l) + metalLight(l); }
+        // What a lamp adds beside the game's glint. The hair's lobes, the cloth's sheen and the glint on hair are sized against the albedo as the
+        // sun's encoded sum takes it. Linear lighting's lamps light the decoded one, a tenth of it on dark hair, and beside that they laid a grey
+        // film over the hair's own colour (#3624): so what they add there is the decoded sum less the decoded diffuse, as one lamp's encoded light
+        // would show them. radiance has the response's N.L already (LampShaders.lampLight): the sum has it too, so it is taken back.
+        vec3 surfaceLampSpecular(vec3 l, vec3 glint)
+        {
+            vec3 lobes = vec3(0.0), kept = vec3(0.0);
+            if (surfaceOn) { lobes = hairLight(l) + sheenLight(l); kept = eyeLight(l) + skinLight(l) + metalLight(l) - clamp(surfaceSkin() + eyeShare, 0.0, 1.0) * glint; }
+            if (lampModel.y <= 0.5) return lobes + kept;
+            vec3 taken = glint * hairShare * (1.0 - surfaceSkin());
+            lobes += taken;
+            if (max(lobes.r, max(lobes.g, lobes.b)) > 0.0)
+            {
+                float nl = max(abs(dot(surfaceNormal, l)), 1e-3);
+                vec3 diffuse = surfaceAlbedo * nl;
+                lobes = ATMO_PI * (lightDecode(diffuse + lobes / ATMO_PI) - lightDecode(diffuse));
+                if (lampModel.z > 0.0) lobes *= pow(nl, 1.0 - lampModel.z);
+            }
+            return lobes - taken + kept;
+        }
 
         // What the sky adds besides the game's ambient: its sheen along the hair, the edge of skin and cloth, its reflection on the eye.
         vec3 surfaceAmbient(vec3 sky)
@@ -237,8 +286,18 @@ static class CharacterSurface
             if (strandStrength > 0.0) added += strandTint * sky * strandStrength * 0.3 * strandLobe(normalize(vec3(0.0, 1.0, 0.0) + surfaceView), (strandGrain - 0.5) * 0.4, 8.0);
             if (clothSheen > 0.0) added += clothSheen * clothTint * sky * 0.8 * edge * edge;
             if (skinFuzz > 0.0) added += skinFuzz * mix(vec3(1.0), skinAlbedo, 0.35) * sky * (edge * edge * edge) * 0.9;
-            // (No reflection of the sky on the eye here: the game's own, at the eye's gloss, is already its cornea's. Added again the eyes took 4.5 times the
-            // reflection a traced cornea has, and stayed bright in the shade.)
+            if (eyeShare > 0.0)
+            {
+                // Wet cornea environment sheen (IOR 1.376, F0 0.025): reflects the upper sky/ceiling hemisphere across the upper curve of the cornea
+                // while leaving the lower hemisphere and pupil center (r.y ~ 0) deep and clear, avoiding the uniform milky mp_specularity veil.
+                vec3 r = reflect(-surfaceView, surfaceNormal);
+                float e2 = edge * edge;
+                float eyeFresnel = 0.025 + 0.975 * (e2 * e2 * edge);
+                float upperSky = smoothstep(0.25, 0.65, r.y);
+                float lidShade = 1.0 - 0.5 * smoothstep(0.55, 0.92, surfaceNormal.y);
+                added += eyeShare * sky * eyeFresnel * (0.75 * upperSky) * lidShade;
+            }
+            #ifndef CHAR_WORLD_ONLY
             if (metalShare > 0.0 && view.fogDistance < 0.0)   // the studio has no reflection of its own: the sky in the mirror direction, blurred by the gloss
             {
                 vec3 r = reflect(-surfaceView, surfaceNormal);
@@ -249,6 +308,7 @@ static class CharacterSurface
                 vec3 mirror = mix(vec3(0.16, 0.12, 0.09), vec3(1.15, 1.25, 1.4), horizon * horizon);
                 added += metalShare * metalTint * mix(sky, mirror * open, metalGloss) * 1.1;
             }
+            #endif
             return added;
         }
 
@@ -271,25 +331,49 @@ static class CharacterSurface
             return sun * surfaceSpecular(l) + ATMO_PI * sun * diffuseAlbedo * skinThrough(l);
         }
 
-        // How much of a body fragment is eyeball (KenshiNative's knEyeWeight): a head texel, bare (share: not painted over, and only where the race's skin is on, so no robot's
-        // lens), without the skin tone, with the island's high gloss. The curvature (the ball is a small dome) keeps it off a polished head shell: no list of races.
+        // How much of a body fragment is eyeball (KenshiNative's knEyeWeight): a head texel without the skin tone, with the island's gloss (down
+        // to human_male_head_variant5's ~0.53) and eyeball dome curvature (4.0+ on human and Shek meshes, <= 2.25 on hive shells).
         float eyeOf(float v, float tone, float headGloss, float curvature, float share)
         {
             if (v >= 0.0) return 0.0;
-            return share * (1.0 - smoothstep(0.02, 0.1, tone)) * smoothstep(0.5, 0.7, headGloss) * smoothstep(2.5, 4.5, curvature);
+            return share * (1.0 - smoothstep(0.02, 0.12, tone)) * smoothstep(0.35, 0.50, headGloss) * smoothstep(2.5, 4.0, curvature);
         }
 
         // The game's wetness in the rain (common/wet.hlsl makeWet, character.hlsl: skin takes a fifth of the absorbance), as the world's objects have it; indoors dry; and the water's
-        // line. The eye is wet already: it keeps its colour and takes the sky's wide lobe, not the island's mirror of the landscape (KenshiNative's eyes2).
-        void wetSurface(inout vec3 albedo, inout float gloss, float metal, float skin, float soak)
+        // line. In Meitou (wet world, PBR highlights or Advanced materials), wet cloth darkens without turning glossy like oiled plastic, leather takes a soft damp sheen, and bare
+        // skin stays below the specular cube's sharp horizon so wet limbs never read as dipped in oil. The eye is wet already: it keeps its colour and takes the sky's wide lobe.
+        void wetSurface(inout vec3 albedo, inout float gloss, float metal, float bare, float cloth, float soak, float absorbance)
         {
             vec4 wet = vec4(albedo, gloss);
             if (view.fogDistance > 0.0)
             {
                 // By the weather out of doors and by the mark the water left (called dry too, character.hlsl); what is under the water now is darker and does not shine.
                 float amount = max(vInterior == 0u ? uWeatherWet.x : 0.0, soak), under = uWeatherWet.w - vWorld.y;
-                makeWet(wet, amount, max(1.0 - 2.0 * gloss, 0.0) * (1.0 - metal) * (1.0 - 0.8 * skin), under, 0.5);
+                makeWet(wet, amount, absorbance * (1.0 - metal), under, 0.5);
+                if (wet.a > gloss && (uWetWorld > 0.5 || uLightModel.x > 0.5 || surfaceOn))
+                {
+                    // Porous cloth absorbs water into its weave (matte, dark); leather takes a soft damp sheen (cloth 0.35); bare skin stays low (~0.18)
+                    // so mp_specularity never coats wet limbs in a pale plastic shell (subtle darkening + tight punctual glints read as wet instead);
+                    // bare metal and hard gear keep the full wet gloss.
+                    float cap = 0.5;
+                    if (bare > 0.0)
+                    {
+                        cap = mix(cap, 0.18, bare);
+                        wet.rgb *= 1.0 - 0.10 * smoothstep(0.1, 0.9, amount) * bare;
+                    }
+                    if (cloth > 0.0) cap = mix(cap, mix(0.20, 0.06, smoothstep(0.35, 1.0, cloth)), smoothstep(0.0, 0.35, cloth));
+                    wet.a = min(wet.a, max(gloss, cap));
+                }
             }
+            #ifndef CHAR_WORLD_ONLY
+            else if (view.fogDistance < -1.5)
+            {
+                // The original draws the character editor and the portraits with the same materials. In the editor the game sets the water's height far below
+                // (PlayerInterface::setCharacterEditMode): dry. A portrait (-6) stands at height 0, under the water's 100: darker, its gloss as painted.
+                makeWet(wet, 0.0, absorbance * (1.0 - metal), view.fogDistance == -6.0 ? 100.0 : -100.0, 0.5);
+                if (view.fogDistance == -4.0) wet.rgb = albedo;   // Meitou's studio has a brightness of its own
+            }
+            #endif
             albedo = mix(wet.rgb, albedo, eyeShare);
             gloss = mix(wet.a, 0.4, eyeShare);
         }
@@ -302,11 +386,12 @@ static class CharacterSurface
             return vec3(wetNoise(q + vec3(e, 0.0, 0.0)) - g0, wetNoise(q + vec3(0.0, e, 0.0)) - g0, wetNoise(q + vec3(0.0, 0.0, e)) - g0) * (1.0 / e);
         }
 
-        // Skin micro-detail in bind space (vBind * scale, 1 unit = 10 cm): uneven wet-film gloss breakup so wet skin never reads as smooth plastic,
-        // Nyquist-faded pores/micro-grain normal perturbation, and grazing vellus fuzz (skinFuzz). Runs after wetSurface and before wetBeads so
-        // individual drops still sit crisply on top.
+        // Skin micro-detail in bind space (vBind * scale, 1 unit = 10 cm): subtle moisture breakup keeping envSpecular low (no plastic wrap),
+        // thin clearcoat water glint for sun and lamps (skinWetCoat), Nyquist-faded pores/micro-grain normal perturbation, and grazing vellus fuzz.
+        // Runs after wetSurface and before wetBeads so individual drops still sit crisply on top.
         void skinMicro(inout vec3 n, inout float gloss, float dryGloss, float skin, float soak)
         {
+            skinWetCoat = 0.0;
             skinRoughnessBias = 0.0;
             skinFuzz = 0.0;
             skinPoreResolved = 0.0;
@@ -317,18 +402,19 @@ static class CharacterSurface
             vec3 p = vBind * scale;
             float wetAmt = view.fogDistance > 0.0 && uWeatherWet.w <= vWorld.y ? max(vInterior == 0u ? uWeatherWet.x : 0.0, soak) : 0.0;
 
-            // Multi-scale moisture/oil patches (12 cm, 3.5 cm, 1 cm): breaks up makeWet's uniform 0.50 gloss between damp (~0.26) and slick (~0.60).
+            // Multi-scale moisture breakup (8.5 cm, 2.8 cm, pixel-faded 1 cm): envSpecular gloss stays in ~0.14..0.21 so limbs keep their natural skin
+            // tone instead of a glossy plastic shell, while skinWetCoat adds a thin uneven water glint under direct sun and lamp light.
             float finePatch = 1.0 - smoothstep(0.015, 0.05, pixel);
             float fineNoise = finePatch > 0.0 ? mix(0.5, wetNoise(p / 0.1), finePatch) : 0.5;
-            float patchNoise = 0.55 * wetNoise(p / 1.2) + 0.30 * wetNoise(p / 0.35) + 0.15 * fineNoise;
-            float wetFilm = smoothstep(0.15, 0.9, wetAmt) * clamp((gloss - dryGloss) / max(0.5 - dryGloss, 0.05), 0.0, 1.0);
+            float patchNoise = 0.45 * wetNoise(p / 0.85) + 0.35 * wetNoise(p / 0.28) + 0.20 * fineNoise;
+            float wetFilm = smoothstep(0.15, 0.9, wetAmt) * skin;
             if (wetFilm > 0.0)
             {
-                float slick = smoothstep(0.25, 0.78, patchNoise);
-                float targetGloss = mix(max(dryGloss, 0.26), 0.60, slick);
-                gloss = mix(gloss, targetGloss, 0.85 * wetFilm * skin);
+                float targetGloss = mix(max(dryGloss, 0.14), 0.21, patchNoise);
+                gloss = mix(gloss, targetGloss, 0.65 * wetFilm);
+                skinWetCoat = wetFilm * mix(0.12, 0.38, patchNoise);
             }
-            skinRoughnessBias = (0.5 - patchNoise) * mix(0.08, 0.14, wetFilm) * skin;
+            skinRoughnessBias = (0.5 - patchNoise) * mix(0.05, 0.08, wetFilm) * skin;
 
             // Fine human skin micro-texture (0.9 mm micro-grain and 0.3 mm pores only, no coarse mm bumps), gently projected onto the tangent plane.
             float microFade = 1.0 - smoothstep(0.0025, 0.009, pixel);
@@ -358,12 +444,12 @@ static class CharacterSurface
         // Drops of water on a wet character (docs/character-renderer.md "Water beads"): where the weather or the water's mark leaves the surface wet, drops stand on it
         // (AtmosphereShaders wetDrops: the world's objects wear the same). They sit in the mesh's own space (vBind), so they stay put on the body as it moves, taken
         // to world units by the mesh's scale (vAxisX's length), so a large or scaled mesh wears drops of the same size. Cloth, which soaks the water up, holds few.
-        void wetBeads(inout vec3 n, inout vec3 albedo, inout float gloss, float dryGloss, float metal, float skin, float soak)
+        void wetBeads(inout vec3 n, inout vec3 albedo, inout float gloss, float dryGloss, float metal, float bare, float soak)
         {
             if (view.fogDistance <= 0.0 || uWeatherWet.w > vWorld.y) return;   // not the world's view, or under the water
             float rain = vInterior == 0u ? uWeatherWet.y : 0.0;
             float fromSky = (vInterior == 0u ? max(uWeatherWet.x, rain) : 0.0) * mix(0.3, 1.0, smoothstep(-0.2, 0.6, n.y));   // the rain wets what faces it
-            float absorbs = max(1.0 - 2.0 * dryGloss, 0.0) * (1.0 - metal) * (1.0 - 0.8 * skin);
+            float absorbs = max(1.0 - 2.0 * dryGloss, 0.0) * (1.0 - metal) * (1.0 - 0.8 * bare);
             float hold = max(soak, fromSky) * (1.0 - 0.8 * absorbs) * (1.0 - eyeShare);
             if (hold <= 0.02) return;
             float scale = length(vAxisX);

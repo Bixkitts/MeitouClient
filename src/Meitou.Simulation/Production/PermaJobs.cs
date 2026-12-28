@@ -175,9 +175,10 @@ public static class PermaJobs
     static bool IsCompanionOnly(TaskType type) => type is TaskType.TakeIntruderOutside or TaskType.TakeIntruderOutsideTown;
 
     /// <summary>
-    /// The add rule shared by <see cref="Add"/> and <see cref="Restore"/>; <paramref name="withCompanion"/> appends the row's companion job.
+    /// The add rule shared by <see cref="Add"/>, <see cref="Restore"/>, and client-side prediction: appends the remapped job (and its companion when
+    /// <paramref name="withCompanion"/> is true) to <paramref name="jobs"/> unless already present.
     /// </summary>
-    static bool Add(CharacterCold cold, TaskType ordered, PermaJob target, bool withCompanion)
+    public static bool AddTo(List<PermaJob> jobs, TaskType ordered, PermaJob target, bool isAnimal, bool withCompanion = true)
     {
         TaskType type;
         bool perTarget;
@@ -200,20 +201,30 @@ public static class PermaJobs
             return false;
         }
 
-        foreach (var job in cold.Jobs)
+        foreach (var job in jobs)
             if (job.Type == type && (!perTarget || SameTarget(job, target))) return false;
-        cold.Jobs.Add(target with { Type = type });
+        jobs.Add(target with { Type = type });
 
         // The companion's own row decides nothing here; 31 becomes 289 for an animal receiver (vfunc +0x248, asAnimal: FUN_1405e1f50 returns the
         // animal itself, FUN_1405e5950 of a person 0).
         if (companion != 0)
         {
-            cold.Jobs.Add(target with { Type = companion == TaskType.StayCloseToTarget && SquadRegistry.IsAnimal(cold)
+            jobs.Add(target with { Type = companion == TaskType.StayCloseToTarget && isAnimal
                 ? TaskType.Unnamed289
                 : companion });
         }
 
-        cold.Orders |= CharacterOrders.Jobs;
+        return true;
+    }
+
+    /// <summary>
+    /// The add rule shared by <see cref="Add"/> and <see cref="Restore"/>; <paramref name="withCompanion"/> appends the row's companion job.
+    /// </summary>
+    static bool Add(CharacterCold cold, TaskType ordered, PermaJob target, bool withCompanion)
+    {
+        if (!AddTo(cold.Jobs, ordered, target, SquadRegistry.IsAnimal(cold), withCompanion)) return false;
+
+        Orders.SetJobs(cold, true);
         DecisionSystem.Replan(cold);   // the job add replans (FUN_1405086d0)
         return true;
     }
@@ -242,7 +253,7 @@ public static class PermaJobs
         if (at >= 0) cold.Jobs[at] = job;
         else cold.Jobs.Add(job);
 
-        cold.Orders |= CharacterOrders.Jobs;
+        Orders.SetJobs(cold, true);
         DecisionSystem.Replan(cold);
         return true;
     }
@@ -286,6 +297,20 @@ public static class PermaJobs
     /// </summary>
     public static bool IgnoresSwitch(TaskType type, bool animalStayCloseFix) =>
         IgnoresSwitch(type) || (type == TaskType.Unnamed289 && animalStayCloseFix);
+
+    /// <summary>
+    /// The one way to ask whether a character's jobs switch lets a job of <paramref name="type"/> run: the switch is on, or it is off and the type
+    /// runs with it off (<see cref="IgnoresSwitch(TaskType, bool)"/>) unless every job is off (<see cref="CharacterOrders.AllJobsOff"/>). Never test
+    /// <see cref="CharacterOrders.Jobs"/> beside <see cref="IgnoresSwitch(TaskType)"/> by hand.
+    /// </summary>
+    public static bool SwitchLets(CharacterOrders orders, TaskType type, bool animalStayCloseFix) =>
+        (orders & CharacterOrders.Jobs) != 0 || (orders & CharacterOrders.AllJobsOff) == 0 && IgnoresSwitch(type, animalStayCloseFix);
+
+    /// <summary>
+    /// <see cref="SwitchLets(CharacterOrders, TaskType, bool)"/> for <paramref name="cold"/> with <paramref name="world"/>'s
+    /// <see cref="World.AnimalStayCloseFix"/>.
+    /// </summary>
+    public static bool SwitchLets(World world, CharacterCold cold, TaskType type) => SwitchLets(cold.Orders, type, world.AnimalStayCloseFix);
 
     /// <summary>
     /// The row's display text (TaskData +0x138, <c>FUN_140319a60</c>) for the jobs list; null when Meitou does not know it.

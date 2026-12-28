@@ -89,7 +89,7 @@ sealed class GameMods(GameHost host)
     /// </summary>
     long _tracersFor = -1;
     /// <summary>
-    /// The epoch of the world and the <see cref="Simulation.WorldSnapshot.BuildingsRevision"/> the building event feed last diffed; a new world
+    /// The epoch of the world and the <see cref="Simulation.WorldSnapshot.VisibleBuildingsRevision"/> the building event feed last diffed; a new world
     /// seeds it again.
     /// </summary>
     (long Epoch, long Built) _buildingEventsAt = (-1, -1);
@@ -123,7 +123,7 @@ sealed class GameMods(GameHost host)
             var onDisk = Content.ModList.Discover(host.Install).ToDictionary(m => m.Name, StringComparer.Ordinal);
             foreach (string name in Content.ModList.ReadEnabled(host.Install))
             {
-                if (onDisk.GetValueOrDefault(name) is { } mod) _modFolders.Add((mod.Name, mod.Folder));
+                if (onDisk.GetValueOrDefault(name) is { IsServerOnly: false } mod) _modFolders.Add((mod.Name, mod.Folder));
             }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
@@ -142,6 +142,7 @@ sealed class GameMods(GameHost host)
         var sources = new List<LightingHooks.Source>();
         foreach (var mod in CodeMods().Enabled)
         {
+            if (mod.IsServerOnly) continue;
             if (LightingSource(mod) is { } source) sources.Add(source);
         }
         if (sources.Count == 0) return;
@@ -160,6 +161,8 @@ sealed class GameMods(GameHost host)
         var sources = new List<CharacterSurfaceHooks.Source>();
         foreach (var mod in CodeMods().Enabled)
         {
+            if (mod.IsServerOnly) continue;
+
             try
             {
                 var manifest = Content.CodeModManifest.Read(Path.Combine(mod.Folder, Content.ModList.CodeManifestFile));
@@ -217,10 +220,12 @@ sealed class GameMods(GameHost host)
     }
 
     /// <summary>
-    /// The code mods on disk (<see cref="ModHost.CodeMods(Content.GameInstall)"/>): the data phase's reading when the session has one, so the
-    /// folders are scanned once.
+    /// The code mods on disk (<see cref="ModHost.CodeMods(Content.GameInstall, bool, string?)"/>): the data phase's reading when the session has
+    /// one, so the folders are scanned once.
     /// </summary>
-    (List<Content.ModInfo> Enabled, List<Content.ModInfo> Disabled) CodeMods() => host.DataPhase?.CodeMods() ?? ModHost.CodeMods(host.Install);
+    (List<Content.ModInfo> Enabled, List<Content.ModInfo> Disabled) CodeMods() =>
+        host.DataPhase?.CodeMods()
+        ?? ModHost.CodeMods(host.Install, host.Replica is null, host.GameOptions.EffectivePluginsDir());
 
     /// <summary>
     /// Starts the JIT warm-up held back for the code mods, once they are initialized.
@@ -381,7 +386,9 @@ sealed class GameMods(GameHost host)
 
         // A change since the read keeps its own time: the next frames write again.
         Interlocked.CompareExchange(ref _settingsChangedAt, 0, changed);
-        host.Config.Save();
+
+        // A hosted game's server shares its host's file, which the host's game writes (docs/replication.md "World settings").
+        if (!host.GameOptions.StopWithHost) host.Config.Save();
     }
 
     /// <summary>
@@ -437,6 +444,21 @@ sealed class GameMods(GameHost host)
         UpdateModDecals();
         UpdateModTracers();
         UpdateModGlows();
+        WriteModSettings();
+        UpdateModFaults();
+    }
+
+    /// <summary>
+    /// <see cref="UpdateModsFrame"/> under the character editor, where the Vulkan and <c>--no-gpu</c> loops do not prepare the world's frame: the mods'
+    /// frames, a pending write of their settings and their faults' notices. The feeds and effects wait for the world's next frame: what empties the
+    /// renderer's lists (the tracers) does not run under the editor; loose pieces queued under <c>--no-objects</c> are dropped here so they do not
+    /// accumulate.
+    /// </summary>
+    internal void UpdateModsEditorFrame()
+    {
+        FlushLuaSettings();
+        UpdateModFrames();
+        host.Gpu?.DebrisPieces.Clear();
         WriteModSettings();
         UpdateModFaults();
     }
@@ -573,7 +595,7 @@ sealed class GameMods(GameHost host)
     }
 
     /// <summary>
-    /// Once a frame: diffs <see cref="Simulation.WorldSnapshot.Buildings"/> when <c>BuildingsRevision</c> changes and notifies
+    /// Once a frame: diffs <see cref="Simulation.WorldSnapshot.Buildings"/> when the visible revision changes and notifies
     /// <see cref="ModContext.AddBuildingEventFeed"/> subscribers (docs/modding.md "Building event feed").
     /// </summary>
     void UpdateModBuildingEvents()
@@ -581,7 +603,7 @@ sealed class GameMods(GameHost host)
         if (Mods is not { BuildingEvents.Any: true } mods || host.Session is not { } session) return;
 
         var snapshot = session.CurrentSnapshot;
-        var at = (Epoch: session.Epoch, Built: snapshot.BuildingsRevision);
+        var at = (Epoch: session.Epoch, Built: snapshot.VisibleBuildingsRevision);
         if (at.Epoch != _buildingEventsAt.Epoch)
         {
             mods.BuildingEvents.Reset();
@@ -590,7 +612,7 @@ sealed class GameMods(GameHost host)
         if (at.Built == _buildingEventsAt.Built) return;
 
         _buildingEventsAt = at;
-        mods.BuildingEvents.Advance(snapshot.Buildings);
+        mods.BuildingEvents.Advance(snapshot.Buildings, snapshot.BuildingView);
     }
 
     /// <summary>
@@ -603,7 +625,7 @@ sealed class GameMods(GameHost host)
 
         var glows = Mods.Glows;
         long epoch = host.Session?.Epoch ?? 0;
-        double now = host.Session?.Clock.GameSeconds ?? 0;
+        double now = host.Session?.ShownGameSeconds ?? 0;
         if (_glowsFor.Epoch != epoch)
         {
             _glowsFor = (epoch, now);
@@ -678,12 +700,14 @@ sealed class GameMods(GameHost host)
     Content.CodeModEnvironment CurrentModEnvironment() => Mods?.Environment(BuildVersion.Tag) ?? new(BuildVersion.Tag, []);
 
     /// <summary>
-    /// The save data of the world's mod systems and the code mods running (<c>meitou-mods/environment.json</c>) into the save being captured; between
-    /// ticks. A game without code mods writes the environment only over a save that had one, so it then records that none run.
+    /// The save data of the world's mod systems and of the Lua mods, and the code mods running (<c>meitou-mods/environment.json</c>), into the save
+    /// being captured; between ticks. A game without code mods writes the environment only over a save that had one, so it then records that none
+    /// run.
     /// </summary>
     internal void CaptureModData(World world, Data.Save.SaveGame game)
     {
         Mods?.CaptureSaveData(world, game.ModData);
+        Lua?.CaptureSaveData(world, game.ModData);
         if (Mods is not null || game.ModEnvironment is not null || host.Saves.LoadedSave?.Source.ModEnvironment is not null)
             game.ModEnvironment = CurrentModEnvironment().ToJson();
     }
@@ -696,6 +720,15 @@ sealed class GameMods(GameHost host)
     {
         try
         {
+            if (Mods is { } mods && host.Session is WorldSession session)
+            {
+                foreach (string mod in mods.RejectedSaveMods(session.World))
+                {
+                    Notice(Loc.Tr("Mod save data could not be read ({1}); the original file is kept unchanged.",
+                        Data.Save.SaveFolder.ModDataName(mod)));
+                }
+            }
+
             NoticeModChangesSince(save);
         }
         catch (Exception e)
@@ -741,6 +774,7 @@ sealed class GameMods(GameHost host)
         {
             mods.Navigation.Nav ??= () => host.Nav;
             if (host.Session is WorldSession local) local.World.NavShapes = mods.Navigation;
+            host.Characters.Motions.Clear();
             (_frame ??= new ModFrame(host)).Advance();
             mods.DeliverFrame(_frame);
         }
@@ -774,6 +808,12 @@ sealed class GameMods(GameHost host)
     /// The save's mod data into the systems of the world just loaded from it; between ticks, before the first.
     /// </summary>
     internal void RestoreModData(World world, Data.Save.SaveGame save) => Mods?.RestoreSaveData(world, save.ModData);
+
+    /// <summary>
+    /// The save's Lua mod data to the Lua mods, once the world loaded from it is the session's: their scripts outlive a world, so a load that
+    /// fails must not reach them. Between ticks, before the first.
+    /// </summary>
+    internal void RestoreLuaData(World world, Data.Save.SaveGame save) => Lua?.RestoreSaveData(world, save.ModData);
 
     /// <summary>
     /// The squads of the world just loaded that a code mod made autonomous or kept out of the faction size count, when that mod is not running now
@@ -872,7 +912,7 @@ sealed class GameMods(GameHost host)
             }
             if (!wasFaulted && action.Faulted)
             {
-                host.Interiors.ReleaseMod(action.Owner);
+                context.Frame?.ReleaseAll(action.Owner);
                 Mods?.DropGraphics(action.Owner);
             }
         }

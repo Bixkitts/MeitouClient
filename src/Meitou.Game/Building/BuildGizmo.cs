@@ -1,5 +1,6 @@
 using System.Numerics;
 using Meitou.Data.Gameplay.Construction;
+using Meitou.Data.Ui;
 using Meitou.Data.World;
 using Meitou.Game.Rendering.Objects;
 using Meitou.Simulation.Construction;
@@ -17,7 +18,7 @@ internal enum GizmoAxis
     None,
 
     /// <summary>
-    /// World +X axis (red).
+    /// Grid +X axis (red).
     /// </summary>
     X,
 
@@ -27,7 +28,7 @@ internal enum GizmoAxis
     Y,
 
     /// <summary>
-    /// World +Z axis (blue).
+    /// Grid +Z axis (blue).
     /// </summary>
     Z,
 
@@ -94,10 +95,21 @@ internal sealed class BuildGizmo(PlayerInterface player)
     public bool RotateMode { get; set; }
 
     /// <summary>
+    /// Whether the gizmo's translation arrows and rotation rings align to the selected object's own orientation (Local) instead of world/grid axes
+    /// (Global).
+    /// </summary>
+    public bool LocalAxis { get; set; }
+
+    /// <summary>
     /// Whether <paramref name="axis"/> is one of the rotation ring handles (<see cref="GizmoAxis.Yaw"/>, <see cref="GizmoAxis.Pitch"/>, or
     /// <see cref="GizmoAxis.Roll"/>).
     /// </summary>
     public static bool IsRotationAxis(GizmoAxis axis) => axis is GizmoAxis.Yaw or GizmoAxis.Pitch or GizmoAxis.Roll;
+
+    /// <summary>
+    /// Starting orientation frame for the active drag (frozen on press so the axes stay steady while dragging).
+    /// </summary>
+    Quaternion _dragFrame = Quaternion.Identity;
 
     /// <summary>
     /// Whether the user toggled precision mode on via the bottom-right button (Shift also activates precision while held; slows movement only).
@@ -105,9 +117,14 @@ internal sealed class BuildGizmo(PlayerInterface player)
     public bool PrecisionToggled { get; set; }
 
     /// <summary>
-    /// Whether the user toggled Grid Snap and the world building grid overlay on via the Actions plate option.
+    /// Grid Snap choice on the Actions plate.
     /// </summary>
-    public bool GridSnapToggled { get; set; }
+    public GridMode Grid { get; set; }
+
+    /// <summary>
+    /// Starting frame, independent of the floor currently under the moving preview.
+    /// </summary>
+    BuildGrid _dragGrid = BuildGrid.World;
 
     /// <summary>
     /// Index of the selected queued ghost in <see cref="BuildMode.BuildQueue"/>, or -1 when none is selected.
@@ -206,6 +223,43 @@ internal sealed class BuildGizmo(PlayerInterface player)
     readonly Dictionary<string, Vector3> _siteMoveOrigins = new(StringComparer.Ordinal);
 
     /// <summary>
+    /// Already-placed site ids whose Y axis was adjusted with the gizmo in this build session; sites not in this set keep their initial height
+    /// relative to the surface underneath during horizontal drags.
+    /// </summary>
+    readonly HashSet<string> _siteYAdjusted = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Initial height above the surface underneath recorded on each already-placed site's first gizmo drag in this build session.
+    /// </summary>
+    readonly Dictionary<string, float> _siteSurfaceOffsets = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Session-placed level building keys whose Y axis was adjusted with the gizmo in this build session.
+    /// </summary>
+    readonly HashSet<string> _levelYAdjusted = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Initial height above the surface underneath recorded on each session-placed level building's first gizmo drag in this build session.
+    /// </summary>
+    readonly Dictionary<string, float> _levelSurfaceOffsets = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Base height above the surface underneath kept during horizontal drags while the selected object has not had its Y adjusted this session.
+    /// </summary>
+    float _dragBaseSurfaceOffset;
+
+    /// <summary>
+    /// Screen-space hit rectangle of the hovered target's floating delete button from the last frame, kept so moving the cursor onto the button does
+    /// not drop <see cref="HoveredSiteId"/> / <see cref="HoveredLevelKey"/> and make the button flicker.
+    /// </summary>
+    internal UiRect? HoverDeleteRect { get; set; }
+
+    /// <summary>
+    /// True when the active keyboard nudge moved the target vertically.
+    /// </summary>
+    bool _nudgedY;
+
+    /// <summary>
     /// Initial intersection point on the horizontal plane when starting a center-dot <see cref="GizmoAxis.XZ"/> drag.
     /// </summary>
     Vector3 _dragStartPlaneHit;
@@ -230,6 +284,11 @@ internal sealed class BuildGizmo(PlayerInterface player)
     /// committing on key release.
     /// </summary>
     bool _nudging;
+
+    /// <summary>
+    /// Whether the player has already confirmed a deletion via the "Are you sure?" box during the current build mode session.
+    /// </summary>
+    bool _deleteConfirmed;
 
     /// <summary>
     /// Turn applied so far by the current rotation-ring drag, after Grid Snap (radians, for the live readout).
@@ -274,7 +333,7 @@ internal sealed class BuildGizmo(PlayerInterface player)
     /// <summary>
     /// Whether world grid snapping and the building grid overlay are enabled.
     /// </summary>
-    public bool IsGridSnap => GridSnapToggled;
+    public bool IsGridSnap => Grid != GridMode.Off;
 
     /// <summary>
     /// Active grid cell size in world units (10 units = 1 m) matched to camera distance from <paramref name="anchor"/> and
@@ -282,7 +341,7 @@ internal sealed class BuildGizmo(PlayerInterface player)
     /// </summary>
     public float GridStepFor(Vector3 anchor, bool precision)
     {
-        float dist = Vector3.Distance(player.Eye, anchor);
+        float dist = Vector3.Distance(player.Eye, Dragging ? _dragOriginPos : anchor);
         float baseStep = dist < 75f ? 1f : dist < 220f ? 5f : DefaultGridUnits;
         return precision ? baseStep * 0.1f : baseStep;
     }
@@ -300,14 +359,40 @@ internal sealed class BuildGizmo(PlayerInterface player)
     };
 
     /// <summary>
-    /// Snaps <paramref name="value"/> to the grid increment <paramref name="step"/>.
+    /// Reference for a cursor ghost on the picked floor.
     /// </summary>
-    public static float SnapAxis(float value, float step) => MathF.Round(value / step) * step;
+    public BuildGrid GridFor(GhostFloor? on) => Grid == GridMode.Local && on is not null ? on.Grid : BuildGrid.World;
 
     /// <summary>
-    /// Snaps <paramref name="position"/> horizontally (X and Z) onto the grid increment <paramref name="step"/>, preserving Y.
+    /// Resolve the saved parent for both queued and placed targets before the drag begins.
     /// </summary>
-    public static Vector3 SnapHorizontal(Vector3 position, float step) => new(SnapAxis(position.X, step), position.Y, SnapAxis(position.Z, step));
+    public BuildGrid TargetGrid(BuildMode build, string? parent, Vector3 position, int floor)
+    {
+        if (Dragging) return _dragGrid;
+        if (Grid != GridMode.Local || parent is null || parent == SelectedSiteId) return BuildGrid.World;
+
+        return GridFor(build.Services?.Placement.ParentFloor(parent, position, floor));
+    }
+
+    /// <summary>
+    /// Active orientation frame of the gizmo for a target rotated by <paramref name="rotation"/>: the frozen drag frame while dragging, the
+    /// object's own orientation when <see cref="LocalAxis"/> is enabled, else identity (world).
+    /// </summary>
+    public Quaternion ActiveFrame(Quaternion rotation)
+    {
+        if (Dragging) return _dragFrame;
+        if (!LocalAxis) return Quaternion.Identity;
+
+        return rotation.LengthSquared() > 1e-6f ? Quaternion.Normalize(rotation) : Quaternion.Identity;
+    }
+
+    /// <summary>
+    /// Unit X, Y and Z translation axes for a gizmo using <paramref name="grid"/> and <paramref name="frame"/>: the object's own rotated axes when
+    /// <see cref="LocalAxis"/> is enabled, else <paramref name="grid"/>'s horizontal axes with world +Y.
+    /// </summary>
+    public (Vector3 X, Vector3 Y, Vector3 Z) TranslationAxes(BuildGrid grid, Quaternion frame) => LocalAxis
+        ? (Vector3.Transform(Vector3.UnitX, frame), Vector3.Transform(Vector3.UnitY, frame), Vector3.Transform(Vector3.UnitZ, frame))
+        : (grid.X, Vector3.UnitY, grid.Z);
 
     /// <summary>
     /// Snaps an angle in radians to multiples of <paramref name="stepDegrees"/> degrees.
@@ -341,13 +426,20 @@ internal sealed class BuildGizmo(PlayerInterface player)
         SelectedLevelKey = null;
         HoveredSiteId = null;
         HoveredLevelKey = null;
+        HoverDeleteRect = null;
+        _deleteConfirmed = false;
         ActiveAxis = GizmoAxis.None;
         _nudging = false;
+        _nudgedY = false;
         HoveredAxis = GizmoAxis.None;
         DragDeltaUnits = 0f;
         DragDeltaVector = Vector3.Zero;
         MoveLimitReached = false;
         _siteMoveOrigins.Clear();
+        _siteYAdjusted.Clear();
+        _siteSurfaceOffsets.Clear();
+        _levelYAdjusted.Clear();
+        _levelSurfaceOffsets.Clear();
         DragFailure = PlacementFailure.None;
         DragRefusal = null;
         _dragFloor = null;
@@ -389,6 +481,7 @@ internal sealed class BuildGizmo(PlayerInterface player)
         SelectedQueuedIndex = -1;
         SelectedSiteId = null;
         SelectedLevelKey = null;
+        HoverDeleteRect = null;
         ActiveAxis = GizmoAxis.None;
         DragDeltaUnits = 0f;
     }
@@ -493,9 +586,18 @@ internal sealed class BuildGizmo(PlayerInterface player)
 
     /// <summary>
     /// The movable building, furniture piece or session level building under the cursor while it is over the world and nothing is dragged.
+    /// Keeps the current hovered target while the pointer sits over its floating delete button so the button does not flicker.
     /// </summary>
     void UpdateHover(BuildMode build, bool pointerOverUi)
     {
+        if (!Dragging && build.WallLine is null && HoverDeleteRect is { } deleteRect
+            && deleteRect.Contains(player.Mouse.X, player.Mouse.Y)
+            && (HoveredSiteId is { } keepSite && FindSite(keepSite) is not null
+                || HoveredLevelKey is { } keepLevel && FindLevelPlacement(keepLevel) is not null))
+        {
+            return;
+        }
+
         HoveredSiteId = null;
         HoveredLevelKey = null;
         if (pointerOverUi || Dragging || build.WallLine is not null || player.Ray(player.Mouse) is not { } hoverRay) return;
@@ -541,13 +643,18 @@ internal sealed class BuildGizmo(PlayerInterface player)
         if (axis == GizmoAxis.None || !HasSelection || player.Ray(mouse) is not { } ray) return false;
         if (TargetInfo(build) is not { } info) return false;
 
-        if (axis == GizmoAxis.XZ && !TryHitHorizontalPlane(ray, info.Position.Y, out _dragStartPlaneHit))
+        var startFrame = LocalAxis && info.Rotation.LengthSquared() > 1e-6f ? Quaternion.Normalize(info.Rotation) : Quaternion.Identity;
+        var planeNormal = LocalAxis ? Vector3.Transform(Vector3.UnitY, startFrame) : Vector3.UnitY;
+        if (axis == GizmoAxis.XZ && !TryHitPlane(ray, info.Position, planeNormal, out _dragStartPlaneHit))
             return false;
 
         if (SelectedSiteId is { } siteId) _siteMoveOrigins.TryAdd(siteId, info.Position);
 
+        _dragGrid = TargetGrid(build, info.Parent, info.Position, info.Floor);
+        _dragFrame = startFrame;
         ActiveAxis = axis;
         _dragOriginPos = info.Position;
+        _dragBaseSurfaceOffset = ResolveBaseSurfaceOffset(build, info.Data, info.Parent, info.Position);
         _dragOriginRot = info.Rotation;
         _dragOriginGhost = SelectedQueuedIndex >= 0 && SelectedQueuedIndex < build.BuildQueue.Count
             ? build.BuildQueue[SelectedQueuedIndex]
@@ -605,21 +712,23 @@ internal sealed class BuildGizmo(PlayerInterface player)
             return;
         }
 
-        CommitTransform(build, playSound: true);
+        bool movedVertically = MathF.Abs(DragPosition.Y - _dragOriginPos.Y) > 1e-3f
+            && (axis == GizmoAxis.Y || (LocalAxis && MathF.Abs(AxisVector(GizmoAxis.Y).Y) < 0.999f));
+        CommitTransform(build, playSound: true, yAdjusted: movedVertically);
     }
 
     /// <summary>
     /// Commits the accumulated <see cref="DragPosition"/> / <see cref="DragRotation"/> to the selected queued ghost, placed player building, or
     /// session-placed level building and records one Undo/Redo history entry.
     /// </summary>
-    void CommitTransform(BuildMode build, bool playSound)
+    void CommitTransform(BuildMode build, bool playSound, bool yAdjusted = false)
     {
         string? place = null;
-        if (SelectedQueuedIndex >= 0 && SelectedQueuedIndex < build.BuildQueue.Count) place = CommitQueued(build);
-        else if (SelectedSiteId is { } siteId && FindSite(siteId) is { } site) place = CommitSite(build, site);
+        if (SelectedQueuedIndex >= 0 && SelectedQueuedIndex < build.BuildQueue.Count) place = CommitQueued(build, yAdjusted);
+        else if (SelectedSiteId is { } siteId && FindSite(siteId) is { } site) place = CommitSite(build, site, yAdjusted);
         else if (SelectedLevelKey is { } levelKey && FindLevelPlacement(levelKey) is { } level
                 && player.LevelEditorPanel.Services?.Move is { } moveLevel)
-            place = CommitLevel(build, level, moveLevel);
+            place = CommitLevel(build, level, moveLevel, yAdjusted);
 
         if (playSound && place is not null) player.InterfaceSounds.Sound("Building_Place", "Building_Place", place);
         _dragOriginGhost = null;
@@ -631,9 +740,10 @@ internal sealed class BuildGizmo(PlayerInterface player)
     /// <summary>
     /// The selected queued ghost takes the dragged transform; returns the place sound's switch.
     /// </summary>
-    string CommitQueued(BuildMode build)
+    string CommitQueued(BuildMode build, bool yAdjusted)
     {
-        build.ReplaceQueuedTransform(SelectedQueuedIndex, DragPosition, DragRotation, _dragFloor, _dragHull);
+        build.ReplaceQueuedTransform(SelectedQueuedIndex, DragPosition, DragRotation, _dragFloor, _dragHull,
+            yAdjusted: yAdjusted ? true : null, surfaceOffset: _dragBaseSurfaceOffset);
         if (_dragOriginGhost is { } before && (DragPosition != _dragOriginPos || DragRotation != _dragOriginRot))
             build.RecordQueueMove(SelectedQueuedIndex, before, build.BuildQueue[SelectedQueuedIndex]);
 
@@ -644,8 +754,9 @@ internal sealed class BuildGizmo(PlayerInterface player)
     /// The selected placed player building or furniture piece is moved to the dragged transform (only furniture takes the floor under it); returns
     /// the place sound's switch.
     /// </summary>
-    string CommitSite(BuildMode build, BuildingSnapshot site)
+    string CommitSite(BuildMode build, BuildingSnapshot site, bool yAdjusted)
     {
+        if (yAdjusted) _siteYAdjusted.Add(site.Id);
         bool furniture = build.DataOf(site.Record) is { } data && IsFurnitureRecord(data, site.Parent);
         int floor = furniture ? _dragFloor?.Floor ?? site.Floor : site.Floor;
         string? parent = furniture ? _dragFloor?.Parent ?? site.Parent : site.Parent;
@@ -656,24 +767,42 @@ internal sealed class BuildGizmo(PlayerInterface player)
                 DragPosition, DragRotation, floor, parent, outside);
         }
 
-        player.Say(new MoveBuilding(site.Id, DragPosition, DragRotation, floor, parent, outside) { Tick = player.Session.CommandTick });
+        player.Say(MakeMoveCommand(site.Id, DragPosition, DragRotation, floor, parent, outside));
         return parent is null || outside ? "Outdoors" : "Indoors";
     }
+
+    /// <summary>
+    /// Builds the relocate command for a site: <see cref="DebugMoveBuilding"/> when the level editor is open for an admin (allowing town-owned,
+    /// other-faction and ruined sites and bypassing road-block checks), else <see cref="MoveBuilding"/>.
+    /// </summary>
+    internal Simulation.SimCommand MakeMoveCommand(string siteId, Vector3 position, Quaternion rotation, int floor, string? parent, bool outside) =>
+        player.LevelEditorPanel.LevelEditor && player.Session.MayCheat
+            ? new DebugMoveBuilding(siteId, position, rotation, floor, parent, outside) { Tick = player.Session.CommandTick }
+            : new MoveBuilding(siteId, position, rotation, floor, parent, outside) { Tick = player.Session.CommandTick };
 
     /// <summary>
     /// The selected session level building is moved to the dragged transform through the level editor's moves (its key changes when it crosses into
     /// another zone); returns the place sound's switch.
     /// </summary>
-    string CommitLevel(BuildMode build, BuildingPlacement level, Func<string, Vector3, Quaternion, string?> moveLevel)
+    string CommitLevel(BuildMode build, BuildingPlacement level, Func<string, Vector3, Quaternion, string?> moveLevel, bool yAdjusted)
     {
         var oldPos = WorldPositionOf(level);
+        string activeKey = level.Key;
         bool moved = DragPosition != oldPos || DragRotation != level.Rotation;
         if (moved && moveLevel(level.Key, DragPosition, DragRotation) is { } nextKey)
         {
+            if (nextKey != level.Key)
+            {
+                if (_levelYAdjusted.Remove(level.Key)) _levelYAdjusted.Add(nextKey);
+                if (_levelSurfaceOffsets.Remove(level.Key, out float offset)) _levelSurfaceOffsets[nextKey] = offset;
+            }
+
             SelectedLevelKey = nextKey;
+            activeKey = nextKey;
             build.RecordLevelMove(level.Key, nextKey, oldPos, level.Rotation, DragPosition, DragRotation);
         }
 
+        if (yAdjusted) _levelYAdjusted.Add(activeKey);
         return "Outdoors";
     }
 
@@ -694,13 +823,24 @@ internal sealed class BuildGizmo(PlayerInterface player)
         }
 
         Vector3 next;
+        var (axisX, axisY, axisZ) = TranslationAxes(_dragGrid, _dragFrame);
+        bool horizontalLocal = !LocalAxis || MathF.Abs(axisY.Y) >= 0.999f;
         if (ActiveAxis == GizmoAxis.XZ)
         {
-            if (!TryHitHorizontalPlane(ray, _dragOriginPos.Y, out var planeHit)) return;
-            var deltaVec = (planeHit - _dragStartPlaneHit) with { Y = 0f };
+            if (!TryHitPlane(ray, _dragOriginPos, axisY, out var planeHit)) return;
+
+            var deltaVec = planeHit - _dragStartPlaneHit;
+            if (horizontalLocal) deltaVec = deltaVec with { Y = 0f };
             if (precision) deltaVec *= PrecisionScale;
-            next = new Vector3(_dragOriginPos.X + deltaVec.X, _dragOriginPos.Y, _dragOriginPos.Z + deltaVec.Z);
-            if (gridSnap) next = SnapHorizontal(next, GridStepFor(_dragOriginPos, precision));
+            if (gridSnap && LocalAxis)
+            {
+                float step = GridStepFor(_dragOriginPos, precision);
+                float sx = BuildGrid.SnapAxis(Vector3.Dot(deltaVec, axisX), step);
+                float sz = BuildGrid.SnapAxis(Vector3.Dot(deltaVec, axisZ), step);
+                deltaVec = axisX * sx + axisZ * sz;
+            }
+
+            next = _dragOriginPos + deltaVec;
         }
         else
         {
@@ -708,35 +848,62 @@ internal sealed class BuildGizmo(PlayerInterface player)
             float param = ClosestParamOnAxis(_dragOriginPos, axisDir, ray.Origin, ray.Direction);
             float delta = param - _dragStartParam;
             if (precision) delta *= PrecisionScale;
+            if (gridSnap && LocalAxis) delta = BuildGrid.SnapAxis(delta, GridStepFor(_dragOriginPos, precision));
 
             next = _dragOriginPos + axisDir * delta;
-            if (gridSnap)
+        }
+
+        if (gridSnap && !LocalAxis) next = _dragGrid.Snap(next, GridStepFor(_dragOriginPos, precision), ActiveAxis);
+
+        // Clamp horizontal displacement before sampling SurfaceY so dragging uphill past maxXZ never adopts distant higher terrain at the clamped XZ.
+        if (player.BuildMovesLimited && !player.LevelEditorPanel.LevelBuild && !IsFurnitureRecord(info.Data, info.Parent)
+            && ActiveAxis is GizmoAxis.X or GizmoAxis.Z or GizmoAxis.XZ && MoveLimitOrigin(build) is { } limitAnchor)
+        {
+            float maxXZ = MathF.Max(2f, MathF.Max(info.BoundsSize.X, info.BoundsSize.Z) * 0.5f);
+            var horiz = new Vector2(next.X - limitAnchor.X, next.Z - limitAnchor.Z);
+            float hLen = horiz.Length();
+            if (hLen > maxXZ)
             {
-                float step = GridStepFor(_dragOriginPos, precision);
-                next = ActiveAxis switch
-                {
-                    GizmoAxis.X => next with { X = SnapAxis(next.X, step) },
-                    GizmoAxis.Y => next with { Y = SnapAxis(next.Y, step) },
-                    GizmoAxis.Z => next with { Z = SnapAxis(next.Z, step) },
-                    _ => next,
-                };
+                horiz *= maxXZ / hLen;
+                next = new Vector3(limitAnchor.X + horiz.X, next.Y, limitAnchor.Z + horiz.Y);
             }
         }
 
-        MoveLimitReached = false;
-        if (player.BuildMovesLimited && !player.LevelEditorPanel.LevelBuild
-            && MoveLimitOrigin(build) is { } originAnchor)
-        {
-            next = ClampToHalfBuildingSize(next, originAnchor, info.BoundsSize, out bool clamped);
-            MoveLimitReached = clamped;
-        }
+        if (!IsYAdjusted(build) && horizontalLocal && ActiveAxis is GizmoAxis.X or GizmoAxis.Z or GizmoAxis.XZ)
+            next = next with { Y = SurfaceY(build, info.Data, info.Parent, next) + _dragBaseSurfaceOffset };
+
+        next = ClampToMoveLimit(build, next, info.Data, info.Parent, info.BoundsSize, out bool clamped);
+        MoveLimitReached = clamped;
+        var joined = JoinSocket(build, info.Data, info.Parent, info.Floor, info.BoundsSize, precision, ref next);
 
         DragDeltaVector = next - _dragOriginPos;
         DragDeltaUnits = ActiveAxis == GizmoAxis.XZ
-            ? new Vector2(DragDeltaVector.X, DragDeltaVector.Z).Length()
+            ? MathF.Sqrt(MathF.Pow(Vector3.Dot(DragDeltaVector, axisX), 2f) + MathF.Pow(Vector3.Dot(DragDeltaVector, axisZ), 2f))
             : Vector3.Dot(DragDeltaVector, AxisVector(ActiveAxis));
         DragPosition = next;
-        JudgeDrag(build, info.Data, info.Parent, info.Floor);
+        JudgeDrag(build, info.Data, info.Parent, info.Floor, joined);
+    }
+
+    /// <summary>
+    /// A piece dragged across the ground joins a snap socket one of its own ends comes near (<see cref="SocketSnap"/>, engine extension), turning
+    /// with it, unless Precision is on or the joint lies past the move limit; returns the evaluated snap, updating <paramref name="next"/>.
+    /// </summary>
+    SocketSnap.SnapResult? JoinSocket(BuildMode build, BuildingBuildData data, string? parent, int floor, Vector3 boundsSize, bool precision,
+        ref Vector3 next)
+    {
+        if (ActiveAxis != GizmoAxis.XZ) return null;
+
+        DragRotation = _dragOriginRot;
+        if (precision) return null;
+        if (build.GizmoSocket(data, next, _dragOriginRot, parent, floor, SelectedSiteId, SelectedQueuedIndex) is not { } joint) return null;
+
+        var jointPos = joint.Query.Position;
+        ClampToMoveLimit(build, jointPos, data, parent, boundsSize, out bool past);
+        if (past) return null;
+
+        MoveLimitReached = false;
+        (next, DragRotation) = (jointPos, joint.Query.Rotation);
+        return joint;
     }
 
     /// <summary>
@@ -747,7 +914,7 @@ internal sealed class BuildGizmo(PlayerInterface player)
     void UpdateRotationDrag(GizmoAxis axis, (Vector3 Origin, Vector3 Direction) ray, Vector2 mouse, Vector3 boundsSize, bool precision,
         bool gridSnap)
     {
-        var (axisDir, basisU, basisV) = RotationBasis(axis);
+        var (axisDir, basisU, basisV) = RotationBasis(axis, _dragFrame);
         var pivot = HandleOrigin(_dragOriginPos, boundsSize);
         if (TryHitPlane(ray, pivot, axisDir, out var hit))
         {
@@ -781,14 +948,20 @@ internal sealed class BuildGizmo(PlayerInterface player)
 
     /// <summary>
     /// Rotation axis vector and orthonormal plane basis <c>(u, v)</c> for <see cref="GizmoAxis.Yaw"/>, <see cref="GizmoAxis.Pitch"/>, and
-    /// <see cref="GizmoAxis.Roll"/>.
+    /// <see cref="GizmoAxis.Roll"/>, rotated by <paramref name="frame"/> (identity for world axes, the object's rotation for Local).
     /// </summary>
-    internal static (Vector3 Axis, Vector3 BasisU, Vector3 BasisV) RotationBasis(GizmoAxis axis) => axis switch
+    internal static (Vector3 Axis, Vector3 BasisU, Vector3 BasisV) RotationBasis(GizmoAxis axis, Quaternion frame = default)
     {
-        GizmoAxis.Pitch => (Vector3.UnitX, Vector3.UnitZ, Vector3.UnitY),
-        GizmoAxis.Roll => (Vector3.UnitZ, Vector3.UnitY, Vector3.UnitX),
-        _ => (Vector3.UnitY, Vector3.UnitX, Vector3.UnitZ),
-    };
+        var (a, u, v) = axis switch
+        {
+            GizmoAxis.Pitch => (Vector3.UnitX, Vector3.UnitZ, Vector3.UnitY),
+            GizmoAxis.Roll => (Vector3.UnitZ, Vector3.UnitY, Vector3.UnitX),
+            _ => (Vector3.UnitY, Vector3.UnitX, Vector3.UnitZ),
+        };
+        if (frame == default || frame == Quaternion.Identity) return (a, u, v);
+
+        return (Vector3.Transform(a, frame), Vector3.Transform(u, frame), Vector3.Transform(v, frame));
+    }
 
     /// <summary>
     /// Intersects <paramref name="ray"/> with the plane through <paramref name="origin"/> with unit normal <paramref name="normal"/>.
@@ -808,11 +981,12 @@ internal sealed class BuildGizmo(PlayerInterface player)
     }
 
     /// <summary>
-    /// Judges the dragged transform (<see cref="DragPosition"/>, <see cref="DragRotation"/>) for placement and moves a queued ghost along with it.
+    /// Judges the dragged transform (<see cref="DragPosition"/>, <see cref="DragRotation"/>; at a snap socket's joint as <paramref name="joined"/>
+    /// has it) for placement and moves a queued ghost along with it.
     /// </summary>
-    void JudgeDrag(BuildMode build, BuildingBuildData data, string? parent, int floor)
+    void JudgeDrag(BuildMode build, BuildingBuildData data, string? parent, int floor, SocketSnap.SnapResult? joined = null)
     {
-        var check = build.JudgeGizmoPosition(data, DragPosition, DragRotation, parent, floor, SelectedSiteId, SelectedQueuedIndex);
+        var check = build.JudgeGizmoPosition(data, DragPosition, DragRotation, parent, floor, SelectedSiteId, SelectedQueuedIndex, joined);
         DragFailure = check.Failure;
         DragRefusal = check.Refusal;
         _dragFloor = check.Floor;
@@ -854,9 +1028,111 @@ internal sealed class BuildGizmo(PlayerInterface player)
     }
 
     /// <summary>
-    /// Clamps <paramref name="candidate"/> to at most half the building's horizontal and vertical size from <paramref name="anchor"/>.
+    /// Whether the currently selected gizmo target has already had its Y adjusted in the current build session.
     /// </summary>
-    static Vector3 ClampToHalfBuildingSize(Vector3 candidate, Vector3 anchor, Vector3 boundsSize, out bool clamped)
+    bool IsYAdjusted(BuildMode build)
+    {
+        if (SelectedSiteId is { } siteId) return _siteYAdjusted.Contains(siteId);
+        if (SelectedLevelKey is { } levelKey) return _levelYAdjusted.Contains(levelKey);
+        if (SelectedQueuedIndex >= 0 && SelectedQueuedIndex < build.BuildQueue.Count)
+            return build.BuildQueue[SelectedQueuedIndex].GizmoYAdjusted;
+
+        return false;
+    }
+
+    /// <summary>
+    /// Resolves and caches the initial height above the surface underneath for the currently selected gizmo target on its first drag in this build
+    /// session.
+    /// </summary>
+    float ResolveBaseSurfaceOffset(BuildMode build, BuildingBuildData data, string? parent, Vector3 position)
+    {
+        float currentOffset = position.Y - SurfaceY(build, data, parent, position);
+        if (SelectedSiteId is { } siteId)
+        {
+            _siteSurfaceOffsets.TryAdd(siteId, currentOffset);
+            return _siteSurfaceOffsets[siteId];
+        }
+
+        if (SelectedLevelKey is { } levelKey)
+        {
+            _levelSurfaceOffsets.TryAdd(levelKey, currentOffset);
+            return _levelSurfaceOffsets[levelKey];
+        }
+
+        if (SelectedQueuedIndex >= 0 && SelectedQueuedIndex < build.BuildQueue.Count)
+            return build.BuildQueue[SelectedQueuedIndex].GizmoSurfaceOffset ?? currentOffset;
+
+        return currentOffset;
+    }
+
+    /// <summary>
+    /// Height of the surface directly underneath <paramref name="candidate"/>: building floor / walkway / terrain for furniture, terrain for other
+    /// buildings.
+    /// </summary>
+    float SurfaceY(BuildMode build, BuildingBuildData data, string? parent, Vector3 candidate) =>
+        IsFurnitureRecord(data, parent)
+            ? FurnitureSurfaceY(build, data, candidate)
+            : player.Ground(candidate.X, candidate.Z);
+
+    /// <summary>
+    /// Clamps <paramref name="candidate"/> to the build move limit when active: furniture is clamped only on Y (half its height, at least 2 units)
+    /// relative to the surface underneath it; other buildings are clamped horizontally and vertically to half their size from their move-limit anchor.
+    /// </summary>
+    Vector3 ClampToMoveLimit(BuildMode build, Vector3 candidate, BuildingBuildData data, string? parent, Vector3 boundsSize, out bool clamped)
+    {
+        clamped = false;
+        if (!player.BuildMovesLimited || player.LevelEditorPanel.LevelBuild) return candidate;
+
+        if (IsFurnitureRecord(data, parent))
+            return ClampFurnitureY(candidate, FurnitureSurfaceY(build, data, candidate), boundsSize, out clamped);
+
+        return MoveLimitOrigin(build) is { } anchor
+            ? ClampToHalfBuildingSize(candidate, anchor, boundsSize, out clamped)
+            : candidate;
+    }
+
+    /// <summary>
+    /// Height of the surface directly underneath <paramref name="candidate"/> for furniture Y-limit clamping: the building floor under it (or its
+    /// ceiling for ceiling-mounted pieces), else a raised walkable surface outside rooms (such as a wall walkway), else the terrain.
+    /// </summary>
+    float FurnitureSurfaceY(BuildMode build, BuildingBuildData data, Vector3 candidate)
+    {
+        float ground = player.Ground(candidate.X, candidate.Z);
+        float baseY = ActiveAxis == GizmoAxis.Y ? MathF.Min(_dragOriginPos.Y, candidate.Y) : _dragOriginPos.Y;
+        float probeY = MathF.Max(baseY, ground) + (ActiveAxis == GizmoAxis.Y ? 2f : 4f);
+        var probe = new Vector3(candidate.X, probeY, candidate.Z);
+        float reach = MathF.Max(24f, probeY - ground + 4f);
+
+        if (build.Services?.Placement.FloorAlong(probe, -Vector3.UnitY, reach) is { } floorHit
+            && !string.Equals(floorHit.Floor.Parent, SelectedSiteId, StringComparison.Ordinal))
+        {
+            return data.CeilingPlacement && floorHit.Floor.Ceiling is { } ceiling ? ceiling : floorHit.Position.Y;
+        }
+
+        if (player.Picking.SurfaceMoveHit?.Invoke(probe, -Vector3.UnitY, reach) is { } walkway)
+            return walkway.Y;
+
+        return ground;
+    }
+
+    /// <summary>
+    /// Clamps only <paramref name="candidate"/>'s Y coordinate to at most half the furniture piece's height (at least 2 units) above or below
+    /// <paramref name="surfaceY"/>.
+    /// </summary>
+    static Vector3 ClampFurnitureY(Vector3 candidate, float surfaceY, Vector3 boundsSize, out bool clamped)
+    {
+        float maxY = MathF.Max(2f, boundsSize.Y * 0.5f);
+        float dy = candidate.Y - surfaceY;
+        float clampedY = Math.Clamp(dy, -maxY, maxY);
+        clamped = MathF.Abs(clampedY - dy) > 1e-4f;
+        return candidate with { Y = surfaceY + clampedY };
+    }
+
+    /// <summary>
+    /// Clamps <paramref name="candidate"/> horizontally to half the building's footprint from <paramref name="anchor"/>, and vertically relative to
+    /// the terrain at the clamped <c>(X, Z)</c> so downhill drags stay grounded and dragging downward along Y always reaches the ground.
+    /// </summary>
+    Vector3 ClampToHalfBuildingSize(Vector3 candidate, Vector3 anchor, Vector3 boundsSize, out bool clamped)
     {
         clamped = false;
         float maxXZ = MathF.Max(2f, MathF.Max(boundsSize.X, boundsSize.Z) * 0.5f);
@@ -870,11 +1146,15 @@ internal sealed class BuildGizmo(PlayerInterface player)
             clamped = true;
         }
 
-        float dy = candidate.Y - anchor.Y;
-        float clampedY = Math.Clamp(dy, -maxY, maxY);
-        if (MathF.Abs(clampedY - dy) > 1e-4f) clamped = true;
+        float clampedX = anchor.X + horiz.X, clampedZ = anchor.Z + horiz.Y;
+        float surfaceY = player.Ground(clampedX, clampedZ);
+        float anchorOffset = anchor.Y - player.Ground(anchor.X, anchor.Z);
+        float minY = surfaceY - maxY;
+        float maxYBound = surfaceY + MathF.Max(maxY, anchorOffset);
+        float clampedY = Math.Clamp(candidate.Y, minY, maxYBound);
+        if (MathF.Abs(clampedY - candidate.Y) > 1e-4f) clamped = true;
 
-        return new Vector3(anchor.X + horiz.X, anchor.Y + clampedY, anchor.Z + horiz.Y);
+        return new Vector3(clampedX, clampedY, clampedZ);
     }
 
     /// <summary>
@@ -902,11 +1182,13 @@ internal sealed class BuildGizmo(PlayerInterface player)
         if (TargetInfo(build) is not { } info) return;
         if (!_nudging) BeginNudge(build, info.Position, info.Rotation);
 
+        var frame = LocalAxis && DragRotation.LengthSquared() > 1e-6f ? Quaternion.Normalize(DragRotation) : Quaternion.Identity;
         var turn = Quaternion.Identity;
-        if (yaw != 0f) turn = Quaternion.CreateFromAxisAngle(Vector3.UnitY, yaw) * turn;
-        if (pitch != 0f) turn = Quaternion.CreateFromAxisAngle(Vector3.UnitX, pitch) * turn;
+        if (yaw != 0f) turn = Quaternion.CreateFromAxisAngle(Vector3.Transform(Vector3.UnitY, frame), yaw) * turn;
+        if (pitch != 0f) turn = Quaternion.CreateFromAxisAngle(Vector3.Transform(Vector3.UnitX, frame), pitch) * turn;
         if (turn != Quaternion.Identity) turn = Quaternion.Normalize(turn);
 
+        if (dy != 0f) _nudgedY = true;
         DragPosition = DragPosition with { Y = DragPosition.Y + dy };
         if (turn != Quaternion.Identity) DragRotation = Quaternion.Normalize(turn * DragRotation);
         JudgeDrag(build, info.Data, info.Parent, info.Floor);
@@ -918,6 +1200,7 @@ internal sealed class BuildGizmo(PlayerInterface player)
     void BeginNudge(BuildMode build, Vector3 position, Quaternion rotation)
     {
         _nudging = true;
+        _nudgedY = false;
         _dragOriginPos = position;
         _dragOriginRot = rotation;
         _dragOriginGhost = SelectedQueuedIndex >= 0 && SelectedQueuedIndex < build.BuildQueue.Count
@@ -939,6 +1222,8 @@ internal sealed class BuildGizmo(PlayerInterface player)
         if (!_nudging) return;
 
         _nudging = false;
+        bool yAdjusted = _nudgedY;
+        _nudgedY = false;
 
         bool valid = DragFailure == PlacementFailure.None || player.LevelEditorPanel.LevelBuild;
         if (!valid)
@@ -950,7 +1235,7 @@ internal sealed class BuildGizmo(PlayerInterface player)
             return;
         }
 
-        CommitTransform(build, playSound: false);
+        CommitTransform(build, playSound: false, yAdjusted: yAdjusted);
     }
 
     #endregion
@@ -983,11 +1268,53 @@ internal sealed class BuildGizmo(PlayerInterface player)
     /// <summary>
     /// Removes or dismantles an already-placed player building or furniture piece (triggered by its floating X button). In Level Editor mode the
     /// building is removed immediately via <see cref="Editor.LevelEditorServices.ClearPlayerBuilding"/>; in normal build mode furniture cancels or
-    /// dismantles through the simulation.
+    /// dismantles through the simulation. The first deletion in a build mode session asks for confirmation first.
     /// </summary>
     public void DeleteFurniture(BuildMode build, string siteId)
     {
-        if (FindSite(siteId) is not { LevelPlacement: null } site || site.Owner != player.Viewer.Faction) return;
+        bool adminEditor = player.LevelEditorPanel.LevelBuild && player.Session.MayCheat;
+        if (FindSite(siteId) is not { LevelPlacement: null } site || (!adminEditor && site.Owner != player.Viewer.Faction)) return;
+        if (player.LevelEditorPanel.LevelBuild && player.LevelEditorPanel.Services?.ClearPlayerBuilding is null) return;
+
+        ConfirmFirstDelete(() => PerformDeleteFurniture(siteId));
+    }
+
+    /// <summary>
+    /// Removes a session-placed level-editor building (triggered by its floating X button in Level Editor Buildings mode). The first deletion in a
+    /// build mode session asks for confirmation first.
+    /// </summary>
+    public void DeleteLevelBuilding(string key)
+    {
+        if (player.LevelEditorPanel.Services?.Clear is null || FindLevelPlacement(key) is null) return;
+
+        ConfirmFirstDelete(() => PerformDeleteLevelBuilding(key));
+    }
+
+    /// <summary>
+    /// Runs <paramref name="delete"/> immediately once a deletion has been confirmed in this build mode session, or asks "Are you sure?" first.
+    /// </summary>
+    void ConfirmFirstDelete(Action delete)
+    {
+        if (_deleteConfirmed)
+        {
+            delete();
+            return;
+        }
+
+        player.Confirm("Delete", "Are you sure?", () =>
+        {
+            _deleteConfirmed = true;
+            delete();
+        });
+    }
+
+    /// <summary>
+    /// Removes or dismantles a validated already-placed player building or furniture piece.
+    /// </summary>
+    void PerformDeleteFurniture(string siteId)
+    {
+        bool adminEditor = player.LevelEditorPanel.LevelBuild && player.Session.MayCheat;
+        if (FindSite(siteId) is not { LevelPlacement: null } site || (!adminEditor && site.Owner != player.Viewer.Faction)) return;
 
         if (player.LevelEditorPanel.LevelBuild && player.LevelEditorPanel.Services?.ClearPlayerBuilding is { } clearPlayer)
         {
@@ -1014,9 +1341,9 @@ internal sealed class BuildGizmo(PlayerInterface player)
     }
 
     /// <summary>
-    /// Removes a session-placed level-editor building (triggered by its floating X button in Level Editor Buildings mode).
+    /// Removes a validated session-placed level-editor building.
     /// </summary>
-    public void DeleteLevelBuilding(string key)
+    void PerformDeleteLevelBuilding(string key)
     {
         if (player.LevelEditorPanel.Services?.Clear(key) != true) return;
         if (SelectedLevelKey == key)
@@ -1031,25 +1358,61 @@ internal sealed class BuildGizmo(PlayerInterface player)
 
     /// <summary>
     /// Adds a live ghost preview for an already-placed building, furniture piece, or session-placed level building while it is being dragged with
-    /// the gizmo.
+    /// the gizmo (preserving ruined state, interiors, layout furniture and rigidly carried child sites).
     /// </summary>
     public void AppendDragGhost(BuildMode build, List<WorldObjectRenderer.GhostDraw> draws)
     {
-        if (!Previewing || build.Services is not { } host || SelectedRecord() is not { } recordId) return;
+        if (!Previewing || build.Services is not { } host) return;
 
         var state = DragFailure == PlacementFailure.None || player.LevelEditorPanel.LevelBuild
             ? WorldObjectRenderer.GhostState.Valid
             : WorldObjectRenderer.GhostState.Invalid;
-        draws.Add(new(host.Parts(recordId), BuildMode.World(DragPosition, DragRotation), state));
+        if (SelectedSiteId is { } siteId && FindSite(siteId) is { } site)
+        {
+            AppendSiteGhost(host, site, DragPosition, DragRotation, state, draws);
+            return;
+        }
+
+        if (SelectedLevelKey is { } levelKey && FindLevelPlacement(levelKey) is { } level)
+        {
+            var parts = player.LevelEditorPanel.Services?.PreviewBuilding?.Invoke(level.Key, DragPosition)
+                ?? host.PreviewPartsAt(level.BuildingId, DragPosition);
+            draws.Add(new(parts, BuildMode.World(DragPosition, DragRotation), state));
+        }
     }
 
     /// <summary>
-    /// The building record of the selected placed site or session level building (null: a queued ghost or nothing, which draw their own ghost).
+    /// Appends ghost draws for non-level <paramref name="site"/> (with its interior or ruined state) and any child sites parented inside it,
+    /// transformed rigidly to <paramref name="position"/> and <paramref name="rotation"/>.
     /// </summary>
-    string? SelectedRecord()
+    internal void AppendSiteGhost(BuildServices host, BuildingSnapshot site, Vector3 position, Quaternion rotation,
+        WorldObjectRenderer.GhostState state, List<WorldObjectRenderer.GhostDraw> draws)
     {
-        if (SelectedSiteId is { } siteId && FindSite(siteId) is { } site) return site.Record;
-        return SelectedLevelKey is { } levelKey && FindLevelPlacement(levelKey) is { } level ? level.BuildingId : null;
+        draws.Add(new(host.PreviewPartsAt(site.Record, position, site.Destroyed), BuildMode.World(position, rotation), state));
+
+        var oldRot = site.Rotation.LengthSquared() > 1e-6f ? Quaternion.Normalize(site.Rotation) : Quaternion.Identity;
+        var nextRot = rotation.LengthSquared() > 1e-6f ? Quaternion.Normalize(rotation) : Quaternion.Identity;
+        var deltaRot = Quaternion.Normalize(nextRot * Quaternion.Inverse(oldRot));
+        var visited = new HashSet<string>(StringComparer.Ordinal) { site.Id };
+        var frontier = new Queue<string>();
+        frontier.Enqueue(site.Id);
+        var all = player.Session.CurrentSnapshot.Buildings;
+        while (frontier.Count > 0)
+        {
+            string parentId = frontier.Dequeue();
+            foreach (var child in all)
+            {
+                if (child.LevelPlacement is not null || child.Hibernated || child.Stowed || child.Carrier is not null) continue;
+                if (!string.Equals(child.Parent, parentId, StringComparison.Ordinal) || !visited.Add(child.Id)) continue;
+
+                var childPos = position + Vector3.Transform(child.Position - site.Position, deltaRot);
+                var childRot = child.Rotation.LengthSquared() > 1e-6f
+                    ? Quaternion.Normalize(deltaRot * Quaternion.Normalize(child.Rotation))
+                    : deltaRot;
+                draws.Add(new(host.PreviewPartsAt(child.Record, childPos, child.Destroyed), BuildMode.World(childPos, childRot), state));
+                frontier.Enqueue(child.Id);
+            }
+        }
     }
 
     /// <summary>
@@ -1148,13 +1511,23 @@ internal sealed class BuildGizmo(PlayerInterface player)
     }
 
     /// <summary>
+    /// Whether <paramref name="site"/> is a movable non-level site (not a level ruin, stowed, or carried; non-admins are limited to their own intact
+    /// faction sites, while level-editor admins may also move town-owned, other-faction and ruined sites). Shared by
+    /// <see cref="IsMovableFurniture"/> and <see cref="Editor.LevelTransformWindow"/>.
+    /// </summary>
+    internal static bool CanRelocateSite(BuildingSnapshot site, int viewerFaction, bool admin = false) =>
+        site.LevelPlacement is null && !site.Hibernated && !site.Stowed && site.Carrier is null
+        && (admin || (!site.Destroyed && site.Owner == viewerFaction));
+
+    /// <summary>
     /// Whether <paramref name="site"/> can be selected and moved with the gizmo: in normal build mode, only already-placed player furniture; in
-    /// Level Editor Buildings mode, any already-placed player building (houses, towers, walls, gates, half-built sites, or furniture).
+    /// Level Editor Buildings mode, any already-placed player building (houses, towers, walls, gates, half-built sites, or furniture), plus
+    /// town-owned, other-faction and ruined sites for admins.
     /// </summary>
     public bool IsMovableFurniture(BuildMode build, BuildingSnapshot site)
     {
-        if (site.LevelPlacement is not null || site.Destroyed || site.Stowed || site.Carrier is not null) return false;
-        if (site.Owner != player.Viewer.Faction) return false;
+        bool adminEditor = player.LevelEditorPanel.LevelBuild && player.Session.MayCheat;
+        if (!CanRelocateSite(site, player.Viewer.Faction, adminEditor)) return false;
         if (build.DataOf(site.Record) is not { } data) return false;
         return player.LevelEditorPanel.LevelBuild || IsFurnitureRecord(data, site.Parent);
     }
@@ -1194,15 +1567,19 @@ internal sealed class BuildGizmo(PlayerInterface player)
     #region Math Helpers
 
     /// <summary>
-    /// Unit direction vector for <paramref name="axis"/>.
+    /// Unit direction vector for <paramref name="axis"/> in the active drag's coordinate frame.
     /// </summary>
-    public static Vector3 AxisVector(GizmoAxis axis) => axis switch
+    Vector3 AxisVector(GizmoAxis axis)
     {
-        GizmoAxis.X => Vector3.UnitX,
-        GizmoAxis.Y => Vector3.UnitY,
-        GizmoAxis.Z => Vector3.UnitZ,
-        _ => Vector3.Zero,
-    };
+        var (x, y, z) = TranslationAxes(_dragGrid, _dragFrame);
+        return axis switch
+        {
+            GizmoAxis.X => x,
+            GizmoAxis.Y => y,
+            GizmoAxis.Z => z,
+            _ => Vector3.Zero,
+        };
+    }
 
     /// <summary>
     /// Parameter <c>t</c> along the world axis line <c>origin + axis * t</c> closest to the camera ray <c>(rayOrigin, rayDir)</c>.

@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Numerics;
 using Meitou.Data;
+using Meitou.Data.Audio;
 using Meitou.Data.Characters;
 using Meitou.Data.Fcs;
 using Meitou.Data.World;
@@ -94,7 +95,14 @@ public sealed class CharacterSoundProfile
 /// its clip it is (0..1) and its weight. <paramref name="Weapons"/> is the <c>Weapons</c> value an unarmed technique sets when it starts
 /// (<c>HtH_Punch</c> or <c>HtH_Kick</c>).
 /// </summary>
-public readonly record struct SoundLayer(int Definition, AnimationSoundEvent[]? Events, float Fraction, float Weight, string? Weapons = null);
+public readonly record struct SoundLayer(int Definition, AnimationSoundEvent[]? Events, float Fraction, float Weight, string? Weapons = null)
+{
+    /// <summary>
+    /// Whether this layer carries machine work events (a miner's or operator's clip), whose mining sounds scale with
+    /// <see cref="CharacterSounds.MachineGain"/>.
+    /// </summary>
+    internal bool Work { get; init; }
+}
 
 /// <summary>
 /// A job a character does with a sound that lasts (<b>Verified</b>, the task methods of the exe: start in slot 1, stop in slot 3).
@@ -157,6 +165,11 @@ public sealed class CharacterSounds
     /// The height under which a walker is in water (<c>FUN_14065df80</c>: 100).
     /// </summary>
     public const float WaterHeight = 100;
+
+    /// <summary>
+    /// The speed parameter sent for every moving character.
+    /// </summary>
+    static readonly uint MovementSpeed = WwiseHash.Id("Movement_Speed");
 
     /// <summary>
     /// Meitou's puddles (the wet world, <c>GroundSplashes.InPuddle</c>): a character standing in one walks on the Water surface. Null: none.
@@ -295,6 +308,10 @@ public sealed class CharacterSounds
         /// The frame the animation was last handed in; a cursor not handed this frame has stopped.
         /// </summary>
         public int Frame;
+        /// <summary>
+        /// Whether this cursor's layer carries machine work events (<see cref="SoundLayer.Work"/>).
+        /// </summary>
+        public bool Work;
     }
 
     /// <summary>
@@ -341,6 +358,26 @@ public sealed class CharacterSounds
     /// The next character's game object id.
     /// </summary>
     ulong _nextObject = CharacterObjectBase;
+
+    /// <summary>
+    /// The gain on miners' sounds (<see cref="MachineGain"/>).
+    /// </summary>
+    float _machineGain = 1;
+
+    /// <summary>
+    /// The gain on miners' pickaxe swings and ore, stone or copper impacts fired from a working layer (<see cref="AudioSettings.Machine"/>;
+    /// docs/audio.md "Machine sounds (Meitou)"), applied per play so the character's footsteps, voices and combat sounds keep their level.
+    /// </summary>
+    internal float MachineGain
+    {
+        get => _machineGain;
+        set => _machineGain = float.IsFinite(value) ? Math.Max(0, value) : 1;
+    }
+
+    /// <summary>
+    /// Whether the game is paused: the animals make no idle call (<see cref="PassiveVoice"/>).
+    /// </summary>
+    internal bool Paused { get; set; }
 
     /// <summary>
     /// Events posted since the start, for the statistics: footsteps, other animation events, impacts, voices.
@@ -476,7 +513,7 @@ public sealed class CharacterSounds
         if (d2 < SpeedLimit && MathF.Abs(speed - e.Speed) > 0.01f)
         {
             e.Speed = speed;
-            _player.SetParameter("Movement_Speed", speed, e.Object);
+            _player.SetParameter(MovementSpeed, speed, e.Object);
         }
         if (speed > 0) UpdateSurface(e, position, d2);
         if (e.Profile.Ambient is { } ambient) UpdateAmbient(e, ambient, d2);
@@ -590,7 +627,9 @@ public sealed class CharacterSounds
                 cursor.State.Rebase(events);
             }
             cursor.Frame = _frame;
-            cursor.State.Update(events, Math.Clamp(layer.Fraction, 0, 1), i == dominant, ev => Fire(e, ev, d2));
+            cursor.Work = layer.Work;
+            cursor.State.Update(events, Math.Clamp(layer.Fraction, 0, 1), i == dominant, (Sounds: this, Entry: e, Distance2: d2, cursor.Work),
+                static (s, ev) => s.Sounds.Fire(s.Entry, ev, s.Distance2, s.Work));
         }
         // An animation that is gone: its events' stop events (the destructor, FUN_1400647e0).
         for (int k = e.Cursors.Count - 1; k >= 0; k--)
@@ -622,8 +661,9 @@ public sealed class CharacterSounds
 
     /// <summary>
     /// <c>AnimationSFXEvent::vfunc_1</c> (<c>1400649c0</c>): the override switch, or the armour for a footstep, then the event within its distance.
+    /// Miners' pickaxe swings and ore, stone or copper impacts on a working clip scale with <see cref="MachineGain"/> (issue #3263).
     /// </summary>
-    void Fire(Entry e, AnimationSoundEvent ev, float d2)
+    void Fire(Entry e, AnimationSoundEvent ev, float d2, bool work)
     {
         float limit = EventLimit;
         if (ev.OverrideState.Length == 0)
@@ -636,7 +676,12 @@ public sealed class CharacterSounds
         }
         else _player.SetSwitch(ev.OverrideState, ev.OverrideValue, e.Object);
         if (d2 >= limit) return;
-        _player.Post(ev.Event, e.Object);
+
+        float gain = work && IsMiningSound(ev) ? _machineGain : 1;
+        if (gain <= 0) return;
+
+        if (gain == 1) _player.Post(ev.Event, e.Object);
+        else _player.PostWithGain(ev.Event, e.Object, gain);
         if (ev.Footstep)
             Footsteps++;
         else
@@ -644,14 +689,23 @@ public sealed class CharacterSounds
     }
 
     /// <summary>
+    /// Whether an animation event fired from a working layer is a miner's sound: the ore, stone or copper impact or the pickaxe swing
+    /// (docs/audio.md "Machine sounds (Meitou)", Machine volume).
+    /// </summary>
+    static bool IsMiningSound(AnimationSoundEvent ev) =>
+        (ev.Event == "Impact" && ev.OverrideState == "Impacts" && ev.OverrideValue is "Ore" or "Stone" or "Copper")
+        || (ev.Event == "Attack" && ev.OverrideState == "Weapons" && ev.OverrideValue == "Work_Pick");
+
+    /// <summary>
     /// An animal's idle call (<c>CharacterAnimal::vfunc_29</c>): <c>VO_Creature_Passive</c> every 20 to 60 seconds, the first up to 100 s after it
     /// appears. Not while <paramref name="down"/> (slot 6, the timer stays due); in combat mode (<c>isInCombatMode</c>) the call is skipped and the
-    /// timer still reschedules (Verified <c>FUN_1405cdf00</c>).
+    /// timer still reschedules (Verified <c>FUN_1405cdf00</c>). None while <see cref="Paused"/>: the character loop that makes the call
+    /// (<c>FUN_140786e30</c>) runs on unpaused frames only, and the timer runs on in real time, so a call that came due plays on resuming.
     /// </summary>
     void PassiveVoice(Entry e, float d2, bool down, bool combat)
     {
         double now = _clock.Elapsed.TotalSeconds;
-        if (now < e.NextPassive || down) return;
+        if (Paused || now < e.NextPassive || down) return;
         if (!combat && d2 < EventLimit)
         {
             _player.Post("VO_Creature_Passive", e.Object);

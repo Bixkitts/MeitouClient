@@ -1,3 +1,4 @@
+using Meitou.Data.Gameplay;
 using Meitou.Simulation.Bodies;
 
 namespace Meitou.Simulation.Session;
@@ -15,14 +16,35 @@ public sealed record WorldRules
     public bool ForceCameraLeash { get; init; }
 
     /// <summary>
+    /// Allow admins to use the pause shortcut (<see cref="ServerScaling.AdminPauseKey"/>).
+    /// </summary>
+    public bool AdminPauseKey { get; init; } = true;
+
+    /// <summary>
     /// The build gizmo moves a building at most half its size whatever the client's setting (<see cref="ServerScaling.LimitBuildingMoves"/>).
     /// </summary>
     public bool LimitBuildingMoves { get; init; }
 
     /// <summary>
+    /// Exterior buildings may not be placed or moved within <see cref="Data.Gameplay.Construction.PlacementRules.RoadBlockMargin"/> beyond any road's
+    /// half-width (<see cref="ServerScaling.NoRoadBuilding"/>).
+    /// </summary>
+    public bool NoRoadBuilding { get; init; }
+
+    /// <summary>
     /// Equipment slot visibility toggles only hide gear for the owning faction's own view (<see cref="ServerScaling.LocalHiddenSlots"/>).
     /// </summary>
     public bool LocalHiddenSlots { get; init; }
+
+    /// <summary>
+    /// Whether other factions see hidden gear in PvP (<see cref="World.PvpHiddenSlots"/>).
+    /// </summary>
+    public bool PvpHiddenSlots { get; init; }
+
+    /// <summary>
+    /// How player faction gear marked <c>dont colorise</c> handles dyes on this server (<see cref="ServerScaling.DyeAllGear"/>).
+    /// </summary>
+    public GearDyeMode DyeAllGear { get; init; }
 
     /// <summary>
     /// The server sends no feedback saves (<see cref="ServerScaling.NoFeedbackSaves"/>).
@@ -38,6 +60,11 @@ public sealed record WorldRules
     /// How far proximity voice chat carries in world units (<see cref="ServerScaling.VoiceRadius"/>); 0 when voice chat is off.
     /// </summary>
     public float VoiceRadius { get; init; }
+
+    /// <summary>
+    /// Local text chat radius in world units, independent of voice settings.
+    /// </summary>
+    public float ChatLocalRadius { get; init; } = Data.World.KenshiCamera.LeashRadius;
 
     /// <summary>
     /// <see cref="Player.PlayerRoster.MutualWar"/>.
@@ -140,6 +167,11 @@ public sealed record WorldRules
     public bool SleepersStayFix { get; init; }
 
     /// <summary>
+    /// <see cref="World.RepairBedsFix"/>.
+    /// </summary>
+    public bool RepairBedsFix { get; init; }
+
+    /// <summary>
     /// <see cref="World.ResearchOrderFix"/>.
     /// </summary>
     public bool ResearchOrderFix { get; init; }
@@ -205,6 +237,11 @@ public sealed record WorldRules
     public bool StockBuildings { get; init; }
 
     /// <summary>
+    /// <see cref="World.KeepGroupSpeedInCombat"/>.
+    /// </summary>
+    public bool KeepGroupSpeedInCombat { get; init; }
+
+    /// <summary>
     /// <see cref="World.TakeIntoBackpack"/>.
     /// </summary>
     public bool TakeIntoBackpack { get; init; }
@@ -215,9 +252,19 @@ public sealed record WorldRules
     public bool DropFromLoot { get; init; }
 
     /// <summary>
+    /// <see cref="World.RotateItems"/>.
+    /// </summary>
+    public bool RotateItems { get; init; }
+
+    /// <summary>
     /// <see cref="World.Luckyren"/>.
     /// </summary>
     public bool Luckyren { get; init; }
+
+    /// <summary>
+    /// Seasonal switches and rider, shared by all viewers.
+    /// </summary>
+    public ChristmasState Christmas { get; init; } = new();
 
     /// <summary>
     /// <see cref="World.StorageLevelsApply"/>.
@@ -240,6 +287,32 @@ public sealed record WorldRules
     public bool Landlords { get; init; }
 
     /// <summary>
+    /// Daily upkeep as a percentage of the assessed value of houses in NPC towns.
+    /// </summary>
+    public float TownPropertyUpkeepPercent { get; init; }
+
+    /// <summary>
+    /// Active daily fees by outpost tier, null when disabled.
+    /// </summary>
+    public OutpostPrices? OutpostUpkeep { get; init; }
+
+    /// <summary>
+    /// Share of the current city price paid for a voluntary house return, in percent.
+    /// </summary>
+    public float TownHouseBuybackPercent { get; init; }
+
+    /// <summary>
+    /// Which multiplier Plots shows for the clan's outposts. Null outside a Clans server.
+    /// </summary>
+    public RaidScaling? RaidScaling { get; init; }
+
+    /// <summary>
+    /// How long after a fight a character stays in the world without its player, in game seconds (<see cref="ServerScaling.LogoutSeconds"/>); 0 when
+    /// not on a server.
+    /// </summary>
+    public float LogoutSeconds { get; init; }
+
+    /// <summary>
     /// Server character cap per human player in a faction in Clans mode (<see cref="ServerScaling.CharactersPerPlayer"/>); 0 when not on a server.
     /// </summary>
     public int CharactersPerPlayer { get; init; }
@@ -250,12 +323,12 @@ public sealed record WorldRules
     public int CoopMaxFactionSize { get; init; }
 
     /// <summary>
-    /// Server squad member limit in Co-op mode (<see cref="ServerScaling.CoopMaxSquadSize"/>); 0 when not on a server.
+    /// Server squad member limit in both Clans and Co-op modes (<see cref="ServerScaling.CoopMaxSquadSize"/>); 0 when not on a server.
     /// </summary>
     public int CoopMaxSquadSize { get; init; }
 
     /// <summary>
-    /// Server squad count limit in Co-op mode (<see cref="ServerScaling.CoopMaxSquads"/>); 0 when not on a server.
+    /// Server squad count limit in both Clans and Co-op modes (<see cref="ServerScaling.CoopMaxSquads"/>); 0 when not on a server.
     /// </summary>
     public int CoopMaxSquads { get; init; }
 
@@ -271,9 +344,13 @@ public sealed record WorldRules
     internal static WorldRules Of(World world, BodyOptions? body) => new()
     {
         Seed = world.Seed,
-        ForceCameraLeash = world.Settings.Server?.ForceCameraLeash == true,
+        ForceCameraLeash = world.Settings.Server?.ForceCameraLeashFor(world.Players.Mode) == true,
+        AdminPauseKey = world.Settings.Server?.AdminPauseKey != false,
         LimitBuildingMoves = world.Settings.Server?.LimitBuildingMoves == true,
+        NoRoadBuilding = world.Settings.Server?.NoRoadBuilding == true,
         LocalHiddenSlots = world.LocalHiddenSlots,
+        PvpHiddenSlots = world.PvpHiddenSlots,
+        DyeAllGear = world.ServerDyeAllGear ?? GearDyeMode.Off,
         NoFeedbackSaves = world.Settings.Server?.NoFeedbackSaves == true,
         VoiceChat = world.Settings.Server?.VoiceChat == true,
         VoiceRadius = world.Settings.Server is { VoiceChat: true } srv ? srv.VoiceRadius : 0,
@@ -295,6 +372,7 @@ public sealed record WorldRules
         CoveredUpgradeFix = world.CoveredUpgradeFix,
         FreedSlaveFix = world.FreedSlaveFix,
         SleepersStayFix = world.SleepersStayFix,
+        RepairBedsFix = world.RepairBedsFix,
         ResearchOrderFix = world.ResearchOrderFix,
         AnimalStayCloseFix = world.AnimalStayCloseFix,
         AnimalBedFix = world.AnimalBedFix,
@@ -308,13 +386,22 @@ public sealed record WorldRules
         CarryUnstoredOutput = world.CarryUnstoredOutput,
         CopperDrills = world.CopperDrills,
         StockBuildings = world.StockBuildings,
+        KeepGroupSpeedInCombat = world.KeepGroupSpeedInCombat,
         TakeIntoBackpack = world.TakeIntoBackpack,
         DropFromLoot = world.DropFromLoot,
+        RotateItems = world.RotateItems,
         Luckyren = world.Luckyren,
+        ChatLocalRadius = world.Settings.ChatLocalRadius,
+        Christmas = world.Christmas,
         StorageLevelsApply = world.StorageLevelsApply,
         LearnInPlace = world.LearnInPlace,
         GroundItemLimit = world.GroundItems.Limit,
         Landlords = world.Landlords,
+        TownPropertyUpkeepPercent = world.Settings.Server?.TownPropertyUpkeepFor(world.Players.Mode) ?? 0,
+        OutpostUpkeep = OutpostPrices.For(world),
+        TownHouseBuybackPercent = world.Settings.Server?.TownHouseBuybackFor(world.Players.Mode) ?? 0,
+        RaidScaling = Population.RaidStrength.Rule(world),
+        LogoutSeconds = world.Settings.Server?.LogoutSeconds ?? 0,
         CharactersPerPlayer = world.Settings.Server?.CharactersPerPlayer ?? 0,
         CoopMaxFactionSize = world.Settings.Server?.CoopMaxFactionSize ?? 0,
         CoopMaxSquadSize = world.Settings.Server?.CoopMaxSquadSize ?? 0,

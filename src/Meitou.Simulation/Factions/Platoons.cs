@@ -84,7 +84,12 @@ public sealed class Platoon
     /// <summary>
     /// The purse while the squad is not loaded (<see cref="Squad.Money"/> while it is; save key <c>money</c>).
     /// </summary>
-    public long Money { get; set; }
+    public long Money { get => Purse.Money; set => Purse = Purse with { Money = value }; }
+
+    /// <summary>
+    /// The unloaded balance and its shopping day, transferred together to the active squad.
+    /// </summary>
+    internal SquadPurse Purse { get; set; }
     /// <summary>
     /// Where it is in its life: a stand-in, being made, or loaded (<see cref="PlatoonState"/>).
     /// </summary>
@@ -139,6 +144,11 @@ public sealed class Platoon
     /// </summary>
     public Saving.CurrentTownSave? SavedTown { get; set; }
     /// <summary>
+    /// The stay in a town a platoon that is not a town's own left the world with, until the AI gives its next squad a blackboard and applies it, or
+    /// its stand-in walks out of that town (then null); hashed while held.
+    /// </summary>
+    internal Ai.TownStay? Stay { get; set; }
+    /// <summary>
     /// A squad the population made, kept as its characters while it is not in the world (null: none): a town's squad since its town unloaded, or (the
     /// Meitou <see cref="PopulationSystem.KeepRoamers"/> switch) a roaming one since it first left. Made of them again, never rolled anew. Set with
     /// <see cref="Saved"/> on a save's never-made platoon once made (<see cref="Unmade"/>): this holds its squad, the save's record is written with
@@ -147,9 +157,15 @@ public sealed class Platoon
     public StoredSquad? Stored { get; set; }
     /// <summary>
     /// A platoon of its town's own (residents, bar squads, slaves; saved or stored): it never travels, its squad is run by the AI like the town's,
-    /// and it is not in the roaming pool.
+    /// and it is not in the roaming pool. Not one that moved out of its house (<see cref="MovedOut"/>).
     /// </summary>
-    public bool Pinned => Saved?.Pinned == true || Stored?.Pinned == true;
+    public bool Pinned => !MovedOut && (Saved?.Pinned == true || Stored?.Pinned == true);
+    /// <summary>
+    /// The player bought its house and it has no other (<see cref="Squad.MovedOut"/>). The purchase makes it not persistent (<c>FUN_1407ad6c0</c>,
+    /// <b>Verified</b>), so it no longer comes and goes with its town: it leaves the world for good once it is outside the loaded zones. Saved as
+    /// <c>persistent</c> false with a null <c>homebuilding</c>.
+    /// </summary>
+    public bool MovedOut { get; set; }
     /// <summary>
     /// A save's wild platoon (a nest's or a homeless one, <see cref="Origin"/> -1): it never travels and counts against its wild site, not a town's
     /// pool.
@@ -182,6 +198,20 @@ public sealed class Platoon
     /// the campaign off screen toward <see cref="CampaignGoal"/>, out of the roaming pools; loaded, its members act out its phase package's goals.
     /// </summary>
     public CampaignInstance? Campaign { get; set; }
+    /// <summary>
+    /// The human faction whose world states its squad was planned with, when it was made for a campaign against that faction; -1 for any other
+    /// platoon, one a campaign drafted too, whose squad is made by the shared states. Saved with the campaign's platoons
+    /// (<see cref="Saving.WarSave"/>).
+    /// </summary>
+    public int PlannedAgainst { get; set; } = -1;
+    /// <summary>
+    /// Created to fill a server raid's ranks, eligible for retirement after release.
+    /// </summary>
+    internal bool RaidReinforcement { get; set; }
+    /// <summary>
+    /// Game hour the squad left its campaign. Negative until first release.
+    /// </summary>
+    internal double RaidReleaseHour { get; set; } = -1;
     /// <summary>
     /// The platoon's intact flag (+0x100, <c>FUN_1407ac7b0</c>): the squad-intact rule, refreshed while loaded and kept as it was at unload; saved as
     /// <c>intact</c> (<b>Verified</b>, <c>FUN_1407ed0f0</c>). Hashed while false.
@@ -220,7 +250,7 @@ public sealed class Platoon
     /// </summary>
     public int SeparatedFrom { get; set; } = -1;
     /// <summary>
-    /// The squad the member was split from when that squad has no platoon (a town's own squad); -1 otherwise. Not saved.
+    /// The parent squad id until its town unloads and gives it a platoon, else -1. Saved as the parent platoon's handle.
     /// </summary>
     public int SeparatedFromSquad { get; set; } = -1;
     /// <summary>
@@ -434,7 +464,14 @@ public sealed class StoredSquad
 /// <summary>
 /// A character of a <see cref="StoredSquad"/>: its cold state, cleared of what only meant something in the world, and its place.
 /// </summary>
-public sealed record StoredMember(CharacterCold Cold, Vector3 Position, float Yaw, bool Leader);
+public sealed record StoredMember(CharacterCold Cold, Vector3 Position, float Yaw, bool Leader)
+{
+    /// <summary>
+    /// The code mod (its manifest id) that withheld this member from its squad (<see cref="Population.WithheldResidents"/>); null for none. Its squad
+    /// is made without it when it comes back into the world, and it stays withheld. Not saved: a save writes it as a member.
+    /// </summary>
+    public string? WithheldBy { get; init; }
+}
 
 /// <summary>
 /// The roaming squads of a world, by id. Ids are never reused. Part of the state hash.
@@ -627,7 +664,7 @@ public sealed class PlatoonRegistry
             h.Add(p.Faction);
             h.Add(p.Key);
             h.Add(p.Size);
-            h.Add(p.Money);
+            p.Purse.Hash(ref h);
             h.Add(p.Position);
             h.Add(p.Target);
             h.Add(p.GoingHome);
@@ -637,6 +674,13 @@ public sealed class PlatoonRegistry
             h.Add(p.UnloadAtTick);
             if (p.Held) h.Add(0x48656C64);   // only when held, so worlds without code mods hash as before
             if (p.Guest) h.Add(0x47756573);   // only for a guest, so worlds without town overrides hash as before
+
+            if (p.RaidReinforcement)
+            {
+                h.Add(0x52616964);
+                h.Add(p.RaidReleaseHour);
+            }
+
             HashMod(ref h, p);
             if (p.Job != Ai.PlatoonJob.None || p.Point is not null)
             {
@@ -649,7 +693,12 @@ public sealed class PlatoonRegistry
             {
                 // Only for stored squads, so worlds without them hash as before.
                 h.Add(stored.Members.Count);
-                foreach (var m in stored.Members) h.Add(m.Position);
+                foreach (var m in stored.Members)
+                {
+                    h.Add(m.Position);
+                    if (m.WithheldBy is { } mod) h.Add(0x57746864 ^ Rng.StableHash(mod));   // "Wthd": only while a code mod withholds one
+                }
+
                 if (stored.Dead.Count > 0)
                 {
                     h.Add(0x44656164);
@@ -659,6 +708,7 @@ public sealed class PlatoonRegistry
                 h.Add(stored.Pinned);
             }
             if (!p.IntactFlag) h.Add(0x496E7463);   // likewise while not intact
+            if (p.MovedOut) h.Add(0x4D764F74);   // only once its house was bought, so worlds without a sale hash as before
             if (p.Persistent) h.Add(0x50657273);   // only a split-off prisoner's, likewise
             if (!p.CanRegenerate) h.Add(0x4E6F5267);   // only when cleared, so worlds without slave or prisoner platoons hash as before
             if (p.SlaveCreated) h.Add(0x536C7650);
@@ -672,6 +722,7 @@ public sealed class PlatoonRegistry
                 h.Add(campaign.Id);
                 h.Add(p.CampaignGoal ?? default);
             }
+            if (p.PlannedAgainst >= 0) h.Add(p.PlannedAgainst);   // only a squad made against a human faction, likewise
             if (p.Saved is { } saved)
             {
                 // Only for a save's platoons, so worlds without them hash as before.
@@ -679,6 +730,7 @@ public sealed class PlatoonRegistry
                 h.Add(saved.Touched);
             }
             p.SavedTown?.Hash(ref h);   // likewise, until the AI applies it
+            p.Stay?.Hash(ref h);
         }
     }
 

@@ -45,6 +45,11 @@ internal sealed unsafe class MeitouUiRenderer : IDisposable
         /// Valid float count in <see cref="Vertices"/>.
         /// </summary>
         public int FloatCount;
+
+        /// <summary>
+        /// Screen-space bounding box of the bucket's glyphs.
+        /// </summary>
+        public UiRect Bounds;
     }
 
     /// <summary>
@@ -123,7 +128,7 @@ internal sealed unsafe class MeitouUiRenderer : IDisposable
     readonly string? _fontPath;
 
     /// <summary>
-    /// Resolved path to Kenshi's display stamp/cowboy banner font (<c>MailartRubberstamp-Regular.ttf</c>); null if unavailable.
+    /// Resolved path to the active language's display banner font (<see cref="BannerFontFile"/>); null if unavailable.
     /// </summary>
     readonly string? _bannerFontPath;
 
@@ -139,7 +144,7 @@ internal sealed unsafe class MeitouUiRenderer : IDisposable
     readonly Dictionary<int, UiFont> _fonts = [];
 
     /// <summary>
-    /// Cached display banner <see cref="UiFont"/> instances (<c>MailartRubberstamp-Regular.ttf</c>) by integer pixel height.
+    /// Cached display banner <see cref="UiFont"/> instances (the language's banner font) by integer pixel height.
     /// </summary>
     readonly Dictionary<int, UiFont> _bannerFonts = [];
 
@@ -305,7 +310,7 @@ internal sealed unsafe class MeitouUiRenderer : IDisposable
         _shader = new MeitouUiShader(gpu);
         Atlas = new MeitouAtlas(gpu, resources, resolve, preloadedAtlas);
         _fontPath = resolve(UiPainter.StandardFontFile);
-        _bannerFontPath = resolve("MailartRubberstamp-Regular.ttf");
+        _bannerFontPath = BannerFontFile(resources, resolve);
         _monoFontPath = Overlays.DebugOverlay.SystemMonoFont(".ttf");
     }
 
@@ -645,6 +650,22 @@ internal sealed unsafe class MeitouUiRenderer : IDisposable
     }
 
     /// <summary>
+    /// Draws a radio ring and its selected dot from the same pixel-aligned square.
+    /// </summary>
+    public void RadioIndicator(UiRect r, Vector4 colour, bool selected)
+    {
+        float diameter = MathF.Max(1f, MathF.Round(MathF.Min(r.Width, r.Height)));
+        float x = MathF.Round(r.X + (r.Width - diameter) * 0.5f + _offset.X) - _offset.X;
+        float y = MathF.Round(r.Y + (r.Height - diameter) * 0.5f + _offset.Y) - _offset.Y;
+        Rect(new UiRect(x, y, diameter, diameter), Vector4.Zero, diameter * 0.5f, colour);
+        if (!selected || diameter < 3f) return;
+
+        float inset = Math.Clamp(MathF.Round(diameter * (3f / 14f)), 1f, (diameter - 1f) * 0.5f);
+        float dot = diameter - 2f * inset;
+        Rect(new UiRect(x + inset, y + inset, dot, dot), colour, dot * 0.5f);
+    }
+
+    /// <summary>
     /// Draws a vertical linear gradient rounded rectangle from <paramref name="top"/> to <paramref name="bottom"/>.
     /// </summary>
     public void GradientRect(UiRect r, Vector4 top, Vector4 bottom, float radius = 0f)
@@ -719,28 +740,31 @@ internal sealed unsafe class MeitouUiRenderer : IDisposable
     }
 
     /// <summary>
-    /// Draws a custom GPU texture (live portrait atlas, rib-cage overlay, mod icon) with optional vertical flip (<paramref name="flipV"/>).
+    /// Draws a custom GPU texture (live portrait atlas, rib-cage overlay, mod icon) with optional vertical flip (<paramref name="flipV"/>) and
+    /// desaturation (<paramref name="grayscale"/> in <c>0..1</c>).
     /// </summary>
     public void Texture(SampledTexture texture, UiRect r, Vector4 uvBounds, Vector4 tint, float radius = 0f,
-        bool flipV = false, Vector4? border = null, float borderWidth = 0f, float bottomFade = 0f, float sideFade = 0f, float topFade = 0f)
+        bool flipV = false, Vector4? border = null, float borderWidth = 0f, float bottomFade = 0f, float sideFade = 0f, float topFade = 0f,
+        float grayscale = 0f)
     {
         if (r.Width <= 0 || r.Height <= 0) return;
         float v0 = flipV ? uvBounds.W : uvBounds.Y;
         float v1 = flipV ? uvBounds.Y : uvBounds.W;
-        EmitSpriteQuad(texture, r, uvBounds.X, v0, uvBounds.Z, v1, tint, radius, border, borderWidth, bottomFade, sideFade, topFade);
+        EmitSpriteQuad(texture, r, uvBounds.X, v0, uvBounds.Z, v1, tint, radius, border, borderWidth, bottomFade, sideFade, topFade, grayscale);
     }
 
     /// <summary>
     /// Draws a custom GPU texture rotated clockwise by <paramref name="angleRadians"/> around the centre of <paramref name="r"/> (used for
-    /// rotated inventory item icons and the map camera arrow).
+    /// rotated inventory item icons and the map camera arrow), with optional desaturation (<paramref name="grayscale"/> in <c>0..1</c>).
     /// </summary>
-    public void RotatedTexture(SampledTexture texture, UiRect r, Vector4 uvBounds, float angleRadians, Vector4 tint, bool flipV = false)
+    public void RotatedTexture(SampledTexture texture, UiRect r, Vector4 uvBounds, float angleRadians, Vector4 tint, bool flipV = false,
+        float grayscale = 0f)
     {
         if (_opacity <= 0.001f || r.Width <= 0f || r.Height <= 0f || tint.W <= 0.001f) return;
 
         if (MathF.Abs(angleRadians) < 1e-5f)
         {
-            Texture(texture, r, uvBounds, tint, flipV: flipV);
+            Texture(texture, r, uvBounds, tint, flipV: flipV, grayscale: grayscale);
             return;
         }
 
@@ -772,16 +796,17 @@ internal sealed unsafe class MeitouUiRenderer : IDisposable
         float v0 = flipV ? uvBounds.W : uvBounds.Y;
         float v1 = flipV ? uvBounds.Y : uvBounds.W;
         var parms = new Vector4(0f, 0f, MeitouUiShader.ModeSprite, 0f);
+        var rectUv = new Vector4(grayscale, 0f, 0f, 0f);
 
         EnsureCapacity(MeitouUiShader.VertexFloats * 6);
         int firstVertex = _floatCount / MeitouUiShader.VertexFloats;
 
-        WriteVertex(p0.X, p0.Y, -hw, -hh, hw, hh, new(u0, v0, 0f, 0f), tint, Vector4.Zero, parms, Vector4.Zero);
-        WriteVertex(p1.X, p1.Y, hw, -hh, hw, hh, new(u1, v0, 0f, 0f), tint, Vector4.Zero, parms, Vector4.Zero);
-        WriteVertex(p2.X, p2.Y, hw, hh, hw, hh, new(u1, v1, 0f, 0f), tint, Vector4.Zero, parms, Vector4.Zero);
-        WriteVertex(p0.X, p0.Y, -hw, -hh, hw, hh, new(u0, v0, 0f, 0f), tint, Vector4.Zero, parms, Vector4.Zero);
-        WriteVertex(p2.X, p2.Y, hw, hh, hw, hh, new(u1, v1, 0f, 0f), tint, Vector4.Zero, parms, Vector4.Zero);
-        WriteVertex(p3.X, p3.Y, -hw, hh, hw, hh, new(u0, v1, 0f, 0f), tint, Vector4.Zero, parms, Vector4.Zero);
+        WriteVertex(p0.X, p0.Y, -hw, -hh, hw, hh, new(u0, v0, 0f, 0f), tint, Vector4.Zero, parms, rectUv);
+        WriteVertex(p1.X, p1.Y, hw, -hh, hw, hh, new(u1, v0, 0f, 0f), tint, Vector4.Zero, parms, rectUv);
+        WriteVertex(p2.X, p2.Y, hw, hh, hw, hh, new(u1, v1, 0f, 0f), tint, Vector4.Zero, parms, rectUv);
+        WriteVertex(p0.X, p0.Y, -hw, -hh, hw, hh, new(u0, v0, 0f, 0f), tint, Vector4.Zero, parms, rectUv);
+        WriteVertex(p2.X, p2.Y, hw, hh, hw, hh, new(u1, v1, 0f, 0f), tint, Vector4.Zero, parms, rectUv);
+        WriteVertex(p3.X, p3.Y, -hw, hh, hw, hh, new(u0, v1, 0f, 0f), tint, Vector4.Zero, parms, rectUv);
 
         AppendRun(texture, scissor, firstVertex, 6, isGlyph: false);
     }
@@ -896,14 +921,16 @@ internal sealed unsafe class MeitouUiRenderer : IDisposable
 
     /// <summary>
     /// Draws single-line text using <see cref="UiFont"/> at <paramref name="pixelSize"/> with optional <paramref name="letterSpacing"/>.
+    /// Pass <paramref name="shadow"/> for a drop-shadow pass so colour glyphs (emoji) draw as a silhouette in <paramref name="colour"/>.
     /// </summary>
-    public float DrawText(string text, float x, float y, float pixelSize, Vector4 colour, float letterSpacing = 0f, bool uppercase = false)
+    public float DrawText(string text, float x, float y, float pixelSize, Vector4 colour, float letterSpacing = 0f, bool uppercase = false,
+        bool shadow = false)
     {
         if (string.IsNullOrEmpty(text) || colour.W <= 0.001f || _opacity <= 0.001f) return 0f;
         var (font, scale) = ResolveFont(pixelSize);
         if (font is null) return 0f;
 
-        return DrawGlyphs(font, scale, text, x, y + font.Baseline * scale, colour, letterSpacing, uppercase);
+        return DrawGlyphs(font, scale, text, x, y + font.Baseline * scale, colour, letterSpacing, uppercase, shadow);
     }
 
     /// <summary>
@@ -938,7 +965,8 @@ internal sealed unsafe class MeitouUiRenderer : IDisposable
     /// Draws <paramref name="text"/> in <paramref name="font"/> drawn at <paramref name="scale"/> from <paramref name="x"/> on
     /// <paramref name="baseline"/>; returns its advance.
     /// </summary>
-    float DrawGlyphs(UiFont font, float scale, string text, float x, float baseline, Vector4 colour, float letterSpacing, bool uppercase)
+    float DrawGlyphs(UiFont font, float scale, string text, float x, float baseline, Vector4 colour, float letterSpacing, bool uppercase,
+        bool shadow = false)
     {
         font.CheckFallbacks();
         font.Prepare();
@@ -967,7 +995,7 @@ internal sealed unsafe class MeitouUiRenderer : IDisposable
 
             if (g.PixelWidth > 0 && g.Colour)
             {
-                EmitColourGlyph(font, g, gx, gy, scale, colour);
+                EmitColourGlyph(font, g, gx, gy, scale, colour, shadow);
             }
             else if (g.PixelWidth > 0)
             {
@@ -985,9 +1013,9 @@ internal sealed unsafe class MeitouUiRenderer : IDisposable
     }
 
     /// <summary>
-    /// Draws centered display text using Kenshi's western stamp banner font (<c>MailartRubberstamp-Regular.ttf</c>, falling back to the standard
-    /// UI font if absent) at <paramref name="pixelSize"/> with optional stamped drop shadow. Pass <paramref name="uppercase"/> as false to keep
-    /// the font's built-in small caps for mixed-case titles (such as biome names).
+    /// Draws centered display text using Kenshi's banner font (<see cref="BannerFontFile"/>, falling back to the standard UI font if absent) at
+    /// <paramref name="pixelSize"/> with optional stamped drop shadow. Pass <paramref name="uppercase"/> as false to keep the font's built-in
+    /// small caps for mixed-case titles (such as biome names).
     /// </summary>
     public void DrawBannerText(string text, UiRect bounds, float pixelSize, Vector4 colour, float letterSpacing = 0f, bool shadow = true,
         bool uppercase = true)
@@ -1017,8 +1045,8 @@ internal sealed unsafe class MeitouUiRenderer : IDisposable
         float baseline = bounds.Y + (bounds.Height - glyphH) * 0.5f + font.Baseline * scale;
 
         if (shadow)
-            DrawBannerRun(font, shown, startX + 2f, baseline + 2.5f, scale, letterSpacing, new Vector4(0f, 0f, 0f, colour.W * 0.65f));
-        DrawBannerRun(font, shown, startX, baseline, scale, letterSpacing, colour);
+            DrawBannerRun(font, shown, startX + 2f, baseline + 2.5f, scale, letterSpacing, new Vector4(0f, 0f, 0f, colour.W * 0.65f), shadow: true);
+        DrawBannerRun(font, shown, startX, baseline, scale, letterSpacing, colour, shadow: false);
     }
 
     /// <summary>
@@ -1161,6 +1189,12 @@ internal sealed unsafe class MeitouUiRenderer : IDisposable
     }
 
     /// <summary>
+    /// An edit box's text in lines of <paramref name="maxWidth"/>, its spaces kept (<see cref="Overlays.DebugOverlay.WrapEditLines"/>).
+    /// </summary>
+    public IReadOnlyList<string> WrapEditText(string text, float maxWidth, float pixelSize) =>
+        text.Length == 0 ? [] : Overlays.DebugOverlay.WrapEditLines(text, maxWidth, s => MeasureText(s, pixelSize));
+
+    /// <summary>
     /// Draws word-wrapped <paramref name="text"/> starting at (<paramref name="x"/>, <paramref name="y"/>) within <paramref name="maxWidth"/>;
     /// returns the total vertical height consumed.
     /// </summary>
@@ -1267,7 +1301,17 @@ internal sealed unsafe class MeitouUiRenderer : IDisposable
     }
 
     /// <summary>
-    /// Gets or creates a cached display banner <see cref="UiFont"/> (<c>MailartRubberstamp-Regular.ttf</c>), falling back to the primary font.
+    /// The file of the game's banner font resource, which a language's own <c>kenshi_fonts.xml</c> names (the western stamp face
+    /// <c>MailartRubberstamp-Regular.ttf</c> has no Cyrillic, so Russian brings <c>Mount.ttf</c>), else the stamp face; null when neither is there.
+    /// </summary>
+    static string? BannerFontFile(MyGuiResources resources, Func<string, string?> resolve)
+    {
+        var spec = resources.Resources.TryGetValue("Kenshi_BannerTextFont", out var resource) ? MyGuiTrueTypeFont.Read(resource) : null;
+        return (spec is null ? null : resolve(spec.Source)) ?? resolve("MailartRubberstamp-Regular.ttf");
+    }
+
+    /// <summary>
+    /// Gets or creates a cached display banner <see cref="UiFont"/> (<see cref="BannerFontFile"/>), falling back to the primary font.
     /// </summary>
     (UiFont? Font, float Scale) ResolveBannerFont(float pixelSize)
     {
@@ -1304,7 +1348,7 @@ internal sealed unsafe class MeitouUiRenderer : IDisposable
     /// <summary>
     /// Emits glyphs for a single <see cref="DrawBannerText"/> pass at (<paramref name="x"/>, <paramref name="baseline"/>).
     /// </summary>
-    void DrawBannerRun(UiFont font, string text, float x, float baseline, float scale, float letterSpacing, Vector4 colour)
+    void DrawBannerRun(UiFont font, string text, float x, float baseline, float scale, float letterSpacing, Vector4 colour, bool shadow)
     {
         int prev = -1;
         foreach (var rune in MyGuiText.Runes(text))
@@ -1316,7 +1360,7 @@ internal sealed unsafe class MeitouUiRenderer : IDisposable
             var g = font.Lookup(cp, 0);
             if (g.PixelWidth > 0 && g.Colour)
             {
-                EmitColourGlyph(font, g, x, baseline, scale, colour);
+                EmitColourGlyph(font, g, x, baseline, scale, colour, shadow);
             }
             else if (g.PixelWidth > 0)
             {
@@ -1331,14 +1375,15 @@ internal sealed unsafe class MeitouUiRenderer : IDisposable
 
     /// <summary>
     /// Draws colour glyph <paramref name="g"/> (an emoji) of <paramref name="font"/> with its pen at <paramref name="x"/> on
-    /// <paramref name="baseline"/>, from the font's colour atlas as a sprite, so it keeps its colours in text of <paramref name="colour"/>.
+    /// <paramref name="baseline"/>, from the font's colour atlas as a sprite, so it keeps its colours in text of <paramref name="colour"/>
+    /// unless <paramref name="shadow"/> asks for a silhouette.
     /// </summary>
-    void EmitColourGlyph(UiFont font, in UiFont.Glyph g, float x, float baseline, float scale, Vector4 colour)
+    void EmitColourGlyph(UiFont font, in UiFont.Glyph g, float x, float baseline, float scale, Vector4 colour, bool shadow)
     {
         var (texture, side) = font.AtlasOf(g);
         var uv = g.Uv(side);
         var rect = new UiRect(x + g.OffsetX * scale, baseline + g.OffsetY * scale, g.Width * scale, g.Height * scale);
-        EmitSpriteQuad(texture, rect, uv.X, uv.Y, uv.Z, uv.W, UiFont.ColourGlyphTint(colour), 0f, null, 0f);
+        EmitSpriteQuad(texture, rect, uv.X, uv.Y, uv.Z, uv.W, UiFont.ColourGlyphTint(colour, shadow), 0f, null, 0f);
     }
 
     /// <summary>
@@ -1446,10 +1491,10 @@ internal sealed unsafe class MeitouUiRenderer : IDisposable
     }
 
     /// <summary>
-    /// Emits a textured sprite quad with per-corner UV interpolation and SDF rounded clipping.
+    /// Emits a textured sprite quad with per-corner UV interpolation, SDF rounded clipping, and optional desaturation.
     /// </summary>
     void EmitSpriteQuad(SampledTexture texture, UiRect r, float u0, float v0, float u1, float v1, Vector4 tint,
-        float radius, Vector4? border, float borderWidth, float bottomFade = 0f, float sideFade = 0f, float topFade = 0f)
+        float radius, Vector4? border, float borderWidth, float bottomFade = 0f, float sideFade = 0f, float topFade = 0f, float grayscale = 0f)
     {
         if (_opacity <= 0.001f) return;
 
@@ -1471,20 +1516,22 @@ internal sealed unsafe class MeitouUiRenderer : IDisposable
         float hw = r.Width * 0.5f, hh = r.Height * 0.5f;
         float x0 = r.X, y0 = r.Y, x1 = r.X + r.Width, y1 = r.Y + r.Height;
         var parms = new Vector4(radius, border is not null ? borderWidth : 0f, MeitouUiShader.ModeSprite, bottomFade);
+        var rectUv = new Vector4(grayscale, 0f, 0f, 0f);
 
-        WriteVertex(x0, y0, -hw, -hh, hw, hh, new(u0, v0, sideFade, topFade), tint, bCol, parms, Vector4.Zero);
-        WriteVertex(x1, y0, hw, -hh, hw, hh, new(u1, v0, sideFade, topFade), tint, bCol, parms, Vector4.Zero);
-        WriteVertex(x1, y1, hw, hh, hw, hh, new(u1, v1, sideFade, topFade), tint, bCol, parms, Vector4.Zero);
-        WriteVertex(x0, y0, -hw, -hh, hw, hh, new(u0, v0, sideFade, topFade), tint, bCol, parms, Vector4.Zero);
-        WriteVertex(x1, y1, hw, hh, hw, hh, new(u1, v1, sideFade, topFade), tint, bCol, parms, Vector4.Zero);
-        WriteVertex(x0, y1, -hw, hh, hw, hh, new(u0, v1, sideFade, topFade), tint, bCol, parms, Vector4.Zero);
+        WriteVertex(x0, y0, -hw, -hh, hw, hh, new(u0, v0, sideFade, topFade), tint, bCol, parms, rectUv);
+        WriteVertex(x1, y0, hw, -hh, hw, hh, new(u1, v0, sideFade, topFade), tint, bCol, parms, rectUv);
+        WriteVertex(x1, y1, hw, hh, hw, hh, new(u1, v1, sideFade, topFade), tint, bCol, parms, rectUv);
+        WriteVertex(x0, y0, -hw, -hh, hw, hh, new(u0, v0, sideFade, topFade), tint, bCol, parms, rectUv);
+        WriteVertex(x1, y1, hw, hh, hw, hh, new(u1, v1, sideFade, topFade), tint, bCol, parms, rectUv);
+        WriteVertex(x0, y1, -hw, hh, hw, hh, new(u0, v1, sideFade, topFade), tint, bCol, parms, rectUv);
 
         AppendRun(texture, scissor, firstVertex, 6, isGlyph: false);
     }
 
     /// <summary>
     /// Queues a lightweight 32-byte R8 glyph quad into the deferred <c>(Texture, Scissor)</c> bucket so glyphs coalesce across sibling shapes
-    /// without breaking Z-order.
+    /// without breaking Z-order: the queued glyphs are flushed first when one of a bucket drawn after the glyph's own lies under it (a text's shadow
+    /// reaching past the clip its text fits in).
     /// </summary>
     void EmitGlyphQuad(SampledTexture texture, float x, float y, float w, float h, float u0, float v0, float u1, float v1, Vector4 colour)
     {
@@ -1495,7 +1542,11 @@ internal sealed unsafe class MeitouUiRenderer : IDisposable
 
         if (_opacity < 0.999f) colour.W *= _opacity;
 
-        var bucket = GetDeferredGlyphBucket(texture, scissor);
+        float sx0 = x + _offset.X;
+        float sy0 = y + _offset.Y;
+        float sx1 = sx0 + w;
+        float sy1 = sy0 + h;
+        var bucket = GetDeferredGlyphBucket(texture, scissor, new UiRect(sx0, sy0, w, h));
         int needed = bucket.FloatCount + MeitouUiShader.GlyphVertexFloats * 6;
         if (needed > bucket.Vertices.Length)
         {
@@ -1504,10 +1555,6 @@ internal sealed unsafe class MeitouUiRenderer : IDisposable
             Array.Resize(ref bucket.Vertices, next);
         }
 
-        float sx0 = x + _offset.X;
-        float sy0 = y + _offset.Y;
-        float sx1 = sx0 + w;
-        float sy1 = sy0 + h;
         var v = bucket.Vertices;
         int i = bucket.FloatCount;
 
@@ -1519,29 +1566,51 @@ internal sealed unsafe class MeitouUiRenderer : IDisposable
         v[i + 40] = sx0; v[i + 41] = sy1; v[i + 42] = u0; v[i + 43] = v1; v[i + 44] = colour.X; v[i + 45] = colour.Y; v[i + 46] = colour.Z; v[i + 47] = colour.W;
         bucket.FloatCount = i + 48;
 
-        if (_deferredGlyphBounds.Width <= 0f)
-        {
-            _deferredGlyphBounds = new UiRect(sx0, sy0, w, h);
-        }
-        else
-        {
-            float minX = MathF.Min(_deferredGlyphBounds.X, sx0);
-            float minY = MathF.Min(_deferredGlyphBounds.Y, sy0);
-            float maxX = MathF.Max(_deferredGlyphBounds.X + _deferredGlyphBounds.Width, sx1);
-            float maxY = MathF.Max(_deferredGlyphBounds.Y + _deferredGlyphBounds.Height, sy1);
-            _deferredGlyphBounds = new UiRect(minX, minY, maxX - minX, maxY - minY);
-        }
+        var glyph = new UiRect(sx0, sy0, w, h);
+        bucket.Bounds = Around(bucket.Bounds, glyph);
+        _deferredGlyphBounds = Around(_deferredGlyphBounds, glyph);
     }
 
     /// <summary>
-    /// Returns the pooled deferred glyph bucket matching <paramref name="texture"/> and <paramref name="scissor"/>.
+    /// The box around <paramref name="bounds"/> (none when its width is 0) and <paramref name="rect"/>.
     /// </summary>
-    DeferredGlyphBucket GetDeferredGlyphBucket(SampledTexture texture, PixelRect scissor)
+    static UiRect Around(UiRect bounds, UiRect rect)
     {
-        for (int i = 0; i < _deferredGlyphCount; i++)
+        if (bounds.Width <= 0f) return rect;
+
+        float minX = MathF.Min(bounds.X, rect.X);
+        float minY = MathF.Min(bounds.Y, rect.Y);
+        float maxX = MathF.Max(bounds.X + bounds.Width, rect.X + rect.Width);
+        float maxY = MathF.Max(bounds.Y + bounds.Height, rect.Y + rect.Height);
+        return new UiRect(minX, minY, maxX - minX, maxY - minY);
+    }
+
+    /// <summary>
+    /// Whether the screen rectangles <paramref name="a"/> and <paramref name="b"/> share an area.
+    /// </summary>
+    static bool Overlap(UiRect a, UiRect b) =>
+        a.X < b.X + b.Width && b.X < a.X + a.Width && a.Y < b.Y + b.Height && b.Y < a.Y + a.Height;
+
+    /// <summary>
+    /// Returns the pooled deferred glyph bucket matching <paramref name="texture"/> and <paramref name="scissor"/> for a glyph at
+    /// <paramref name="glyph"/> (screen space). The buckets are drawn in the order they were begun, so when a later one than the match has glyphs
+    /// under it, all are flushed and a new one is begun.
+    /// </summary>
+    DeferredGlyphBucket GetDeferredGlyphBucket(SampledTexture texture, PixelRect scissor, UiRect glyph)
+    {
+        bool under = false;
+        for (int i = _deferredGlyphCount - 1; i >= 0; i--)
         {
             var b = _deferredGlyphs[i];
-            if (b.Texture.Equals(texture) && b.Scissor == scissor) return b;
+            if (b.Texture.Equals(texture) && b.Scissor == scissor)
+            {
+                if (!under) return b;
+
+                FlushDeferredGlyphs();
+                break;
+            }
+
+            under |= Overlap(b.Bounds, glyph);
         }
 
         if (_deferredGlyphCount == _deferredGlyphs.Count) _deferredGlyphs.Add(new DeferredGlyphBucket());
@@ -1549,6 +1618,7 @@ internal sealed unsafe class MeitouUiRenderer : IDisposable
         bucket.Texture = texture;
         bucket.Scissor = scissor;
         bucket.FloatCount = 0;
+        bucket.Bounds = default;
         return bucket;
     }
 
@@ -1662,14 +1732,20 @@ internal sealed unsafe class MeitouUiRenderer : IDisposable
     #endregion
 
     /// <summary>
-    /// Uploads an <see cref="RgbaImage"/> as a clamped linear <see cref="GpuTexture"/> and <see cref="SampledTexture"/> owned by the caller.
+    /// Uploads an <see cref="RgbaImage"/> as a clamped linear <see cref="GpuTexture"/> and <see cref="SampledTexture"/> owned by the caller; with
+    /// <paramref name="mipmaps"/> it can be drawn much smaller than it is (without the upscaler's LOD bias, which is the world's).
     /// </summary>
-    public (GpuTexture Texture, SampledTexture Sampled) CreateRgbaTexture(RgbaImage image, string name)
+    public (GpuTexture Texture, SampledTexture Sampled) CreateRgbaTexture(RgbaImage image, string name, bool mipmaps = false)
     {
+        int levels = mipmaps ? 1 + BitOperations.Log2((uint)Math.Max(image.Width, image.Height)) : 1;
+        var use = TextureUse.Sampled | TextureUse.TransferDst | (mipmaps ? TextureUse.TransferSrc : 0);
         using var upload = _gpu.Uploads.Begin();
-        var texture = upload.Create(new TextureDesc(InternalFormat.Rgba8, image.Width, image.Height, Name: name));
+        var texture = upload.Create(new TextureDesc(InternalFormat.Rgba8, image.Width, image.Height, levels, Use: use, Name: name));
         upload.Write(texture, 0, 0, new PixelRect(0, 0, (uint)image.Width, (uint)image.Height), image.Pixels);
-        var sampled = new SampledTexture(_gpu.Samplers.Get(SamplerDesc.Clamped(TextureMinFilter.Linear, TextureMagFilter.Linear)), texture.View());
+        if (mipmaps) upload.Commands.GenerateMips(texture);
+
+        var min = mipmaps ? TextureMinFilter.LinearMipmapLinear : TextureMinFilter.Linear;
+        var sampled = new SampledTexture(_gpu.Samplers.Get(SamplerDesc.Clamped(min, TextureMagFilter.Linear)), texture.View());
         return (texture, sampled);
     }
 

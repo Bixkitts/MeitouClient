@@ -365,6 +365,11 @@ public sealed record InventoryItemView(int Index, string Record, string Name, st
     /// The COLOR_DATA it is dyed with (<see cref="Items.ItemInstance.ColourId"/>; "" none), which also picks its icon.
     /// </summary>
     public string Colour { get; init; } = "";
+
+    /// <summary>
+    /// Explicit faction dye choice for this item. Null follows the equipment dye setting.
+    /// </summary>
+    public bool? DyeEnabled { get; init; }
     /// <summary>
     /// How full the item is (0 to 1, <see cref="Items.ItemInstance.ChargeFraction"/>); null: no charge bar.
     /// </summary>
@@ -442,12 +447,19 @@ public sealed record InventoryItemView(int Index, string Record, string Name, st
     /// The view of <paramref name="item"/> as item <paramref name="index"/> of a window: everything the item itself says, none of what depends on
     /// its holder (stolen marks, stealing chance). A field read here is also recorded by <c>MachineViewCache.RecordItem</c>; keep them in step.
     /// </summary>
-    public static InventoryItemView Of(int index, Items.ItemInstance item) =>
+    public static InventoryItemView Of(int index, Items.ItemInstance item) => Of(index, item, null);
+
+    /// <summary>
+    /// Includes the viewer's steal chance in the initial view so an inventory publish needs no second copy for it.
+    /// </summary>
+    internal static InventoryItemView Of(int index, Items.ItemInstance item, float? stealChance) =>
         new(index, item.Record, item.Name, item.Section, item.X, item.Y, item.Width, item.Height, item.Quantity, item.Weight, item.Quality)
         {
+            StealChance = stealChance,
             Material = item.MaterialId,
             Rotated = item.Rotated,
             Colour = item.ColourId,
+            DyeEnabled = item.DyeEnabled,
             Charge = item.ChargeFraction,
             Company = item.CompanyId,
             Crafter = item.Crafter,
@@ -497,6 +509,11 @@ public sealed class CharacterSnapshot
     static readonly CharacterSnapshot NeutralValues = new();
 
     /// <summary>
+    /// The public trader flag excludes human traders whose shop belongs to a particular faction.
+    /// </summary>
+    internal bool NeutralTrader => IsTrader && !IsPlayer;
+
+    /// <summary>
     /// A snapshot to be filled by the publish (<see cref="World"/> reuses each one, docs/simulation.md "Snapshots").
     /// </summary>
     internal CharacterSnapshot() { }
@@ -528,7 +545,7 @@ public sealed class CharacterSnapshot
         // A human character's activity line is the same for every viewer, a faction shop's trader flag is its faction's, so neutral keeps the first
         // and drops the second.
         c.Activity = IsPlayer ? Activity : null;
-        c.IsTrader = IsTrader && !IsPlayer;
+        c.IsTrader = NeutralTrader;
         return c;
     }
 
@@ -540,13 +557,13 @@ public sealed class CharacterSnapshot
         var n = NeutralValues;
         (Selected, FirstSelected, Inspected) = (n.Selected, n.FirstSelected, n.Inspected);
         (Skills, AllSkills, StoredSkills, SkillXpMultipliers, HealthParts) = (n.Skills, n.AllSkills, n.StoredSkills, n.SkillXpMultipliers, n.HealthParts);
-        (ClosedSlots, HiddenSlots, Hud, Meters, ModSkills, Effects, ItemGrid) =
-            (n.ClosedSlots, n.HiddenSlots, n.Hud, n.Meters, n.ModSkills, n.Effects, n.ItemGrid);
+        (ClosedSlots, HiddenSlots, HeadgearHair, Hud, Meters, ModSkills, Effects, ItemGrid) =
+            (n.ClosedSlots, n.HiddenSlots, n.HeadgearHair, n.Hud, n.Meters, n.ModSkills, n.Effects, n.ItemGrid);
         (Path, PathExact, Bounties, Disguise, Status, KidnapVictim) = (n.Path, n.PathExact, n.Bounties, n.Disguise, n.Status, n.KidnapVictim);
         (ShacklesLocked, ShackleLevel, ShacklesOpen, CanBeShackled) = (n.ShacklesLocked, n.ShackleLevel, n.ShacklesOpen, n.CanBeShackled);
         (CarriesShackles, HasMedkit, HasSplintKit) = (n.CarriesShackles, n.HasMedkit, n.HasSplintKit);
         (StealthKoChance, KidnapChance, RangedLine, BedRecoveryRate) = (n.StealthKoChance, n.KidnapChance, n.RangedLine, n.BedRecoveryRate);
-        (CanTalk, CanTalkAsCustomer, RegardsLeadFriendly) = (n.CanTalk, n.CanTalkAsCustomer, n.RegardsLeadFriendly);
+        (CanTalk, CanTalkAsCustomer, RegardsLeadFriendly, BossImmune) = (n.CanTalk, n.CanTalkAsCustomer, n.RegardsLeadFriendly, n.BossImmune);
         CanStealthKo = n.CanStealthKo;
     }
 
@@ -574,11 +591,25 @@ public sealed class CharacterSnapshot
     public CharacterAppearance? Appearance { get; internal set; }
 
     /// <summary>
-    /// Its look with hidden equipment slots omitted, sent only to the owning faction when the server keeps hidden slots local
-    /// (<see cref="Session.WorldRules.LocalHiddenSlots"/>); null otherwise.
+    /// Its look with hidden equipment slots omitted, when the viewer has a cosmetic override. Null uses the public look.
     /// </summary>
     [SnapshotBucket(SnapshotBucket.Faction)]
     public CharacterAppearance? OwnAppearance { get; internal set; }
+
+    /// <summary>
+    /// The body regions the code mods' live layers hide this tick (<see cref="CharacterCold.DrawnHiddenRegions()"/>, docs/modding.md "Hidden body
+    /// regions"), drawn on top of the look's own <see cref="CharacterAppearance.HiddenRegions"/>; none without a layer.
+    /// </summary>
+    [SnapshotBucket(SnapshotBucket.Public)]
+    public BodyRegions HiddenRegions { get; internal set; }
+
+    /// <summary>
+    /// The body regions the code mods' live layers show this tick whatever hides them (<see cref="CharacterCold.DrawnShownRegions()"/>,
+    /// docs/modding.md "Hidden body regions"): taken off the look's <see cref="CharacterAppearance.HiddenRegions"/> and <see cref="HiddenRegions"/>
+    /// when drawn; none without a layer.
+    /// </summary>
+    [SnapshotBucket(SnapshotBucket.Public)]
+    public BodyRegions ShownRegions { get; internal set; }
 
     /// <summary>
     /// The look to draw for the viewer: <see cref="OwnAppearance"/> when present, else <see cref="Appearance"/>.
@@ -668,6 +699,17 @@ public sealed class CharacterSnapshot
     [SnapshotBucket(SnapshotBucket.Public)]
     public int SquadId { get; internal set; } = -1;
     /// <summary>
+    /// Whether the character leads a squad of more than one member (its squad's acting leader, or designated leader while nobody else stands).
+    /// </summary>
+    [SnapshotBucket(SnapshotBucket.Public)]
+    public bool IsSquadLeader { get; internal set; }
+    /// <summary>
+    /// Whether the character stands in an unloaded zone and is skipped by the simulation until that zone's navmesh and collision are ready
+    /// (<see cref="CharacterHot.Dormant"/>).
+    /// </summary>
+    [SnapshotBucket(SnapshotBucket.Public)]
+    public bool Dormant { get; internal set; }
+    /// <summary>
     /// One of the player's characters, and whether it is selected.
     /// </summary>
     [SnapshotBucket(SnapshotBucket.Public)]
@@ -678,6 +720,12 @@ public sealed class CharacterSnapshot
     /// </summary>
     [SnapshotBucket(SnapshotBucket.Faction)]
     public bool IsTrader { get; internal set; }
+    /// <summary>
+    /// An NPC trader (<see cref="IsTrader"/>) with no Trade line in its dialogue: the quick right click and the menu's Trade open its trade with no
+    /// talk. Any other NPC trades only while it answers a talk (<see cref="CanTalk"/>).
+    /// </summary>
+    [SnapshotBucket(SnapshotBucket.Public)]
+    public bool TradesWithoutTalk { get; internal set; }
     /// <summary>
     /// The character's NPC class is Diplomat: <c>isDiplomaticStatus</c> with no biome test (<c>FUN_140796240</c> flag 0), as the standing Pick Up
     /// verb (<c>FUN_1407a6bc0</c>), the Kidnap branch (<c>FUN_140796f80</c>) and the quick right click's talk to a hostile
@@ -720,6 +768,7 @@ public sealed class CharacterSnapshot
     /// <summary>
     /// Each job's stuck cause, aligned with <see cref="Jobs"/> (<see cref="CharacterCold.StuckJobs"/>); empty when none is shown.
     /// </summary>
+    [SnapshotBucket(SnapshotBucket.Public)]
     public IReadOnlyList<Production.JobStuck> JobsStuck { get; internal set; } = [];
     /// <summary>
     /// The path being followed from the next waypoint, for selected and inspected characters only (the host's F11 path view draws it).
@@ -828,6 +877,11 @@ public sealed class CharacterSnapshot
     /// </summary>
     [SnapshotBucket(SnapshotBucket.Seat)]
     public IReadOnlyList<string> HiddenSlots { get; internal set; } = [];
+    /// <summary>
+    /// Per-character override for hair visibility while wearing headgear (<see cref="CharacterCold.HeadgearHair"/>).
+    /// </summary>
+    [SnapshotBucket(SnapshotBucket.Seat)]
+    public HeadgearHairMode HeadgearHair { get; internal set; }
     /// <summary>
     /// The HUD's numbers for a selected character (null for the others).
     /// </summary>
@@ -982,6 +1036,7 @@ public sealed class CharacterSnapshot
     /// The floor of the bed or cage it is in, when that stores one (<see cref="Locks.Fixture.Floor"/>): the original gives a character held in one
     /// that building's floor (docs/formats/collision.md "Floor number"); null otherwise.
     /// </summary>
+    [SnapshotBucket(SnapshotBucket.Public)]
     public Locks.FixtureFloor? HeldFloor { get; internal set; }
     /// <summary>
     /// Imprisoned in a cage whose lock is open (unlocked, broken or level 0): the escape tutorial's success.
@@ -1148,20 +1203,27 @@ public sealed class CharacterSnapshot
     [SnapshotBucket(SnapshotBucket.Seat)]
     public float? KidnapChance { get; internal set; }
     /// <summary>
+    /// The server keeps this boss from being knocked out from behind or kidnapped in its sleep (<see cref="Carrying.CarrySystem.BossImmune"/>:
+    /// both chances are 0, and the pointer's chance label says why); filled for a shown character, as <see cref="StealthKoChance"/>.
+    /// </summary>
+    [SnapshotBucket(SnapshotBucket.Seat)]
+    public bool BossImmune { get; internal set; }
+    /// <summary>
     /// Whether this NPC answers a Talk from the viewer's lead (<see cref="World.CanTalk"/>; the lead is the selected character nearest to it, with
-    /// nothing selected the viewer's nearest). Filled for the NPCs the viewer points at or inspects: false for any other.
+    /// nothing selected the viewer's nearest). Filled fresh for the pointed and inspected NPCs and pre-published (cached per seat) for talkable NPCs
+    /// near the seat's view and highlight centre so hovering needs no round-trip.
     /// </summary>
     [SnapshotBucket(SnapshotBucket.Seat)]
     public bool CanTalk { get; internal set; }
     /// <summary>
     /// Whether this NPC answers a Talk from the viewer's customer: the selected character nearest to it that stands and is no animal (the context
-    /// menu's Talk To). Filled as <see cref="CanTalk"/>.
+    /// menu's Talk To). Filled fresh for pointed and inspected NPCs and alongside <see cref="CanTalk"/> when the lead is that customer.
     /// </summary>
     [SnapshotBucket(SnapshotBucket.Seat)]
     public bool CanTalkAsCustomer { get; internal set; }
     /// <summary>
-    /// Whether this NPC regards the viewer's lead as friendly (<see cref="World.RegardsFriendly"/>: the green pointer). Filled as
-    /// <see cref="CanTalk"/>.
+    /// Whether this NPC regards the viewer's lead as friendly (<see cref="World.RegardsFriendly"/>: the green pointer). Filled for pointed and
+    /// inspected NPCs.
     /// </summary>
     [SnapshotBucket(SnapshotBucket.Seat)]
     public bool RegardsLeadFriendly { get; internal set; }
@@ -1411,9 +1473,9 @@ public sealed record WorldSnapshot(
     [SnapshotBucket(SnapshotBucket.Seat)]
     public Dialogue.DialogueRequest? DialogueRequest { get; init; }
     /// <summary>
-    /// The last camera cut to a character starting an announcement (the host acts on each object once; null: none).
+    /// The last camera cut to a character starting an announcement for the viewer's faction (the host acts on each cut once; null: none).
     /// </summary>
-    [SnapshotBucket(SnapshotBucket.Public)]
+    [SnapshotBucket(SnapshotBucket.Faction)]
     public Dialogue.CameraCut? CameraCut { get; init; }
     /// <summary>
     /// What the player knows of each placed town (<see cref="PlayerState.Towns"/>).
@@ -1513,7 +1575,7 @@ public sealed record WorldSnapshot(
     [SnapshotBucket(SnapshotBucket.Seat)]
     public long InventoriesClosed { get; init; }
     /// <summary>
-    /// Player-built buildings and construction sites, in creation order (docs/simulation.md "Buildings").
+    /// Player buildings and sites, in creation order on the server and by visible zone on a replica (docs/simulation.md "Buildings").
     /// </summary>
     [SnapshotBucket(SnapshotBucket.Public)]
     public IReadOnlyList<Construction.BuildingSnapshot> Buildings { get; init; } = [];
@@ -1523,8 +1585,22 @@ public sealed record WorldSnapshot(
     [SnapshotBucket(SnapshotBucket.Public)]
     public IReadOnlyList<Carriers.CarrierFloor> CarrierFloors { get; init; } = [];
     /// <summary>
-    /// Bumped when a building is added, completed, destroyed or removed (not on progress): the host diffs <see cref="Buildings"/> by id when it
-    /// changes.
+    /// Building streams in range on a replica, including empty zones. Null for a full world.
+    /// </summary>
+    internal IReadOnlySet<int>? BuildingView { get; set; }
+
+    /// <summary>
+    /// The revision for host caches. A replica can gain or lose sites without the world's structural revision changing.
+    /// </summary>
+    internal long VisibleBuildingsRevision => BuildingView is null ? BuildingsRevision : ReplicaBuildingsRevision;
+
+    /// <summary>
+    /// The replica's local structural revision, assigned before publishing the snapshot.
+    /// </summary>
+    internal long ReplicaBuildingsRevision { get; set; }
+
+    /// <summary>
+    /// Bumped when a building is added, completed, destroyed or removed (not on progress), world-wide.
     /// </summary>
     [SnapshotBucket(SnapshotBucket.Public)]
     public long BuildingsRevision { get; init; }
@@ -1558,6 +1634,7 @@ public sealed record WorldSnapshot(
     /// <summary>
     /// The town buildings' conditions below whole that code mods' damage left (<see cref="Locks.FixtureRegistry.Condition"/>), by building key.
     /// </summary>
+    [SnapshotBucket(SnapshotBucket.Public)]
     public IReadOnlyDictionary<string, float> TownBuildingConditions { get; init; } =
         System.Collections.ObjectModel.ReadOnlyDictionary<string, float>.Empty;
     /// <summary>
@@ -1592,6 +1669,12 @@ public sealed record WorldSnapshot(
     /// </summary>
     [SnapshotBucket(SnapshotBucket.Public)]
     public IReadOnlyList<Population.MapSquadSnapshot> MapSquads { get; init; } = [];
+
+    /// <summary>
+    /// Population, resident-faction and hostile-occupier figures for world map place tooltips (<see cref="Population.MapPlacePopulations"/>).
+    /// </summary>
+    [SnapshotBucket(SnapshotBucket.Public)]
+    public IReadOnlyList<Population.MapPlacePopulation> MapPlacePopulations { get; init; } = [];
     /// <summary>
     /// Loose items lying in the world (<see cref="Items.GroundItems"/>), oldest first.
     /// </summary>
@@ -1656,6 +1739,18 @@ public sealed record WorldSnapshot(
     /// </summary>
     [SnapshotBucket(SnapshotBucket.Faction)]
     public IReadOnlySet<string> OwnedTownBuildings { get; init; } = EmptySet;
+    /// <summary>
+    /// All outposts, town houses, outpost plots, house leases, and inn rentals involving the viewer's faction for remote plot management
+    /// (<see cref="Construction.FactionProperties"/>).
+    /// </summary>
+    [SnapshotBucket(SnapshotBucket.Faction)]
+    public IReadOnlyList<Construction.FactionPropertyEntry> FactionProperties { get; init; } = [];
+
+    /// <summary>
+    /// Recent property payments and income for this faction, including properties since sold.
+    /// </summary>
+    [SnapshotBucket(SnapshotBucket.Faction)]
+    public IReadOnlyList<Data.Save.PropertyTransaction> PropertyLedger { get; init; } = [];
     /// <summary>
     /// The town houses any player's faction owns (<see cref="Locks.FixtureRegistry.PlayedProperties"/>): indoor placement refuses those of another
     /// player's faction.
@@ -1855,6 +1950,16 @@ public sealed record WorldSnapshot(
     [SnapshotBucket(SnapshotBucket.Public)]
     public long WeatherRegionsRevision { get; init; }
     /// <summary>
+    /// The WEATHER record id forced by an admin (<see cref="DebugSetWeather"/>), or null when each region follows its own schedule.
+    /// </summary>
+    [SnapshotBucket(SnapshotBucket.Public)]
+    public string? ForcedWeatherId { get; init; }
+    /// <summary>
+    /// How often <see cref="ForcedWeatherId"/> was changed.
+    /// </summary>
+    [SnapshotBucket(SnapshotBucket.Public)]
+    public long ForcedWeatherRevision { get; init; }
+    /// <summary>
     /// The live effect zones that act on characters (burning, gas, dust: <see cref="IWeatherSource.Zones"/>).
     /// </summary>
     [SnapshotBucket(SnapshotBucket.Public)]
@@ -1876,7 +1981,7 @@ public sealed record WorldSnapshot(
     [SnapshotBucket(SnapshotBucket.Public)]
     public long TerrainPatchesRevision { get; init; }
     /// <summary>
-    /// The map patches in force (<see cref="Ground.WorldMaps.Patches"/>): paint, then biome, then area patches, each kind oldest first.
+    /// The map patches in force (<see cref="Ground.WorldMaps.Patches"/>): paint, then biome, then area, then clear patches, each kind oldest first.
     /// </summary>
     [SnapshotBucket(SnapshotBucket.Public)]
     public IReadOnlyList<Meitou.Data.World.MapPatch> MapPatches { get; init; } = [];
@@ -1885,6 +1990,48 @@ public sealed record WorldSnapshot(
     /// </summary>
     [SnapshotBucket(SnapshotBucket.Public)]
     public long MapPatchesRevision { get; init; }
+    /// <summary>
+    /// Virtual zone origin offset in whole zones (<see cref="Ground.WorldMaps.Patches"/>).
+    /// </summary>
+    [SnapshotBucket(SnapshotBucket.Public)]
+    public (int X, int Z) MapOrigin { get; init; }
+    /// <summary>
+    /// Monotonic counter incremented when <see cref="Ground.SetMapOrigin"/> includes a nonzero camera shift.
+    /// </summary>
+    [SnapshotBucket(SnapshotBucket.Public)]
+    public long MapOriginShiftSeq { get; init; }
+    /// <summary>
+    /// Cumulative camera shift offset in world units from <see cref="Ground.SetMapOrigin"/>.
+    /// </summary>
+    [SnapshotBucket(SnapshotBucket.Public)]
+    public (double X, double Z) MapOriginCameraOffset { get; init; }
+    /// <summary>
+    /// The map feature zone overrides in force (<see cref="Ground.WorldMapFeatures.Edits"/>), replicated from the level editor's Terrain Features
+    /// tool; the same list while unchanged.
+    /// </summary>
+    [SnapshotBucket(SnapshotBucket.Public)]
+    public IReadOnlyList<Meitou.Data.World.MapFeatureZoneEdit> MapFeatureEdits { get; init; } = [];
+    /// <summary>
+    /// How often <see cref="MapFeatureEdits"/> changed.
+    /// </summary>
+    [SnapshotBucket(SnapshotBucket.Public)]
+    public long MapFeatureEditsRevision { get; init; }
+    /// <summary>
+    /// The fog volume overrides in force (<see cref="Ground.WorldFogVolumes.Edits"/>), replicated from the level editor's Terrain Fog tool; empty
+    /// while unedited (<see cref="FogVolumeEditsActive"/> distinguishes an empty override from unedited).
+    /// </summary>
+    [SnapshotBucket(SnapshotBucket.Public)]
+    public IReadOnlyList<Meitou.Data.World.FogFeature> FogVolumeEdits { get; init; } = [];
+    /// <summary>
+    /// Whether <see cref="FogVolumeEdits"/> overrides the install's <c>fogfeatures.dat</c>.
+    /// </summary>
+    [SnapshotBucket(SnapshotBucket.Public)]
+    public bool FogVolumeEditsActive { get; init; }
+    /// <summary>
+    /// How often <see cref="FogVolumeEdits"/> changed.
+    /// </summary>
+    [SnapshotBucket(SnapshotBucket.Public)]
+    public long FogVolumeEditsRevision { get; init; }
     /// <summary>
     /// The state of every town building of the level data: its town, owner, destroyed flag and the name a save or town override gave it
     /// (<see cref="Publishing.LevelBuildingState"/>); the same list while unchanged.
@@ -1958,9 +2105,9 @@ public sealed record WorldSnapshot(
     [SnapshotBucket(SnapshotBucket.Faction)]
     public HaulReach HaulReach { get; init; }
     /// <summary>
-    /// The last prospecting result of the faction's characters (<see cref="World.Prospected"/>); null for none.
+    /// The last prospecting result ordered by the viewer's seat (<see cref="World.ProspectedOf"/>); null for none.
     /// </summary>
-    [SnapshotBucket(SnapshotBucket.Faction)]
+    [SnapshotBucket(SnapshotBucket.Seat)]
     public Production.ProspectReport? Prospected { get; init; }
     /// <summary>
     /// The present seats playing the faction that have characters selected, and whom (<see cref="Factions.SeatSelection"/>): the name tags name the
@@ -2019,6 +2166,7 @@ public sealed record WorldSnapshot(
     internal WorldSnapshot WithViewer(WorldSnapshot faction, WorldSnapshot seat) =>
         this with
         {
+            CameraCut = faction.CameraCut,
             Towns = faction.Towns,
             Camps = faction.Camps,
             KnownFactions = faction.KnownFactions,
@@ -2030,6 +2178,8 @@ public sealed record WorldSnapshot(
             CappedHeads = faction.CappedHeads,
             UnlockedBuildings = faction.UnlockedBuildings,
             OwnedTownBuildings = faction.OwnedTownBuildings,
+            FactionProperties = faction.FactionProperties,
+            PropertyLedger = faction.PropertyLedger,
             Research = faction.Research,
             OwnedTowns = faction.OwnedTowns,
             CraftStations = faction.CraftStations,
@@ -2038,13 +2188,13 @@ public sealed record WorldSnapshot(
             StandingsRevision = faction.StandingsRevision,
             FactionFormation = faction.FactionFormation,
             HaulReach = faction.HaulReach,
-            Prospected = faction.Prospected,
             TutorialFacts = faction.TutorialFacts,
             SeatSelections = faction.SeatSelections,
             MarketListings = faction.MarketListings,
             CoalitionMapPips = faction.CoalitionMapPips,
             ActivePings = faction.ActivePings,
             Viewer = seat.Viewer,
+            Prospected = seat.Prospected,
             ArrivalResult = seat.ArrivalResult,
             PointedVerbs = seat.PointedVerbs,
             Trade = seat.Trade,
@@ -2166,6 +2316,17 @@ public sealed record SquadView(int Id, string Name, IReadOnlyList<CharacterId> M
     /// "Ownership and leadership"); null: every player of the faction.
     /// </summary>
     public IReadOnlyList<int>? Controllers { get; init; }
+
+    /// <summary>
+    /// How many current faction members besides the owner are on the squad's control list while holding no seat in <see cref="WorldSnapshot.Players"/>.
+    /// </summary>
+    public int OfflineControllers { get; init; }
+
+    /// <summary>
+    /// Whose each member is (brought on joining, or the faction's from before anyone joined it), in member order. Zero for unclaimed, -1 for the
+    /// host's or those of a player without a seat, null when none are claimed.
+    /// </summary>
+    public IReadOnlyList<int>? JoinedWithSeats { get; init; }
 
     /// <summary>
     /// Whether the player of <paramref name="seat"/>, of the squad's faction, may control it: its owner (<paramref name="owner"/>), else one the

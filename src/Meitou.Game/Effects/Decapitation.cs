@@ -150,7 +150,7 @@ sealed class Decapitation(GameHost host)
             Blood = c.BloodAmounts,
         };
         _heads.Add(head);
-        characters.Prefetch(head.Look);
+        characters.Prefetch(head.Look, withHair: false);
         Spurt(from, look, start);
         while (_heads.Count > Math.Max(host.Config.GroundItemLimit, 1)) _heads.RemoveAt(0);
     }
@@ -218,7 +218,7 @@ sealed class Decapitation(GameHost host)
         UpdateSpurts();
         if (_heads.Count == 0 || host.ActiveCharacters is not { } characters) return;
 
-        double clock = host.Session.ShownTick + host.Session.SimulationAlpha;
+        double clock = host.Session.ShownTickPosition;
         float tick = (float)host.Session.Simulation.TickSeconds;
         foreach (var h in _heads)
         {
@@ -391,7 +391,7 @@ sealed class Decapitation(GameHost host)
     void UpdateSpurts()
     {
         if (_spurts.Count == 0) return;
-        double clock = host.Session.ShownTick + host.Session.SimulationAlpha;
+        double clock = host.Session.ShownTickPosition;
         float tick = (float)host.Session.Simulation.TickSeconds;
         for (int i = _spurts.Count - 1; i >= 0; i--)
         {

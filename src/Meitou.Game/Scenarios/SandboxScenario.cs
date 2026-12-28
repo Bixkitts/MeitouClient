@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Numerics;
+using Meitou.Data.Characters;
 using Meitou.Data.Fcs;
 using Meitou.Data.Gameplay;
 using Meitou.Data.World;
@@ -87,7 +88,8 @@ sealed class SandboxScenario(GameHost host)
     }
 
     /// <summary>
-    /// The CHARACTER record the sandbox spawns: the one asked for, else the first member of the default new-game start's squad.
+    /// The CHARACTER record the sandbox spawns: the one asked for, else the first member of the default new-game start's squad, else the race a
+    /// character without one takes (by id, since a mod or a translation can rename every record looked up by name).
     /// </summary>
     internal string SandboxRecord(Data.GameDatabase db)
     {
@@ -105,7 +107,8 @@ sealed class SandboxScenario(GameHost host)
             var plan = SquadFactory.Plan(db, SquadTemplate.From(record), 1, 0, 0, IWorldStates.None);
             if (plan.Members.FirstOrDefault(m => !m.IsAnimal) is { } member) return member.RecordId;
         }
-        return "Greenlander";
+
+        return CharacterGenerator.DefaultRaceId;
     }
 
     /// <summary>
@@ -349,8 +352,9 @@ sealed class SandboxScenario(GameHost host)
         }
 
         var tracked = host.Characters.Tracked(followed);
-        host.Session.Camera.MovePivot(new Vector2(tracked.Position.X, tracked.Position.Z));
-        var target = host.Characters.DrawnPosition(tracked) + new Vector3(0, KenshiCamera.TrackHeight, 0);
+        var drawn = host.Characters.TrackedPosition(tracked);
+        host.Session.Camera.MovePivot(new Vector2(drawn.X, drawn.Z), drawn.Y);
+        var target = drawn + new Vector3(0, KenshiCamera.TrackHeight, 0);
         host.Camera.Target = host.Config.FollowCameraOffset ? Offset(target, tracked.Id) : target;
     }
 
@@ -376,13 +380,9 @@ sealed class SandboxScenario(GameHost host)
         var characters = host.Session.CurrentSnapshot.Characters;
         if (characters.FirstOrDefault(c => c.Id == SandboxHero) is not { } hero) return;
         var drawn = host.Characters.DrawnPosition(hero);
-        var latest = hero.Position;
         if (!SandboxFoe.IsNone && characters.FirstOrDefault(c => c.Id == SandboxFoe) is { } foe)
-        {
             drawn = (drawn + host.Characters.DrawnPosition(foe)) / 2;
-            latest = (latest + foe.Position) / 2;
-        }
-        host.Session.Camera.MovePivot(new Vector2(latest.X, latest.Z));
+        host.Session.Camera.MovePivot(new Vector2(drawn.X, drawn.Z));
         host.Camera.Target = drawn;
     }
 

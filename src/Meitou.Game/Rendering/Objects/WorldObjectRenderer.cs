@@ -49,26 +49,19 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
     readonly ReflectedProgram _colourProg, _solidProg, _depthProg, _blendedProg;
 
     /// <summary>
-    /// The colour and solid programs lit without the sun shadows and probe GI (<see cref="LeanLighting"/>), made the first frame that has neither.
+    /// Colour and solid program variants compiled on first use (no-ground-blend, feedback, no-probes and lean lighting).
     /// </summary>
-    ReflectedProgram? _colourLean, _solidLean;
+    readonly Dictionary<(bool Solid, bool GroundBlend, bool Feedback, LightingMode Lighting), ReflectedProgram> _colourVariants = [];
 
     /// <summary>
-    /// Lean colour and solid variants compiled with <c>NO_GROUND_BLEND</c> for reflections, interiors, props and distant draws.
+    /// The ground band pass's programs by lighting mode (<see cref="RecordBand"/>, <see cref="BuildingLodShaders.BandNative(LightingMode)"/>).
     /// </summary>
-    ReflectedProgram? _colourNoBlend, _solidNoBlend, _colourLeanNoBlend, _solidLeanNoBlend;
+    readonly Dictionary<LightingMode, ReflectedProgram> _bandVariants = [];
 
     /// <summary>
-    /// The ground band pass's programs, full and lean (<see cref="RecordBand"/>, <see cref="BuildingLodShaders.BandNative"/>).
+    /// Feedback-recording variants of the startup colour, solid and blended programs.
     /// </summary>
-    ReflectedProgram? _band, _bandLean;
-
-    /// <summary>
-    /// Feedback-recording variants of the colour, solid, blended, lean and no-blend programs (used only on feedback-sampling frames; plain variants
-    /// run with zero storage-buffer overhead on all other frames).
-    /// </summary>
-    ReflectedProgram? _colourFb, _solidFb, _blendedFb, _colourLeanFb, _solidLeanFb, _colourNoBlendFb, _solidNoBlendFb, _colourLeanNoBlendFb,
-        _solidLeanNoBlendFb;
+    ReflectedProgram? _colourFb, _solidFb, _blendedFb;
 
     /// <summary>
     /// The objects' texture cache (decoded on workers, mip-streamed; <see cref="Textures"/>).
@@ -100,6 +93,11 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
     /// The meshes: decoded on workers, uploaded in steps through <see cref="_uploads"/>, unloaded after their idle time.
     /// </summary>
     readonly ObjectMeshCache _meshes;
+
+    /// <summary>
+    /// The <c>MapKind.Clear</c> patches last seen by <see cref="Update(Vector3, double)"/>.
+    /// </summary>
+    MapPatches _clearSeen = MapPatches.Empty(MapKind.Clear);
 
     /// <summary>
     /// Lays out the zones around the camera on worker threads, and keeps the landmarks and the loose instances (ghosts, farm plants).
@@ -182,7 +180,7 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
             _unloadedMeshes.Add(gpu);
             RemoveBatches(gpu);
         };
-        _streamer = new ObjectStreamer(objects, _meshes);
+        _streamer = new ObjectStreamer(objects, _meshes) { Removed = _loadingBuildings.Removed };
         Doors = new DoorPoses(this);
         Joints = new JointPoses(Rotors);
         Farms = new FarmPlants(_streamer);
@@ -210,6 +208,27 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
         foreach (var t in objects.DistantTowns)
             _towns.Add(new TownDraw { Town = t, Mesh = _meshes.Get(t.MeshPath, distant: true), Centre = t.Position });
     }
+
+    /// <summary>
+    /// Optional synthetic indoor room volume for the graphics test studio (<see cref="Scenarios.GraphicsStudio"/>): supplies <see cref="InteriorFor"/>
+    /// and <see cref="GiInteriorFocus"/> so DDGI room probes and traced indoor lamps operate inside the Cornell Box.
+    /// </summary>
+    internal InteriorVolume? StudioRoom { get; set; }
+
+    /// <summary>
+    /// Optional explicit material overrides for synthetic/studio placements, keyed by placement id or mesh path.
+    /// </summary>
+    internal Dictionary<string, SurfaceMaterial>? StudioMaterials { get; set; }
+
+    /// <summary>
+    /// The object mesh cache (exposed for registering procedural studio meshes).
+    /// </summary>
+    internal ObjectMeshCache MeshCache => _meshes;
+
+    /// <summary>
+    /// The object texture cache (exposed for registering procedural studio textures).
+    /// </summary>
+    internal WorldTextureCache TextureCache => _textureCache;
 
     /// <summary>
     /// Finds the textures of a mesh's parts (the <see cref="DebrisRenderer"/> shares it).
@@ -256,25 +275,15 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
         DisposeSelection();
         _colourProg.Dispose();
         _solidProg.Dispose();
-        _colourLean?.Dispose();
-        _solidLean?.Dispose();
-        _colourNoBlend?.Dispose();
-        _band?.Dispose();
-        _bandLean?.Dispose();
-        _solidNoBlend?.Dispose();
-        _colourLeanNoBlend?.Dispose();
-        _solidLeanNoBlend?.Dispose();
+        foreach (var variant in _colourVariants.Values) variant.Dispose();
+        foreach (var band in _bandVariants.Values) band.Dispose();
         _colourFb?.Dispose();
         _solidFb?.Dispose();
         _blendedFb?.Dispose();
-        _colourLeanFb?.Dispose();
-        _solidLeanFb?.Dispose();
-        _colourNoBlendFb?.Dispose();
-        _solidNoBlendFb?.Dispose();
-        _colourLeanNoBlendFb?.Dispose();
-        _solidLeanNoBlendFb?.Dispose();
+        _stageProg?.Dispose();
         _depthProg.Dispose();
         _blendedProg.Dispose();
+        _motionMeshes?.Dispose();
         _glassScene.Dispose();
         _nativeFrame.Dispose();
         _streamer.Dispose();
@@ -625,8 +634,10 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
         var previous = _objects.PutRuntime(placement);
         if (previous is not null && previous.Zone != placement.Zone)
         {
-            if (previous.DestroyedOverride is not null) _streamer.Reload([previous.Zone]);
-            else _streamer.RemoveRuntime(placement.Key, previous.InstanceId, previous.Zone);
+            if (previous.DestroyedOverride is not null && _objects.IsFixed(previous.Zone, previous.Key))
+                _streamer.Reload([previous.Zone]);
+            else
+                _streamer.RemoveRuntime(placement.Key, previous.InstanceId, previous.Zone);
         }
 
         bool replace = previous is not null ? previous.Zone == placement.Zone : _objects.IsFixed(placement.Zone, placement.Key);
@@ -639,8 +650,10 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
     public void RemoveRuntime(string instanceId)
     {
         if (_objects.RemoveRuntime(instanceId) is not { } removed) return;
-        if (removed.DestroyedOverride is not null) _streamer.Reload([removed.Zone]);
-        else _streamer.RemoveRuntime(instanceId, removed.InstanceId, removed.Zone);
+        if (removed.DestroyedOverride is not null && _objects.IsFixed(removed.Zone, removed.Key))
+            _streamer.Reload([removed.Zone]);
+        else
+            _streamer.RemoveRuntime(instanceId, removed.InstanceId, removed.Zone);
     }
 
     /// <summary>
@@ -649,6 +662,15 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
     public void SetCleared(BuildingPlacement placement, bool on)
     {
         if (_objects.SetCleared(placement.Key, on)) _streamer.Reload([placement.Zone]);
+    }
+
+    /// <summary>
+    /// The map features of a zone changed (the level editor): the zone is laid out again.
+    /// </summary>
+    public void FeaturesChanged(ZoneCoordinate zone)
+    {
+        _objects.InvalidateFeatures(zone);
+        _streamer.Reload([zone]);
     }
 
     /// <summary>
@@ -746,8 +768,8 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
             {
                 DropGhost(slot);
                 slot.Parts = parts;
-                slot.Base = [.. parts.Where(p => !p.Interior)];
-                foreach (var p in slot.Base) slot.Instances.Add(_streamer.MakeLoose(p));
+                slot.Base = [.. parts.Where(p => !p.RenderHidden)];
+                foreach (var p in slot.Base) slot.Instances.Add(_streamer.MakeLoose(p, inWorld: false));
             }
             slot.State = state;
             for (int i = 0; i < slot.Instances.Count; i++)
@@ -756,6 +778,8 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
                 var inst = slot.Instances[i];
                 inst.Placed = slot.Base[i] with { Transform = transform };
                 inst.Transform = transform;
+                if (inst.Gpu is null && inst.Mesh.Status == ObjectMesh.State.Resident && Resolve(inst))
+                    _streamer.Loose.Unresolved.Remove(inst);
                 inst.Centre = inst.Gpu is { } gpu ? Vector3.Transform(gpu.Centre, transform) : transform.Translation;
             }
         }
@@ -774,14 +798,24 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
     }
 
     /// <summary>
-    /// The ghosts' instances into the batches at their LOD levels, tinted by their state (or drawn in normal colours with white highlight + outline
-    /// masks when <see cref="MeitouGhosts"/> is set); an instance whose mesh was unloaded waits for it again.
+    /// Sun direction of the last main-view colour pass, reused by <see cref="DrawSelectionMasks"/> so post-process ghost previews match scene lighting.
+    /// </summary>
+    Vector3 _lastLightDir = Vector3.UnitY;
+
+    /// <summary>
+    /// The ghosts' instances into the batches at their LOD levels (Faithful mode), or directly into the post-process ghost mask
+    /// (<see cref="RecordGhostOutline"/>) when <see cref="MeitouGhosts"/> is set so Meitou ghosts and usage-node markers render with smooth true
+    /// alpha blending after GI, AO and upscaling without writing dithered depth into the scene.
     /// </summary>
     void DrawGhosts(Vector3 eye, Vector4[] frustum, long now)
     {
+        if (InReflection) return;
+
         bool meitou = MeitouGhosts;
         foreach (var slot in _ghostSlots)
         {
+            if (HasPendingGhostPart(slot)) continue;
+
             int tint = slot.State switch
             {
                 GhostState.Valid => BatchKind.Ghost,
@@ -789,9 +823,6 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
                 GhostState.UseNode => BatchKind.GhostMarker,
                 _ => BatchKind.GhostQueued,
             };
-            bool marker = slot.State == GhostState.UseNode;
-            bool queued = slot.State is GhostState.Queued or GhostState.QueuedSelected;
-            float coverage = meitou && !marker ? (queued ? 0.82f : 1.0f) : 0.65f;
             foreach (var inst in slot.Instances)
             {
                 if (inst.Gpu is not { } gpu) continue;
@@ -806,11 +837,27 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
                 DrawnInstances++;
                 int level = Math.Max(gpu.Curve.Select(Math.Max(value, 0) * LodBias), gpu.MinLevel);
 
-                Add(gpu, inst.Materials!, level, inst.Transform, 0, coverage, value, ghost: tint);
-                if (meitou && !marker)
-                    RecordGhostOutline(slot.State, gpu, inst.Materials!, level, inst.Transform, value, inst.Centre, inst.Radius);
+                if (meitou)
+                {
+                    RecordGhostOutline(slot.State, gpu, inst.Materials!, level, inst.Transform, value, BackCulled(inst.Placed), inst.Centre,
+                        inst.Radius);
+                    continue;
+                }
+
+                Add(gpu, inst.Materials!, level, inst.Transform, 0, 0.65f, value, ghost: tint);
             }
         }
+    }
+
+    /// <summary>
+    /// Whether any loadable part of <paramref name="slot"/> has not finished resolving yet (prevents partial interior debris from flashing before
+    /// its building shell resolves).
+    /// </summary>
+    static bool HasPendingGhostPart(GhostSlot slot)
+    {
+        foreach (var inst in slot.Instances)
+            if (inst.Gpu is null && inst.Mesh.Status != ObjectMesh.State.Failed) return true;
+        return false;
     }
 
     /// <summary>
@@ -1063,6 +1110,24 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
 
         // Under the loading screen (Covered) eight times the zones a frame, and 64 times the resolves: a save's first covered frames take up to a
         // second each, and at eight times its 11 000 instances took 3 s more.
+        var clear = TerrainEditLayer.Shared.Maps.Clear;
+        if (!ReferenceEquals(clear, _clearSeen))
+        {
+            var touched = new HashSet<ZoneCoordinate>();
+            foreach (var r in clear.ChangedSince(_clearSeen))
+            {
+                int x0 = Math.Max(0, r.Column0), x1 = Math.Min(WorldLayout.ZoneCount, r.Column1);
+                int z0 = Math.Max(0, r.Row0), z1 = Math.Min(WorldLayout.ZoneCount, r.Row1);
+                for (int z = z0; z < z1; z++)
+                    for (int x = x0; x < x1; x++) touched.Add(new ZoneCoordinate(x, z));
+            }
+            _clearSeen = clear;
+            if (touched.Count > 0)
+            {
+                _objects.InvalidateClearedZones(touched);
+                _streamer.Reload(touched);
+            }
+        }
         int scale = Covered ? 8 : 1, resolves = Covered ? 64 * 40 : 40;
         _streamer.Update(eye, streamRange, unlimited ? 64 : scale, Covered);
         ResolveTowns(eye);
@@ -1168,8 +1233,13 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
         // no longer needs them).
         foreach (var mesh in _markedMeshes) _meshes.Rebalance(mesh, mesh.NearPass);
         if (NoDistant) return;
+        var maps = TerrainEditLayer.Shared.Maps;
+        bool checkClear = !maps.Clear.IsEmpty;
         foreach (var t in _towns)
+        {
+            if (checkClear && maps.ClearsBuildings(WorldLayout.ZoneOf(t.Town.Position.X, t.Town.Position.Z))) continue;
             if (Vector3.Distance(eye, t.Centre) - t.Radius < DistantReach) t.Mesh.LastUsed = now;
+        }
         _ = _distantMaterial.Parts[0].Diffuse;
     }
 
@@ -1296,8 +1366,11 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
     void ResolveTowns(Vector3 eye)
     {
         if (NoDistant) return;
+        var maps = TerrainEditLayer.Shared.Maps;
+        bool checkClear = !maps.Clear.IsEmpty;
         foreach (var t in _towns)
         {
+            if (checkClear && maps.ClearsBuildings(WorldLayout.ZoneOf(t.Town.Position.X, t.Town.Position.Z))) continue;
             if (!t.Resolved && t.Mesh.Status == ObjectMesh.State.Resident)
             {
                 var g = t.Mesh.Gpu!;
@@ -1372,9 +1445,11 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
 
         // A part's look comes from the material the layout chose (which differs per town), else from the resolver's candidates.
         var key = inst.Placed.MeshPath;
-        var mkey = inst.Placed.Material is { } spec
-            ? (key.ToLowerInvariant(), inst.Placed.FarmPlant ? "farm" : "spec", spec.StringId)
-            : (key.ToLowerInvariant(), inst.Placed.Source.StringId, inst.Placed.Owner.StringId);
+        var mkey = StudioMaterials is { } sm && sm.ContainsKey(inst.Placed.PlacementId)
+            ? (key.ToLowerInvariant(), "studio", inst.Placed.PlacementId)
+            : inst.Placed.Material is { } spec
+                ? (key.ToLowerInvariant(), inst.Placed.FarmPlant ? "farm" : "spec", spec.StringId)
+                : (key.ToLowerInvariant(), inst.Placed.Source.StringId, inst.Placed.Owner.StringId);
         bool made = !_materialSets.TryGetValue(mkey, out var set);
         if (made) _materialSets[mkey] = set = MakeMaterials(inst.Placed, gpu);
         inst.Materials = set!;
@@ -1396,11 +1471,16 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
     {
         var result = new ObjectPartMaterial[gpu.Parts.Count];
         string source = $"'{placed.Source.Name}'", owner = $"'{placed.Owner.Name}'";
-        var chosen = placed.Material is not { } spec
+        SurfaceMaterial? studio = null;
+        if (StudioMaterials is { } sm)
+            _ = sm.TryGetValue(placed.PlacementId, out studio) || sm.TryGetValue(placed.MeshPath, out studio);
+        var chosen = studio ?? (placed.Material is not { } spec
             ? null
             : placed.FarmPlant
                 ? BuildingMaterial.FromFarmSpec(spec)
-                : BuildingMaterial.FromSpec(spec);
+                : spec.Type == Data.Fcs.FcsRecordType.MaterialSpecsClothing
+                    ? MaterialResolver.Clothing(spec)
+                    : BuildingMaterial.FromSpec(spec));
         for (int i = 0; i < gpu.Parts.Count; i++)
         {
             var m = chosen ?? _resolver.Candidates(placed.MeshPath, new OgreSubMesh { MaterialName = gpu.Parts[i].MaterialName })
@@ -1408,6 +1488,7 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
                         StringComparison.Ordinal) ? 1 : 0))
                 .FirstOrDefault();
             m = GlassBottles.Apply(m, placed.MeshPath, [placed.Source.StringId, placed.Owner.StringId], _assets);
+            m = ApplySidecarPbr(m);
             bool border = m?.BorderAddressing ?? false;
 
             // A map nothing can read is not loaded (<see cref="Material"/> never reads it): the normal map only with tangents, for an ALPHA
@@ -1441,9 +1522,50 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
                     && !placed.FarmPlant && !placed.Interior
                     && !(m?.Foliage ?? false) && !(m?.Emissive ?? false) && m?.Alpha != AlphaSource.Opacity,
                 MetalMap = m?.Metal is null ? null : _textureCache.Get(m.Metal, border, deferred: true),
+                MetalMap2 = wantSecond && m?.Metal2 is not null ? _textureCache.Get(m.Metal2, border, deferred: true) : null,
+                EmissiveMap = m?.EmissiveMap is null ? null : _textureCache.Get(m.EmissiveMap, border, deferred: true),
             };
         }
         return new ObjectMaterialSet(result);
+    }
+
+    /// <summary>
+    /// Resolves auto-detected standard PBR sidecars (<c>*_orm</c>, plus <c>*_emissive</c> when <c>*_orm</c> or an explicit ORM/RMA manifest is
+    /// active) for one resolved <see cref="SurfaceMaterial"/>. Explicit vanilla opt-outs and <see cref="PbrLayout.Mewa"/> records keep their own
+    /// channels untouched.
+    /// </summary>
+    SurfaceMaterial? ApplySidecarPbr(SurfaceMaterial? m)
+    {
+        if (m is null || m.ExplicitVanilla || m.Diffuse is null) return m;
+        if (!PbrMaterialMode.AnyObjectPbr) return m;
+
+        if (m.PbrLayout == PbrLayout.None)
+        {
+            string? orm = _assets.FindSidecar(m.Diffuse, "_orm");
+            if (orm is null) return m;
+
+            string? orm2 = m.Diffuse2 is null ? null : _assets.FindSidecar(m.Diffuse2, "_orm");
+            string? em = m.EmissiveMap ?? _assets.FindSidecar(m.Diffuse, "_emissive");
+            return m with
+            {
+                PbrLayout = PbrLayout.Orm,
+                Metal = orm,
+                Metal2 = orm2 ?? m.Metal2,
+                EmissiveMap = em,
+                EmissiveMult = PbrMaterialMode.DefaultRgbEmissiveMult,
+            };
+        }
+
+        if (m.PbrLayout is PbrLayout.Orm or PbrLayout.Rma)
+        {
+            string? mask1 = m.Metal ?? _assets.FindSidecar(m.Diffuse, "_orm");
+            string? mask2 = m.Metal2 ?? (m.Diffuse2 is null ? null : _assets.FindSidecar(m.Diffuse2, "_orm"));
+            string? em = m.EmissiveMap ?? _assets.FindSidecar(m.Diffuse, "_emissive");
+            if (mask1 == m.Metal && mask2 == m.Metal2 && em == m.EmissiveMap) return m;
+            return m with { Metal = mask1, Metal2 = mask2, EmissiveMap = em };
+        }
+
+        return m;
     }
 
     /// <summary>
@@ -1479,26 +1601,60 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
     /// one included, and light the open site as a closed room). An instance past its own part distance (<see cref="ObjectStreamer.Instance.Limit"/>),
     /// which the frame does not draw, is not traced either.
     /// </summary>
-    internal IEnumerable<ObjectStreamer.Instance> RayInstances(Vector3 eye, float range)
+    /// <summary>
+    /// Fills <paramref name="into"/> with the traced scene's objects within <paramref name="range"/> of <paramref name="eye"/> without iterator
+    /// allocations.
+    /// </summary>
+    internal void RayInstances(Vector3 eye, float range, List<ObjectStreamer.Instance> into)
     {
+        into.Clear();
         foreach (var zone in _streamer.AllZones)
         {
             if (ObjectStreamer.ZoneDistance(zone.X0, zone.Z0, eye) > range) continue;
             foreach (var inst in zone.Real)
                 if (inst.Gpu is not null && inst.Materials is not null && WithinRay(inst, eye, range) && !LeftOutOfRays(inst.Placed) && !ClosedAround(inst)
                         && !UnderConstruction(inst) && !Arriving(inst))
-                    yield return inst;
+                    into.Add(inst);
         }
         if (_streamer.LandmarkZone is { } landmarks)
             foreach (var inst in landmarks.Real)
                 if (inst.Gpu is not null && inst.Materials is not null && WithinRay(inst, eye, range) && !LeftOutOfRays(inst.Placed) && !ClosedAround(inst)
                         && !Arriving(inst))
-                    yield return inst;
+                    into.Add(inst);
 
         // The loose instances: the farms' plants (FarmPlants) and the moved meshes (MovingMeshes, the code mods'), at this frame's transforms.
+        // Placement ghosts, offscreen icon props and stage props have InWorld = false so GI and traced shadows ignore them.
         foreach (var inst in _streamer.Loose.Real)
-            if (inst.Gpu is not null && inst.Materials is not null && Vector3.Distance(inst.Centre, eye) - inst.Radius <= range
-                && !LeftOutOfRays(inst.Placed) && !Arriving(inst)) yield return inst;
+            if (inst.InWorld && inst.Gpu is not null && inst.Materials is not null && Vector3.Distance(inst.Centre, eye) - inst.Radius <= range
+                && !LeftOutOfRays(inst.Placed) && !Arriving(inst)) into.Add(inst);
+    }
+
+    /// <summary>
+    /// Adds the bounding spheres (xyz centre, w radius) of the static objects that may be drawn within <paramref name="reach"/> of
+    /// <paramref name="at"/>, whatever the view: the zones' objects and stand-ins, the landmarks, the crops and the moved meshes.
+    /// </summary>
+    internal void StandingNear(Vector3 at, float reach, List<Vector4> spheres)
+    {
+        // No object reaches half a zone past its own.
+        foreach (var zone in _streamer.AllZones)
+        {
+            if (ObjectStreamer.ZoneDistance(zone.X0, zone.Z0, at) > reach + WorldLayout.ZoneSize / 2) continue;
+            AddStanding(zone.Real, at, reach, spheres);
+            AddStanding(zone.Stand, at, reach, spheres);
+        }
+
+        if (_streamer.LandmarkZone is { } landmarks) AddStanding(landmarks.Real, at, reach, spheres);
+        AddStanding(_streamer.Loose.Real, at, reach, spheres);
+    }
+
+    /// <summary>
+    /// Adds the spheres of the resolved <paramref name="instances"/> within <paramref name="reach"/> of <paramref name="at"/>.
+    /// </summary>
+    static void AddStanding(List<ObjectStreamer.Instance> instances, Vector3 at, float reach, List<Vector4> spheres)
+    {
+        foreach (var inst in instances)
+            if (inst.InWorld && inst.Gpu is not null && Vector3.Distance(inst.Centre, at) - inst.Radius <= reach)
+                spheres.Add(new Vector4(inst.Centre, inst.Radius));
     }
 
     /// <summary>
@@ -1686,21 +1842,32 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
     /// <summary>
     /// The nearest distance along the ray at which it enters a loaded building seen from outside (not in <see cref="InteriorView"/>), within
     /// <paramref name="maxDistance"/>: characters and items beyond it are hidden from the pointer. One does not hide what is drawn in the open on it
-    /// at <paramref name="maxDistance"/> (<see cref="InteriorVolume.InTheOpen"/>): a character on its roof when <paramref name="drawn"/> (the caller
-    /// picks only drawn ones, #1750), else an object of its own drawn while it is closed (<see cref="DrawnFurnitureAt"/>: a bed on its roof, #1376).
+    /// at <paramref name="maxDistance"/> (<see cref="InteriorVolume.InTheOpen(Vector3, Vector3, float, bool)"/>): a character on its roof (#1750)
+    /// or under a warehouse canopy (#3174) when <paramref name="drawn"/>, else an object drawn while closed (<see cref="DrawnFurnitureAt"/>, #1376).
     /// Null when none is in the way.
     /// </summary>
-    public float? ClosedBuildingHit(Vector3 origin, Vector3 direction, float maxDistance, bool drawn)
+    public float? ClosedBuildingHit(Vector3 origin, Vector3 direction, float maxDistance, bool drawn) =>
+        ClosedBuildingHit(origin, direction, maxDistance, drawn, false);
+
+    /// <summary>
+    /// <see cref="ClosedBuildingHit(Vector3, Vector3, float, bool)"/>, where with <paramref name="ownInside"/> a building that holds the target at
+    /// <paramref name="maxDistance"/> does not hide it: the player's site inside a closed house, as the original takes what stands inside a
+    /// whole-shown interior of the player's though it is not visible (docs/game/ui-input.md "Building picking and selection", #3042).
+    /// </summary>
+    public float? ClosedBuildingHit(Vector3 origin, Vector3 direction, float maxDistance, bool drawn, bool ownInside)
     {
         if (HiddenSurfaceBuilding is not null) return null;
+
+        var at = origin + direction * maxDistance;
         float? best = null;
         foreach (var zone in _streamer.AllZones)
         {
             foreach (var room in zone.Interiors)
             {
                 if (InteriorView.ContainsKey(room.PlacementId) || RoomCutAway(room)) continue;
+                if (ownInside && room.Contains(at)) continue;
                 if (room.MaskHit(origin, direction, best ?? maxDistance) is not { } t) continue;
-                if (room.InTheOpen(origin, direction, maxDistance) && (drawn || DrawnFurnitureAt(room, origin + direction * maxDistance))) continue;
+                if (room.InTheOpen(origin, direction, maxDistance, character: drawn) && (drawn || DrawnFurnitureAt(room, at))) continue;
 
                 best = t;
             }
@@ -1833,12 +2000,14 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
     /// <summary>
     /// The loaded mask of a building or one of its layout objects (building id / item id).
     /// </summary>
-    public InteriorVolume? InteriorFor(string placementId) => _streamer.Rooms.For(placementId);
+    public InteriorVolume? InteriorFor(string placementId) =>
+        StudioRoom is { } sr && placementId.StartsWith(sr.PlacementId, StringComparison.Ordinal) ? sr : _streamer.Rooms.For(placementId);
 
     /// <summary>
     /// The loaded mask of a building or one of its layout objects (building id / item id); includes ruins when <paramref name="ruins"/> is set.
     /// </summary>
-    public InteriorVolume? InteriorFor(string placementId, bool ruins) => _streamer.Rooms.For(placementId, ruins);
+    public InteriorVolume? InteriorFor(string placementId, bool ruins) =>
+        StudioRoom is { } sr && placementId.StartsWith(sr.PlacementId, StringComparison.Ordinal) ? sr : _streamer.Rooms.For(placementId, ruins);
 
     /// <summary>
     /// The loaded mask of the building a placed fixture names as its parent: a site's id or a level building's bare instance id (what a fixture in
@@ -1846,12 +2015,27 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
     /// </summary>
     internal InteriorVolume? ContainerFor(string parent, Vector3 near) => _streamer.Rooms.ContainerFor(parent, near);
 
+    /// <inheritdoc/>
+    InteriorVolume? IObjectSpace.ContainerFor(string parent, Vector3 near) => ContainerFor(parent, near);
+
     /// <summary>
-    /// Whether a building's mask meshes cut: it has some, they do not hold its own ground while <see cref="KeepHeldGround"/>, and the building is
-    /// drawn (one still streaming in would open a hole in the ground with no floor over it, <see cref="Arriving"/>).
+    /// Whether a building's mask meshes cut now: the building is one whose mask cuts (<see cref="CutsItsGround"/>), and it is drawn (one still
+    /// streaming in would open a hole in the ground with no floor over it, <see cref="Arriving"/>).
     /// </summary>
-    bool MaskUsed(InteriorVolume v) => v.MaskMeshes.Count > 0 && !(KeepHeldGround && v.MaskHoldsGround) && !BuildingArriving(v.PlacementId)
-        && !BuildingFadingIn(v.PlacementId);
+    bool MaskUsed(InteriorVolume v) => CutsItsGround(v) && !BuildingArriving(v.PlacementId) && !BuildingFadingIn(v.PlacementId);
+
+    /// <summary>
+    /// Whether the terrain and the map features are cut out of a building's rooms once it is drawn: it has mask meshes, and they do not hold its
+    /// own ground while <see cref="KeepHeldGround"/>.
+    /// </summary>
+    internal bool CutsItsGround(InteriorVolume v) => v.MaskMeshes.Count > 0 && !(KeepHeldGround && v.MaskHoldsGround);
+
+    /// <summary>
+    /// The room round a lamp at <paramref name="p"/> (<paramref name="known"/>, the room it belongs to, else the one it stands in) whose mask cuts
+    /// rocks, plants and ground out of the picture: they must not shadow the lamp there (docs/render-lights.md "Lamp tiles"). Null for none.
+    /// </summary>
+    internal InteriorVolume? CutRoomAt(Vector3 p, InteriorVolume? known) =>
+        (known ?? InteriorAt(p)) is { } room && CutsItsGround(room) ? room : null;
 
     /// <summary>
     /// Whether building <paramref name="placementId"/> is still fading in (<see cref="AppearWeight"/>): its mask does not cut the ground yet, which
@@ -1876,7 +2060,7 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
             {
                 bool used = MaskUsed(v);
                 bool held = !used && heldGround is not null && !v.IsGateway
-                    && ((KeepHeldGround && v.MaskHoldsGround) || (v.MaskMeshes.Count == 0 && v.InteriorTerrain));
+                    && ((KeepHeldGround && v.MaskHoldsGround) || v.UnmaskedTerrain);
                 if ((!used && !held) || v.Footprint.Length == 0) continue;
                 float nearest = float.MaxValue;
                 foreach (var p in v.Footprint) nearest = MathF.Min(nearest, Vector2.DistanceSquared(p, q));
@@ -1893,6 +2077,7 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
     /// </summary>
     internal Vector3? GiInteriorFocus(Vector3 target)
     {
+        if (StudioRoom is { } sr) return new Vector3(target.X, Math.Clamp(target.Y, sr.YMin, sr.YMax), target.Z);
         if (InteriorView.Count == 0) return null;
         foreach (var zone in _streamer.AllZones)
             foreach (var room in zone.Interiors)
@@ -1909,12 +2094,6 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
             }
         return null;
     }
-
-    /// <summary>
-    /// Whether the instance stands in a loaded building's interior (<see cref="InteriorAt(Vector3, float)"/>), kept on it until the interiors or its
-    /// place change: every view (the camera's, each shadow cascade's, the reflection's) asks it of each piece of furniture.
-    /// </summary>
-    bool InInterior(ObjectStreamer.Instance inst) => InteriorOf(inst).Inside;
 
     /// <summary>
     /// Whether a ray's hit on the instance is lit as an interior (<see cref="IndoorFurniture"/>), for the traced scene's records.
@@ -1937,18 +2116,21 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
         && InteriorView.TryGetValue(p.PlacementId, out int shown) && (p.Floor <= shown || p.DoorIndex >= 0);
 
     /// <summary>
-    /// Whether the instance's building keeps its rooms in its shell (<see cref="InteriorVolume.ShellHoldsRooms"/>): its faces turned up are the
-    /// rooms' floors, not the street's ledges. False when its own volume is not found round the instance.
+    /// Whether the instance's building keeps this floor's rooms in its shell (<see cref="InteriorVolume.ShellHoldsFloor"/>): its faces turned up are
+    /// the room's floors (such as the Ash Dome or the Ancient Lab's upper floors 1 and 2, whose floor slabs sit in <c>parts</c> rather than
+    /// <c>interior</c>), not the street's ledges. False on unwalkable roofs and when its own volume is not found round the instance.
     /// </summary>
-    bool ShellHoldsRooms(ObjectStreamer.Instance inst)
+    bool ShellHoldsRooms(ObjectStreamer.Instance inst, GpuObjectMesh gpu)
     {
         var p = inst.Placed;
-        return InteriorAt(inst.Transform.Translation, 2, p.PlacementId) is { ShellHoldsRooms: true } own && own.PlacementId == p.PlacementId;
+        if (p.Source.GetBool("is unwalkable roof")) return false;
+        return InteriorAt(inst.Transform.Translation, 2, p.PlacementId) is { } own && own.PlacementId == p.PlacementId
+            && own.ShellHoldsFloor(p.Floor, in inst.Transform, gpu.Min, gpu.Max);
     }
 
     /// <summary>
-    /// Whether the instance takes the indoor GI (docs/render-gi.md): a building's interior part, its layout furniture inside a hull, or a building of
-    /// its own (furniture or a station the player placed) standing in another building's hull; a building in its own hull is its outside.
+    /// Whether the instance takes the indoor GI (docs/render-gi.md): a building's interior part, its covered layout furniture, or a building of
+    /// its own (furniture or a station the player placed) under another building's cover. A walkable roof lies inside its hull but takes outdoor light.
     /// </summary>
     bool IndoorFurniture(ObjectStreamer.Instance inst)
     {
@@ -1967,12 +2149,13 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
             return true;
         }
 
-        if (p.ParentPlacementId is not null) return InInterior(inst);
+        if (p.ParentPlacementId is not null) return InteriorOf(inst) is { Inside: true, Covered: true };
 
         // A loose item on a shelf or a floor indoors is lit as the room is: the hybrid GI's cache gave it nothing and, without the indoor floor, it
         // read pitch black.
-        return (p.Kind == PlacedKind.BuildingPart || p.Kind == PlacedKind.Item) && InteriorOf(inst) is { Inside: true, Building: { } holder }
-            && holder != p.PlacementId;
+        if (p.Kind is not (PlacedKind.BuildingPart or PlacedKind.Item)) return false;
+
+        return InteriorOf(inst) is { Inside: true, Covered: true, Building: { } holder } && holder != p.PlacementId;
     }
 
     /// <summary>
@@ -1981,10 +2164,14 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
     /// </summary>
     ObjectStreamer.InteriorAnswer InteriorOf(ObjectStreamer.Instance inst)
     {
-        var at = inst.Transform.Translation;
+        // A raised gate can reach the floor above. Testing that pose hides the leaf before DrawReal can pose it closed again.
+        var at = inst.Placed.DoorIndex >= 0 ? inst.Placed.Transform.Translation : inst.Transform.Translation;
         if (inst.Interior is { } known && known.Version == _streamer.InteriorVersion && known.At == at) return known;
 
-        return inst.Interior = InteriorAnswerAt(at, inst.Placed.ContainerId, inst.Placed.OutsideWhenUncovered);
+        var part = inst.Placed;
+        bool checkCover = part.OutsideWhenUncovered || part.ParentPlacementId is not null || part.Kind is PlacedKind.BuildingPart or PlacedKind.Item;
+
+        return inst.Interior = InteriorAnswerAt(at, part.ContainerId, checkCover);
     }
 
     /// <summary>
@@ -2006,9 +2193,9 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
 
     /// <summary>
     /// Where a point stands among the interiors: inside a hull or not, the building holding it (<paramref name="containerId"/>'s where it reaches
-    /// the point) and its floor there, and whether that one covers it (asked only when <paramref name="outsideWhenUncovered"/>).
+    /// the point) and its floor there, and whether that one covers it (asked only when <paramref name="checkCover"/>).
     /// </summary>
-    ObjectStreamer.InteriorAnswer InteriorAnswerAt(Vector3 at, string? containerId, bool outsideWhenUncovered)
+    ObjectStreamer.InteriorAnswer InteriorAnswerAt(Vector3 at, string? containerId, bool checkCover)
     {
         bool inside = InteriorAt(at) is not null;
 
@@ -2016,7 +2203,7 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
         // placed inside another takes that one's hull where it reaches it (a neighbour's within the margin is not its holder).
         var holder = InteriorAt(at, 2, containerId);
         // Where the holder's floor collision is not known, what it holds stays inside, as before.
-        bool covered = outsideWhenUncovered && holder is not null && (!holder.KnowsCover || holder.Covered(at));
+        bool covered = checkCover && holder is not null && (!holder.KnowsCover || holder.Covered(at));
         return new(_streamer.InteriorVersion, at, inside, holder?.PlacementId, holder?.FloorAt(at) ?? 0, covered);
     }
 
@@ -2092,7 +2279,8 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
     /// Whether building <paramref name="placementId"/> is currently closed (not in <see cref="InteriorView"/> and not an open construction site).
     /// </summary>
     internal bool IsClosedBuilding(string placementId) =>
-        !InteriorView.ContainsKey(placementId) && _construction?.ContainsKey(placementId) != true;
+        (StudioRoom is null || placementId != StudioRoom.PlacementId)
+        && !InteriorView.ContainsKey(placementId) && _construction?.ContainsKey(placementId) != true;
 
     /// <summary>
     /// Whether a building placed inside another (<see cref="PlacedMesh.Contained"/>) is hidden: the building whose hull holds it shows its outside
@@ -2188,7 +2376,8 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
     /// id,
     /// <see cref="PlacedMesh.ContainerId"/>) when its volume is one of those containing the point.
     /// </summary>
-    InteriorVolume? InteriorAt(Vector3 p, float margin, string? prefer) => _streamer.Rooms.At(p, margin, prefer);
+    InteriorVolume? InteriorAt(Vector3 p, float margin, string? prefer) =>
+        StudioRoom is { } sr && sr.Contains(p, margin) ? sr : _streamer.Rooms.At(p, margin, prefer);
 
     /// <summary>
     /// Whether the interior view leaves a building part out: an interior part (or inside-only furniture) of a building seen from outside, or, in the
@@ -2199,6 +2388,7 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
     bool InteriorHidden(PlacedMesh p)
     {
         if (OutOfIsolation(p)) return true;
+        if (StudioRoom is { } sr && (p.ParentPlacementId ?? p.PlacementId).StartsWith(sr.PlacementId, StringComparison.Ordinal)) return false;
         if (InteriorDebug.HideMesh is { } hide && p.Kind == PlacedKind.BuildingPart && p.MeshPath.Contains(hide, StringComparison.OrdinalIgnoreCase))
             return true;
         if (p.Kind != PlacedKind.BuildingPart) return false;
@@ -2294,7 +2484,9 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
     /// What <see cref="InteriorHidden"/> leaves out whatever the viewed floor: an interior part of a building not in the interior view.
     /// </summary>
     bool OutsideHidden(PlacedMesh p) =>
-        OutOfIsolation(p) || p.Kind == PlacedKind.BuildingPart && p.Interior && !InteriorView.ContainsKey(p.ParentPlacementId ?? p.PlacementId);
+        OutOfIsolation(p) || p.Kind == PlacedKind.BuildingPart && p.Interior
+        && (StudioRoom is null || !(p.ParentPlacementId ?? p.PlacementId).StartsWith(StudioRoom.PlacementId, StringComparison.Ordinal))
+        && !InteriorView.ContainsKey(p.ParentPlacementId ?? p.PlacementId);
 
     /// <summary>
     /// A point's last <see cref="InteriorAt(Vector3, ref InteriorMemo)"/> answer, kept by the asker (a character): good while the interiors are the
@@ -2415,6 +2607,7 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
         if (Moving.Count > 0 && !_landmarksOnly && _casters != DepthCasters.Still) DrawMoving(real, eye, frustum, options, now);
 
         // The placement ghost (Build mode): its parts at the cursor, dithered and tinted green or red; not in a shadow or the landmarks-only pass.
+        if (!_depthPass && !InReflection) _lastLightDir = light;
         if (_ghostsDrawn && !_depthPass && !_landmarksOnly) DrawGhosts(eye, frustum, now);
         if (!NoDistant && !_landmarksOnly && still) DrawTowns(eye, frustum, now);
 
@@ -2512,9 +2705,12 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
     /// </summary>
     void DrawTowns(Vector3 eye, Vector4[] frustum, long now)
     {
+        var maps = TerrainEditLayer.Shared.Maps;
+        bool checkClear = !maps.Clear.IsEmpty;
         foreach (var t in _towns)
         {
             if (t.Mesh.Gpu is not { } gpu) continue;
+            if (checkClear && maps.ClearsBuildings(WorldLayout.ZoneOf(t.Town.Position.X, t.Town.Position.Z))) continue;
             float value = Vector3.Distance(t.Centre, eye) - t.Radius;
             if (value >= DistantReach || !FrustumTests.SphereVisible(frustum, t.Centre, t.Radius) || MirrorCull?.Invoke(t.Centre, t.Radius) == false
                 || FogCull?.Hidden(t.Centre, t.Radius, FogVolumes.CullKind.Objects) == true) continue;
@@ -2598,6 +2794,15 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
 
         if (inst.TerrainMode && options.Textures)
         {
+            // Selected TERRAIN-mode map features (level editor) also feed the selection mask so they show an outline.
+            if (!_depthPass && _selecting.Count > 0 && inst.Materials is { } materials && SelectingKey(inst.Placed) is { } selectedTerrainKey)
+            {
+                var blend = gpu.Curve.Blend(lodValue * LodBias);
+                if (gpu.MinLevel > 0) blend = new LodBlend(Math.Max(blend.Lower, gpu.MinLevel), Math.Max(blend.Upper, gpu.MinLevel), blend.T);
+                _selectionDraws.Add(new(selectedTerrainKey, gpu, materials, blend, inst.Transform, w, value, BackCulled(inst.Placed), false,
+                    inst.Centre, inst.Radius));
+            }
+
             // The terrain shader's path: one draw each, no fading, the level the game would pick.
             int level = gpu.Curve.Select(lodValue * LodBias);
             var g = gpu.Manual[level] ?? gpu;
@@ -2661,7 +2866,7 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
         m.M34 = (IndoorFurniture(inst) ? 1 : 0)
             + (!_depthPass && EmissiveDark is { } dark && dark(inst.Placed.ParentPlacementId ?? inst.Placed.PlacementId) ? 2 : 0)
             + (_depthPass || !ViewedShell(inst.Placed) ? 0
-                : ShellHoldsRooms(inst) ? 0.75f
+                : ShellHoldsRooms(inst, gpu) ? 0.75f
                 : 0.5f);
 
         // Another spare component, M44: 1, or for a construction site BuildingLodShaders.ScaffoldBase + its look's f, or a negative packed tint
@@ -2707,15 +2912,15 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
     /// w).
     /// </summary>
     void AddLevels(GpuObjectMesh gpu, ObjectMaterialSet materials, LodBlend blend, Matrix4x4 m, float weight, float near, bool backCull, bool site,
-        bool highlight = false, bool cut = false)
+        bool highlight = false, bool cut = false, int ghost = 0)
     {
         if (!blend.IsBlending)
         {
-            Add(gpu, materials, blend.Lower, m, 0, weight >= 0.999f ? 2 : weight, near, backCull, site, highlight: highlight, cut: cut);
+            Add(gpu, materials, blend.Lower, m, 0, weight >= 0.999f ? 2 : weight, near, backCull, site, highlight: highlight, cut: cut, ghost: ghost);
             return;
         }
-        Add(gpu, materials, blend.Upper, m, 0, blend.T * weight, near, backCull, site, highlight: highlight, cut: cut);
-        Add(gpu, materials, blend.Lower, m, blend.T * weight, weight, near, backCull, site, highlight: highlight, cut: cut);
+        Add(gpu, materials, blend.Upper, m, 0, blend.T * weight, near, backCull, site, highlight: highlight, cut: cut, ghost: ghost);
+        Add(gpu, materials, blend.Lower, m, blend.T * weight, weight, near, backCull, site, highlight: highlight, cut: cut, ghost: ghost);
     }
 
     /// <summary>
@@ -3099,7 +3304,7 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
                 else
                 {
                     var pm = b.Materials.Parts[Math.Min(i, b.Materials.Parts.Length - 1)];
-                    Material(ref d, gp, pm, options);
+                    Material(ref d, gp, pm, options, untextured: b.Ghost == 4);
 
                     // The placement ghost: usage-node markers (4) always use the flat green tint (no surface texture); Faithful mode tints via positive
                     // RGB; Meitou mode uses negative-x sentinel modes for normal colours + white sheen.
@@ -3121,7 +3326,7 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
                     }
 
                     // A part whose diffuse map is not resident yet is drawn plain grey (pop-in the benchmark counts).
-                    if (!_depthPass && options.Textures && d.Diffuse == 0 && pm.WantsDiffuse) _untexturedDraws++;
+                    if (!_depthPass && options.Textures && b.Ghost != 4 && d.Diffuse == 0 && pm.WantsDiffuse) _untexturedDraws++;
                     bool dithered = d.Push.AlphaSource == (int)AlphaSource.Opacity;
                     d.TwoSided = pm.Material is { DoubleSided: true };
                     d.Solid = !_depthPass && !b.Fading && !b.Cut && d.Push.AlphaThreshold == 0f && !dithered;
@@ -3172,12 +3377,13 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
 
     /// <summary>
     /// A part's material into a draw: the texture keys the options and the part's vertex streams allow, and the push block's material fields.
+    /// Set <paramref name="untextured"/> for usage-node markers so their placeholder missing-texture diffuse is ignored.
     /// </summary>
-    static void Material(ref ObjDraw d, GpuObjectPart gp, ObjectPartMaterial pm, WorldRenderOptions options)
+    static void Material(ref ObjDraw d, GpuObjectPart gp, ObjectPartMaterial pm, WorldRenderOptions options, bool untextured = false)
     {
         var m = pm.Material;
         uint diffuse = pm.Diffuse;
-        bool textured = options.Textures && diffuse != 0;
+        bool textured = !untextured && options.Textures && diffuse != 0;
         uint normalId = textured ? pm.Normal : 0;
         bool normal = options.NormalMaps && textured && normalId != 0 && gp.HasTangents;
         uint diffuse2 = textured ? pm.Diffuse2 : 0;
@@ -3192,17 +3398,21 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
         d.Diffuse2 = dual || seeThrough ? diffuse2 : 0;
         d.Normal2 = dual ? pm.Normal2 : 0;
         d.Metal = textured ? pm.Metal : 0;
+        d.Metal2 = dual ? pm.Metal2 : 0;
+        d.EmissiveTex = textured ? pm.EmissiveTex : 0;
         bool noCutMap = alpha == AlphaSource.NormalAlpha && normalId == 0 || alpha == AlphaSource.Opacity && !seeThrough;
         if (!textured || noCutMap) alpha = AlphaSource.None;
 
         // The cut-out and emissive masks are the normal map's alpha: sampled whenever the map exists (the lighting checks for tangents itself).
         bool cut = alpha == AlphaSource.NormalAlpha;
-        bool emissive = textured && normalId != 0 && (m?.Emissive ?? false);
+        var pbrLayout = m?.PbrLayout ?? PbrLayout.None;
+        bool pbrMask = pbrLayout != PbrLayout.None;
+        bool emissive = textured && (pbrMask || normalId != 0) && (m?.Emissive ?? false);
         var tile = m?.Tile ?? Vector2.One;
         ref var pc = ref d.Push;
         pc.NormalSwizzled = pm.Swizzled ? 1u : 0u;
         pc.HasDiffuse = textured ? 1u : 0u;
-        pc.HasNormal = normal || cut || emissive ? 1u : 0u;
+        pc.HasNormal = normal || cut || (emissive && !pbrMask) ? 1u : 0u;
         pc.HasDual = dual ? 1u : 0u;
         pc.Triplanar = textured && (m?.Triplanar ?? false) ? 1u : 0u;
         pc.Tile = tile;
@@ -3214,7 +3424,9 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
         pc.Emissive = emissive ? 1u : 0u;
         pc.UseVertexColour = gp.HasColours && (m?.VertexColours ?? false) ? 1u : 0u;
         pc.Specular = textured ? m?.SpecularMult ?? 1 : 0.3f;
-        pc.Spare = (pm.Dust ? MeshSurface.Dust : 0u) | (m?.Foliage ?? false ? MeshSurface.Foliage : 0u)
+        pc.FadeMode |= ((int)pbrLayout << 3) | (m?.OpenGlNormals ?? false ? 32 : 0);
+        uint emissiveMultBits = PbrMaterialMode.PackEmissiveMult8(m?.EmissiveMult ?? PbrMaterialMode.DefaultRgbEmissiveMult) << 24;
+        pc.Spare = emissiveMultBits | (pm.Dust ? MeshSurface.Dust : 0u) | (m?.Foliage ?? false ? MeshSurface.Foliage : 0u)
             | (m?.Dust ?? false ? MeshSurface.TriplanarDust : 0u)
             | (textured && MetalTextures.Enabled && MetalTextures.Holds(m?.Diffuse) ? MeshSurface.MetalByTexture : 0u)
             | (seeThrough && m!.BuiltInGlass ? MeshSurface.Glass : 0u);
@@ -3284,8 +3496,9 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
             pc.Normal = Texture(d.Normal);
             pc.Diffuse2 = Texture(d.Diffuse2);
             pc.Normal2 = Texture(d.Normal2);
-            pc.MetalMap = d.Metal == 0 ? 0 : Texture(d.Metal) + 1;
-            pc.Spare = (pc.Spare & 0xFFu) | (_scaffoldGrid is { Key: not 0 } grid ? (Texture(grid.Key) + 1) << 8 : 0);
+            pc.MetalMap = PackMetalMaps(d.Metal, d.Metal2);
+            pc.FadeMode = (pc.FadeMode & 0xFFFF) | (d.EmissiveTex == 0 ? 0 : (int)(((Texture(d.EmissiveTex) + 1u) & 0xFFFFu) << 16));
+            pc.Spare = (pc.Spare & 0xFF0000FFu) | (_scaffoldGrid is { Key: not 0 } grid ? ((Texture(grid.Key) + 1u) & 0xFFFFu) << 8 : 0u);
             var part = d.Part;
             bool solid = d.Solid && solidSegment != 0;
             bool noBlend = colourPass;
@@ -3319,7 +3532,8 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
     /// </summary>
     void RecordBand(DrawJob main, PassTargets targets, DrawState state)
     {
-        var bandProg = LeanLighting.Active || _colourFaulted ? _bandLean ??= NewBandProgram(true) : _band ??= NewBandProgram(false);
+        LightingMode mode = _colourFaulted ? LightingMode.Lean : LeanLighting.Mode;
+        if (!_bandVariants.TryGetValue(mode, out var bandProg)) _bandVariants[mode] = bandProg = NewBandProgram(mode);
         var (biasConstant, biasSlope) = DepthConvention.TowardViewer(2);
         var bandState = Gpu.HasClipDistance
             ? state with { Compare = DepthConvention.SceneCompare, DepthWrite = false, BiasEnable = true, BiasConstant = biasConstant, BiasSlope = biasSlope }
@@ -3360,10 +3574,10 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
     }
 
     /// <summary>
-    /// A ground band pass program (<see cref="BuildingLodShaders.BandNative"/>), lit lean or in full.
+    /// A ground band pass program (<see cref="BuildingLodShaders.BandNative(LightingMode)"/>) for <paramref name="lighting"/>.
     /// </summary>
-    ReflectedProgram NewBandProgram(bool lean) => new(Gpu, _nativeFrame, BandVertex(), BuildingLodShaders.BandNative(lean),
-        lean ? "objects band lean" : "objects band", RowLocation);
+    ReflectedProgram NewBandProgram(LightingMode lighting) => new(Gpu, _nativeFrame, BandVertex(), BuildingLodShaders.BandNative(lighting),
+        "objects band" + LeanLighting.Suffix(lighting), RowLocation);
 
     /// <summary>
     /// The band pass's vertex shader: clipped to the band where the device clips by distance, else the scene's (the fragment stage's first test then
@@ -3402,77 +3616,42 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
     }
 
     /// <summary>
-    /// The main colour program for this frame's lighting: the lean one while <see cref="LeanLighting.Active"/> or after a driver fault on
-    /// <c>objects</c>, the feedback-recording variant when <paramref name="feedback"/> is true, and the <c>NO_GROUND_BLEND</c> variant when
+    /// The main colour program for this frame's lighting: <see cref="LeanLighting.Mode"/> (or lean after a driver fault on <c>objects</c>), the
+    /// feedback-recording variant when <paramref name="feedback"/> is true, and the <c>NO_GROUND_BLEND</c> variant when
     /// <paramref name="groundBlend"/> is false.
     /// </summary>
-    ReflectedProgram ColourProg(bool feedback = false, bool groundBlend = true)
-    {
-        bool lean = LeanLighting.Active || _colourFaulted;
-        if (!groundBlend)
-        {
-            if (feedback && _feedback is not null)
-            {
-                return !lean
-                    ? _colourNoBlendFb ??= new ReflectedProgram(Gpu, _nativeFrame, BuildingLodShaders.VertexNative(),
-                        BuildingLodShaders.FragmentNative(feedback: true, groundBlend: false), "objects no-blend feedback", RowLocation,
-                        [_feedback.SetLayout])
-                    : _colourLeanNoBlendFb ??= new ReflectedProgram(Gpu, _nativeFrame, BuildingLodShaders.VertexNative(),
-                        BuildingLodShaders.FragmentNative(lean: true, feedback: true, groundBlend: false), "objects lean no-blend feedback",
-                        RowLocation, [_feedback.SetLayout]);
-            }
-            return !lean
-                ? _colourNoBlend ??= new ReflectedProgram(Gpu, _nativeFrame, BuildingLodShaders.VertexNative(),
-                    BuildingLodShaders.FragmentNative(groundBlend: false), "objects no-blend", RowLocation)
-                : _colourLeanNoBlend ??= new ReflectedProgram(Gpu, _nativeFrame, BuildingLodShaders.VertexNative(),
-                    BuildingLodShaders.FragmentNative(lean: true, groundBlend: false), "objects lean no-blend", RowLocation);
-        }
-        if (feedback && _colourFb is not null)
-        {
-            return !lean ? _colourFb
-                : _colourLeanFb ??= new ReflectedProgram(Gpu, _nativeFrame, BuildingLodShaders.VertexNative(),
-                    BuildingLodShaders.FragmentNative(lean: true, feedback: true), "objects lean feedback", RowLocation, [_feedback!.SetLayout]);
-        }
-        return !lean ? _colourProg
-            : _colourLean ??= new ReflectedProgram(Gpu, _nativeFrame, BuildingLodShaders.VertexNative(),
-                BuildingLodShaders.FragmentNative(lean: true), "objects lean", RowLocation);
-    }
+    ReflectedProgram ColourProg(bool feedback = false, bool groundBlend = true) =>
+        ObjectProgram(solid: false, groundBlend, feedback, _colourFaulted ? LightingMode.Lean : LeanLighting.Mode);
 
     /// <summary>
     /// The solid colour program for this frame's lighting (<see cref="ColourProg"/>), or the lean one after a driver fault on <c>objects solid</c>.
     /// </summary>
-    ReflectedProgram SolidProg(bool feedback = false, bool groundBlend = true)
+    ReflectedProgram SolidProg(bool feedback = false, bool groundBlend = true) =>
+        ObjectProgram(solid: true, groundBlend, feedback, _solidFaulted ? LightingMode.Lean : LeanLighting.Mode);
+
+    /// <summary>
+    /// Returns the colour or solid program matching the requested variant, reusing the startup programs for full-lighting ground-blend draws and
+    /// compiling other combinations on first use.
+    /// </summary>
+    ReflectedProgram ObjectProgram(bool solid, bool groundBlend, bool feedback, LightingMode lighting)
     {
-        bool lean = LeanLighting.Active || _solidFaulted;
-        if (!groundBlend)
+        bool useFb = feedback && _feedback is not null;
+        if (groundBlend && lighting == LightingMode.Full)
         {
-            if (feedback && _feedback is not null)
-            {
-                return !lean
-                    ? _solidNoBlendFb ??= new ReflectedProgram(Gpu, _nativeFrame, BuildingLodShaders.VertexNative(),
-                        BuildingLodShaders.FragmentNative(solid: true, feedback: true, groundBlend: false), "objects solid no-blend feedback",
-                        RowLocation, [_feedback.SetLayout])
-                    : _solidLeanNoBlendFb ??= new ReflectedProgram(Gpu, _nativeFrame, BuildingLodShaders.VertexNative(),
-                        BuildingLodShaders.FragmentNative(solid: true, lean: true, feedback: true, groundBlend: false),
-                        "objects solid lean no-blend feedback", RowLocation, [_feedback.SetLayout]);
-            }
-            return !lean
-                ? _solidNoBlend ??= new ReflectedProgram(Gpu, _nativeFrame, BuildingLodShaders.VertexNative(),
-                    BuildingLodShaders.FragmentNative(solid: true, groundBlend: false), "objects solid no-blend", RowLocation)
-                : _solidLeanNoBlend ??= new ReflectedProgram(Gpu, _nativeFrame, BuildingLodShaders.VertexNative(),
-                    BuildingLodShaders.FragmentNative(solid: true, lean: true, groundBlend: false), "objects solid lean no-blend", RowLocation);
+            if (useFb && (solid ? _solidFb : _colourFb) is { } startupFb) return startupFb;
+            if (!useFb) return solid ? _solidProg : _colourProg;
         }
 
-        if (feedback && _solidFb is not null)
-        {
-            return !lean ? _solidFb
-                : _solidLeanFb ??= new ReflectedProgram(Gpu, _nativeFrame, BuildingLodShaders.VertexNative(),
-                    BuildingLodShaders.FragmentNative(solid: true, lean: true, feedback: true), "objects solid lean feedback", RowLocation,
-                    [_feedback!.SetLayout]);
-        }
-        return !lean ? _solidProg
-            : _solidLean ??= new ReflectedProgram(Gpu, _nativeFrame, BuildingLodShaders.VertexNative(),
-                BuildingLodShaders.FragmentNative(solid: true, lean: true), "objects solid lean", RowLocation);
+        var key = (solid, groundBlend, useFb, lighting);
+        if (_colourVariants.TryGetValue(key, out var prog)) return prog;
+
+        string name = "objects" + (solid ? " solid" : "") + LeanLighting.Suffix(lighting) + (groundBlend ? "" : " no-blend")
+            + (useFb ? " feedback" : "");
+        GpuSetLayout[] own = useFb ? [_feedback!.SetLayout] : [];
+        prog = new ReflectedProgram(Gpu, _nativeFrame, BuildingLodShaders.VertexNative(),
+            BuildingLodShaders.FragmentNative(solid, lighting, useFb, groundBlend), name, RowLocation, own);
+        _colourVariants[key] = prog;
+        return prog;
     }
 
     /// <summary>
@@ -3561,10 +3740,10 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
         public uint FirstInstance, Instances;
 
         /// <summary>
-        /// The texture keys (<see cref="WorldTexture.Key"/>, 0: none) of the diffuse and normal maps, of the second set and of the metalness map;
-        /// <see cref="RecordDraws"/> turns them into bindless indices.
+        /// The texture keys (<see cref="WorldTexture.Key"/>, 0: none) of the diffuse and normal maps, of the second set, of the metalness/ORM maps
+        /// and of an optional RGB emissive map; <see cref="RecordDraws"/> turns them into bindless indices.
         /// </summary>
-        public uint Diffuse, Normal, Diffuse2, Normal2, Metal;
+        public uint Diffuse, Normal, Diffuse2, Normal2, Metal, Metal2, EmissiveTex;
 
         /// <summary>
         /// The push constants (the texture indices patched in when recorded).
@@ -3896,6 +4075,17 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
     }
 
     /// <summary>
+    /// Packs the primary and dual-texture metalness/PBR mask bindless indices into one 32-bit push word (low 16 bits = metal1 + 1, high 16 bits
+    /// = metal2 + 1; 0 means unbound).
+    /// </summary>
+    uint PackMetalMaps(uint metal, uint metal2)
+    {
+        uint lo = metal == 0 ? 0u : (Texture(metal) + 1u) & 0xFFFFu;
+        uint hi = metal2 == 0 ? 0u : (Texture(metal2) + 1u) & 0xFFFFu;
+        return lo | (hi << 16);
+    }
+
+    /// <summary>
     /// Whether held draw <paramref name="d"/> is drawn as glass this frame: a glass bottle with the scene's copy.
     /// </summary>
     bool DrawnAsGlass(in ObjDraw d) => IsGlass(d) && _glassSceneIndex is not null;
@@ -3929,8 +4119,9 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
         pc.Normal = Texture(d.Normal);
         pc.Diffuse2 = Texture(d.Diffuse2);
         pc.Normal2 = glass ? _glassSceneIndex!.Value : Texture(d.Normal2);
-        pc.MetalMap = d.Metal == 0 ? 0 : Texture(d.Metal) + 1;
-        pc.Spare &= glass ? 0xFFu : 0xFFu & ~MeshSurface.Glass;
+        pc.MetalMap = PackMetalMaps(d.Metal, d.Metal2);
+        pc.FadeMode = (pc.FadeMode & 0xFFFF) | (d.EmissiveTex == 0 ? 0 : (int)(((Texture(d.EmissiveTex) + 1u) & 0xFFFFu) << 16));
+        pc.Spare = (pc.Spare & 0xFF000000u) | (pc.Spare & (glass ? 0xFFu : 0xFFu & ~MeshSurface.Glass));
 
         var part = d.Part;
         ref var n = ref part.BlendedNative;
@@ -4100,11 +4291,27 @@ public sealed unsafe partial class WorldObjectRenderer : IObjectSpace, IDisposab
     }
 
     /// <summary>
+    /// Compiles the mesh motion pipeline for <paramref name="formats"/> ahead of the first moving instance.
+    /// </summary>
+    internal void WarmMotion(AttachmentFormats formats)
+    {
+        if (_motionMeshes is not null) return;
+
+        _motionMeshes = new MotionMeshes(Gpu, _nativeFrame, GpuVertex.ObjectSize);
+        _motionMeshes.Warm(formats);
+    }
+
+    /// <summary>
     /// Draws the noted instances into the motion target (the post chain's object-motion pass).
     /// </summary>
     internal void DrawMotion(Post.MotionTargets targets, MotionCamera camera)
     {
-        if (!Motion || _motionDraws.Count == 0) return;
+        if (!Motion) return;
+        if (_motionDraws.Count == 0)
+        {
+            WarmMotion(Gpu.CurrentTargets().Formats);
+            return;
+        }
 
         var m = _motionMeshes ??= new MotionMeshes(Gpu, _nativeFrame, GpuVertex.ObjectSize);
         m.Begin(targets, camera);

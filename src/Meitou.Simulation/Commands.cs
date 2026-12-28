@@ -106,12 +106,54 @@ public sealed class CommandQueue
     }
 
     /// <summary>
-    /// Queues a command for its tick (any thread).
+    /// Queues a command for its tick (any thread). A camera view takes the place of the one still waiting for that tick (<see cref="RemoveWaiting(Bodies.CameraViewCommand)"/>),
+    /// and a connected player's move of that player's move before it (<see cref="RemoveWaiting(MoveOrder)"/>).
     /// </summary>
     public void Enqueue(SimCommand command)
     {
         ArgumentNullException.ThrowIfNull(command);
-        lock (_gate) _pending.Add((command, _sequence++));
+        lock (_gate)
+        {
+            if (command is Bodies.CameraViewCommand view) RemoveWaiting(view);
+            else if (command is MoveOrder { Seat: > 0, Queued: false } move) RemoveWaiting(move);
+
+            _pending.Add((command, _sequence++));
+        }
+    }
+
+    /// <summary>
+    /// Removes the camera view that waits for the same tick and seat as <paramref name="view"/>: a tick keeps only the last one
+    /// (<see cref="Bodies.BodySystem.Inputs"/>). The host queues one every frame and the paused step takes none, so a pause would pile them up, and that
+    /// step looks through the whole queue every frame.
+    /// </summary>
+    void RemoveWaiting(Bodies.CameraViewCommand view)
+    {
+        for (int k = _pending.Count - 1; k >= 0; k--)
+        {
+            var queued = _pending[k].Command;
+            if (queued is Bodies.CameraViewCommand && queued.Tick == view.Tick && queued.Seat == view.Seat)
+            {
+                _pending.RemoveAt(k);
+                return;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Removes the move that <paramref name="move"/> makes useless: the last command its seat has waiting, when that is a move of the same characters
+    /// for the same tick, which this one would replace after the full work of both. So a player clicking a thousand times a second gives the server
+    /// about one move a tick (engine choice, connected players only: the host's own commands are all kept).
+    /// </summary>
+    void RemoveWaiting(MoveOrder move)
+    {
+        for (int k = _pending.Count - 1; k >= 0; k--)
+        {
+            var waiting = _pending[k].Command;
+            if (waiting.Seat != move.Seat) continue;
+
+            if (waiting is MoveOrder before && before.Tick == move.Tick && before.Characters.SequenceEqual(move.Characters)) _pending.RemoveAt(k);
+            return;
+        }
     }
 
     /// <summary>
@@ -156,6 +198,21 @@ public sealed class CommandQueue
             return last;
         }
     }
+
+    /// <summary>
+    /// Whether any queued command matches <paramref name="predicate"/> (left in the queue).
+    /// </summary>
+    public bool AnyPending(Func<SimCommand, bool> predicate)
+    {
+        ArgumentNullException.ThrowIfNull(predicate);
+        lock (_gate)
+        {
+            foreach (var (command, _) in _pending)
+                if (predicate(command)) return true;
+
+            return false;
+        }
+    }
 }
 
 /// <summary>
@@ -194,6 +251,11 @@ public sealed record SeatJoinCommand(string? ClanId = null, string? ClanName = n
 /// bound to the faction keep their binding.
 /// </summary>
 public sealed record SeatFactionCommand(string PlayerId, string FactionId) : SimCommand;
+
+/// <summary>
+/// The host makes a connected player the owner of the faction they still play. The member key survives seat renumbering.
+/// </summary>
+public sealed record RecoverOwnershipCommand(string Member, int Faction) : SimCommand;
 
 /// <summary>
 /// A seat asks for the game's clock (docs/replication.md "Replica session"; <b>Engine</b>): <paramref name="Paused"/> holds the game paused for as

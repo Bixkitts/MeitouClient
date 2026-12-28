@@ -1,4 +1,5 @@
 using Meitou.Game.Rendering.Frame;
+using Meitou.Game.Settings;
 
 namespace Meitou.Game.Host;
 
@@ -21,11 +22,17 @@ static class RunOnlySettings
     static readonly (string Option, string[] Keys)[] OptionKeys =
     [
         ("--water-grid", [WorldFrame.WaterGridSlider]),
+        ("--water-waves", [WorldFrame.WaterOceanSlider]),
         ("--water-ocean", [WorldFrame.WaterOceanSlider]),
         ("--reflection-samples", [WorldFrame.ReflectionSamplesSlider]),
         ("--fog", [WorldFrame.HazeDistanceSlider]),
         ("--material-distance", [WorldFrame.MaterialDistanceSlider]),
         ("--impostor-budget", [WorldFrame.ImpostorBudgetSlider]),
+        ("--texture-quality", [WorldFrame.TextureQualitySlider, WorldFrame.CharacterTextureQualitySlider,
+            WorldFrame.TerrainTextureQualitySlider, WorldFrame.ObjectTextureQualitySlider]),
+        ("--character-texture-quality", [WorldFrame.CharacterTextureQualitySlider]),
+        ("--terrain-texture-quality", [WorldFrame.TerrainTextureQualitySlider]),
+        ("--object-texture-quality", [WorldFrame.ObjectTextureQualitySlider]),
         ("--gi-hybrid", [.. new[] { WorldFrame.GiRelocateSwitch, WorldFrame.GiCloudShadowsSwitch, WorldFrame.GiCacheSwitch }
             .Select(label => SettingsMenu.SwitchKeyPrefix + label)]),
     ];
@@ -65,10 +72,16 @@ static class RunOnlySettings
     internal static bool SwitchesOnCommandLine(string[] args) => args.Any(a => a is "--meitou" or "--faithful");
 
     /// <summary>
-    /// Whether the command line sets any of the Faithful / Meitou <paramref name="switches"/> for this run: the quality preset is then not written
-    /// (switches it set would read as another preset).
+    /// Whether this run overrides any switch or quality-preset key (<see cref="QualityTiers.PresetKeys"/>): the saved quality preset is then not
+    /// written (values set for the run would read as another preset).
     /// </summary>
-    internal static bool SetsSwitches(IReadOnlyList<Enhancement> switches) =>
+    internal static bool LeavesPresetAlone(IReadOnlyList<Enhancement> switches, HashSet<string> runOnly) =>
+        SetsSwitches(switches) || QualityTiers.PresetKeys().Any(runOnly.Contains);
+
+    /// <summary>
+    /// Whether the command line sets any of the Faithful / Meitou <paramref name="switches"/> for this run.
+    /// </summary>
+    static bool SetsSwitches(IReadOnlyList<Enhancement> switches) =>
         CommandLineSwitches(switches, Environment.GetCommandLineArgs()).Any();
 
     /// <summary>

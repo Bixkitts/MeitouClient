@@ -35,6 +35,11 @@ internal abstract class ElementShape
     public abstract bool IdentifiesElements { get; }
 
     /// <summary>
+    /// Machine lists retain the wire bytes of each element for sparse changes.
+    /// </summary>
+    public bool IsMachineList => this is ListShape<Production.MachineSnapshot>;
+
+    /// <summary>
     /// The elements of <paramref name="collection"/> in order (none for null).
     /// </summary>
     public abstract IReadOnlyList<object> Split(object? collection);
@@ -50,9 +55,52 @@ internal abstract class ElementShape
     public abstract object Read(WireReader r);
 
     /// <summary>
+    /// Reads one element from a reader bounded to its bytes.
+    /// </summary>
+    internal object ReadExact(WireReader r)
+    {
+        var value = Read(r);
+        if (!r.IsAtEnd) throw new WireException("Trailing data after an element.");
+
+        return value;
+    }
+
+    /// <summary>
     /// The collection the elements make.
     /// </summary>
     public abstract object Assemble(object[] elements);
+
+    /// <summary>
+    /// Writes <paramref name="collection"/> whole (<see cref="ElementUnits"/>' bytes of a collection unit): its element count plus one, then each
+    /// element's length and bytes, each element made in <paramref name="scratch"/> first. The bytes of <see cref="WriteSplit"/>; a shape writes the
+    /// elements from the collection itself where it can count them, without boxing one.
+    /// </summary>
+    public abstract void WriteWhole(WireWriter w, object collection, WireWriter scratch);
+
+    /// <summary>
+    /// <see cref="WriteWhole"/> through <see cref="Split"/> and <see cref="Write"/>: one boxed object per element.
+    /// </summary>
+    protected void WriteSplit(WireWriter w, object collection, WireWriter scratch)
+    {
+        var items = Split(collection);
+        w.WriteVarUInt((ulong)items.Count + 1);
+
+        foreach (var item in items)
+        {
+            scratch.Reset();
+            Write(scratch, item);
+            EndElement(w, scratch);
+        }
+    }
+
+    /// <summary>
+    /// Writes the element made in <paramref name="scratch"/>: its length, then its bytes.
+    /// </summary>
+    protected static void EndElement(WireWriter w, WireWriter scratch)
+    {
+        w.WriteVarUInt((ulong)scratch.Length);
+        w.WriteBytes(scratch.Written);
+    }
 
     #endregion
 
@@ -74,6 +122,8 @@ internal abstract class ElementShape
         /// <inheritdoc/>
         public override IReadOnlyList<object> Split(object? collection)
         {
+            if (collection is null) return [];
+            if (!typeof(TElem).IsValueType && collection is IReadOnlyList<object> already) return already;
             if (collection is not IEnumerable<TElem> items) return [];
 
             var list = new List<object>(items.TryGetNonEnumeratedCount(out int count) ? count : 4);
@@ -84,6 +134,56 @@ internal abstract class ElementShape
 
         /// <inheritdoc/>
         public override void Write(WireWriter w, object element) => _codec.Write(w, (TElem)element);
+
+        /// <inheritdoc/>
+        public override void WriteWhole(WireWriter w, object collection, WireWriter scratch)
+        {
+            switch (collection)
+            {
+                case TElem[] array:
+                    WriteSpan(w, array, scratch);
+                    break;
+                case List<TElem> list:
+                    WriteSpan(w, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(list), scratch);
+                    break;
+                case IEnumerable<TElem> items when items.TryGetNonEnumeratedCount(out int count):
+                    WriteCounted(w, items, count, scratch);
+                    break;
+                default:
+                    WriteSplit(w, collection, scratch);
+                    break;
+            }
+        }
+
+        /// <summary>
+        /// <see cref="WriteWhole"/> of the elements <paramref name="items"/>.
+        /// </summary>
+        void WriteSpan(WireWriter w, ReadOnlySpan<TElem> items, WireWriter scratch)
+        {
+            w.WriteVarUInt((ulong)items.Length + 1);
+
+            foreach (var item in items) WriteOne(w, item, scratch);
+        }
+
+        /// <summary>
+        /// <see cref="WriteWhole"/> of <paramref name="items"/>, which holds <paramref name="count"/> elements.
+        /// </summary>
+        void WriteCounted(WireWriter w, IEnumerable<TElem> items, int count, WireWriter scratch)
+        {
+            w.WriteVarUInt((ulong)count + 1);
+
+            foreach (var item in items) WriteOne(w, item, scratch);
+        }
+
+        /// <summary>
+        /// Writes one element as <see cref="EndElement"/> does.
+        /// </summary>
+        void WriteOne(WireWriter w, TElem item, WireWriter scratch)
+        {
+            scratch.Reset();
+            _codec.Write(scratch, item);
+            EndElement(w, scratch);
+        }
 
         /// <inheritdoc/>
         public override object Read(WireReader r) => _codec.Read(r)!;
@@ -139,6 +239,40 @@ internal abstract class ElementShape
             var pair = (KeyValuePair<TKey, TValue>)element;
             _key.Write(w, pair.Key);
             _value.Write(w, pair.Value);
+        }
+
+        /// <inheritdoc/>
+        public override void WriteWhole(WireWriter w, object collection, WireWriter scratch)
+        {
+            if (collection is Dictionary<TKey, TValue> dict)
+            {
+                w.WriteVarUInt((ulong)dict.Count + 1);
+                foreach (var pair in dict)
+                {
+                    scratch.Reset();
+                    _key.Write(scratch, pair.Key);
+                    _value.Write(scratch, pair.Value);
+                    EndElement(w, scratch);
+                }
+
+                return;
+            }
+
+            if (collection is not IEnumerable<KeyValuePair<TKey, TValue>> pairs || !pairs.TryGetNonEnumeratedCount(out int count))
+            {
+                WriteSplit(w, collection, scratch);
+                return;
+            }
+
+            w.WriteVarUInt((ulong)count + 1);
+
+            foreach (var pair in pairs)
+            {
+                scratch.Reset();
+                _key.Write(scratch, pair.Key);
+                _value.Write(scratch, pair.Value);
+                EndElement(w, scratch);
+            }
         }
 
         /// <inheritdoc/>

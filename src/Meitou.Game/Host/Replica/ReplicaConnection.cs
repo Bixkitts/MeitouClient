@@ -23,6 +23,11 @@ public sealed record ReplicaFrame(WorldSnapshot Previous, WorldSnapshot Current,
     public long Tick => Current.Tick;
 
     /// <summary>
+    /// Wire epoch and receive queue and decode timestamps, all from the receive thread.
+    /// </summary>
+    internal (int Epoch, long Queued, long Started) Timing { get; init; }
+
+    /// <summary>
     /// Which frame of the connection this is: 1 for the first applied, one more for each next (0 for a pair made elsewhere).
     /// </summary>
     public long Sequence { get; init; }
@@ -54,7 +59,18 @@ public readonly record struct ChatArrival(ChatLine? Line, ChatRefusal Refusal)
     /// The world the line arrived in. A message queued across a load belongs in chat history only.
     /// </summary>
     internal long Epoch { get; init; }
+
+    /// <summary>
+    /// A translation of an earlier line (docs/replication.md "Chat translation"); null for a line or a refusal.
+    /// </summary>
+    public ChatTranslatedLine? Translated { get; init; }
 }
+
+/// <summary>
+/// The server's machine translation of chat line <paramref name="Id"/> (<see cref="ChatLine.Id"/>): its <paramref name="Text"/>, made by
+/// <paramref name="By"/>.
+/// </summary>
+public sealed record ChatTranslatedLine(uint Id, string Text, Meitou.Translation.TranslatorKind By);
 
 /// <summary>
 /// A replica's connection to a server (docs/replication.md "Replica session"): the link (UDP or TCP), the receive thread that applies each frame to the
@@ -152,8 +168,19 @@ public sealed class ReplicaConnection : IDisposable
     /// </summary>
     public ReplicaConnection(IConnection connection, string remote, string playerName, IWireRecords records, IModSoundAssets? assets, string? hostToken,
         PlayerKey? key)
+        : this(connection, remote, playerName, records, assets, hostToken, key, null)
     {
-        _link = new ReplicaLink(connection, playerName, records, new CommandWire(() => Mods?.Commands), hostToken, key);
+    }
+
+    /// <summary>
+    /// Plays over <paramref name="connection"/> to the server at <paramref name="remote"/> as the player named <paramref name="playerName"/> holding
+    /// <paramref name="key"/> (null: a key made for this connection alone; the caller keeps one it gave) and, with a <paramref name="hostToken"/> or
+    /// <paramref name="serverPassword"/>, proves them before the key's signature; starts receiving.
+    /// </summary>
+    public ReplicaConnection(IConnection connection, string remote, string playerName, IWireRecords records, IModSoundAssets? assets, string? hostToken,
+        PlayerKey? key, string? serverPassword)
+    {
+        _link = new ReplicaLink(connection, playerName, records, new CommandWire(() => Mods?.Commands), hostToken, key, serverPassword);
         _decoder = new WorldEventDecoder(assets);
         _link.FrameApplied += OnFrame;
         _link.ReplyReceived += OnReply;
@@ -161,7 +188,12 @@ public sealed class ReplicaConnection : IDisposable
         _link.AdminAnswered += OnAdminAnswered;
         _link.ChatReceived += line => _chat.Enqueue(new ChatArrival(line, default) { Epoch = Latest?.Epoch ?? 0 });
         _link.ChatRefused += refusal => _chat.Enqueue(new ChatArrival(null, refusal));
+        _link.ChatTranslatedReceived += t => _chat.Enqueue(new ChatArrival(null, default) { Translated = new(t.Id, t.Text, t.By) });
+        _link.ChatChannelsReceived += _channelRosters.Enqueue;
+        _link.ChatChannelNoticeReceived += _channelNotices.Enqueue;
         _link.VoiceReceived += packet => Volatile.Read(ref _onVoice)?.Invoke(packet);
+        _link.WarningReceived += _warnings.Enqueue;
+        _link.TicketReceived += _tickets.Enqueue;
         Remote = remote;
         _thread = new Thread(Receive) { IsBackground = true, Name = "Meitou.Replica", Priority = ThreadPriority.AboveNormal };
         _thread.Start();
@@ -186,6 +218,16 @@ public sealed class ReplicaConnection : IDisposable
     /// The server's greeting when it sent one (<c>--motd</c>); null otherwise.
     /// </summary>
     public string? Motd => _link.Motd;
+
+    /// <summary>
+    /// The server's join rules when it sent any (<c>multiplayer/rules.txt</c>); null otherwise.
+    /// </summary>
+    public ServerRulesPayload? ServerRules => _link.ServerRules;
+
+    /// <summary>
+    /// The client's place in the server's login queue while waiting to be seated; null otherwise.
+    /// </summary>
+    public QueueStatus? Queue => _link.Queue;
 
     /// <summary>
     /// Whether the link has ended: the server closed it or refused this client (a kick), or the network lost it.
@@ -293,7 +335,7 @@ public sealed class ReplicaConnection : IDisposable
     /// <summary>
     /// How many of the newest frames <see cref="Recent"/> holds.
     /// </summary>
-    const int RecentFrames = 12;
+    const int RecentFrames = 16;
 
     /// <summary>
     /// The newest frames of the current world, the oldest first, replaced whole by the receive thread: what the picture is chosen from
@@ -376,7 +418,11 @@ public sealed class ReplicaConnection : IDisposable
         _tick = tick;
 
         var previous = newWorld ? snapshot : _latest!.Current;
-        var frame = new ReplicaFrame(previous, snapshot, _epoch.Local, now, _interval) { Sequence = ++_sequence };
+        var frame = new ReplicaFrame(previous, snapshot, _epoch.Local, now, _interval)
+        {
+            Sequence = ++_sequence,
+            Timing = (epoch, _link.FrameQueuedAt, _link.FrameStartedAt),
+        };
         Volatile.Write(ref _recent, newWorld ? [frame] : [.. _recent.TakeLast(RecentFrames - 1), frame]);
         Volatile.Write(ref _latest, frame);
     }
@@ -389,6 +435,11 @@ public sealed class ReplicaConnection : IDisposable
     /// The answer to the last Faction tab query (the lines of its two lists), or null before one came.
     /// </summary>
     public (IReadOnlyList<FactionInfoLine> Contracts, IReadOnlyList<FactionInfoLine> Events)? FactionInfo { get; private set; }
+
+    /// <summary>
+    /// Whether the last Faction tab answer had the player in the Thieves Guild (false before one came).
+    /// </summary>
+    public bool ThievesGuildMember { get; private set; }
 
     /// <summary>
     /// Sends a command (the server stamps it with this seat).
@@ -426,6 +477,11 @@ public sealed class ReplicaConnection : IDisposable
     public IReadOnlyList<HostBan>? HostBans { get; private set; }
 
     /// <summary>
+    /// The server's last warnings list (null before one came; only the host's and the admins' connections are answered).
+    /// </summary>
+    public IReadOnlyList<HostWarning>? HostWarnings { get; private set; }
+
+    /// <summary>
     /// The host's last saves list (null before one came).
     /// </summary>
     public IReadOnlyList<HostSave>? HostSaves { get; private set; }
@@ -439,6 +495,11 @@ public sealed class ReplicaConnection : IDisposable
     /// How the last host request ended (null before one was answered).
     /// </summary>
     public HostReply? LastHostReply { get; private set; }
+
+    /// <summary>
+    /// The last completed save answer, kept separately so a moderation reply in the same frame cannot hide it from the quicksave shortcut.
+    /// </summary>
+    internal HostReply? LastSaveReply { get; private set; }
 
     /// <summary>
     /// The host replies so far, which numbers each (<see cref="HostReply.Serial"/>).
@@ -456,6 +517,11 @@ public sealed class ReplicaConnection : IDisposable
     public void AskHostBans() => _link.SendQuery(QueryKind.HostBans);
 
     /// <summary>
+    /// Asks the server's warnings list; the answer lands in <see cref="HostWarnings"/>.
+    /// </summary>
+    public void AskHostWarnings() => _link.SendQuery(QueryKind.HostWarnings);
+
+    /// <summary>
     /// Asks the host's saves list; the answer lands in <see cref="HostSaves"/>.
     /// </summary>
     public void AskHostSaves() => _link.SendQuery(QueryKind.HostSaves);
@@ -466,14 +532,16 @@ public sealed class ReplicaConnection : IDisposable
     public void AskHostMap() => _link.SendQuery(QueryKind.HostMap);
 
     /// <summary>
-    /// Asks the server to carry out a host request (a moderation request refused unless <see cref="IsAdmin"/>, any other unless <see cref="IsHost"/>;
-    /// a feedback save goes through <see cref="AskHost"/>); the answer lands in <see cref="LastHostReply"/>.
+    /// Asks the server to carry out a host request (a moderation request or the world settings refused unless <see cref="IsAdmin"/>, any other
+    /// unless <see cref="IsHost"/>; a feedback save and the world settings go through <see cref="AskHost"/>); the answer lands in
+    /// <see cref="LastHostReply"/>.
     /// </summary>
     public bool SendHostRequest(HostRequestKind kind, string text) => _link.SendHostRequest(kind, text);
 
     /// <summary>
     /// Sends a host request and waits for the server's answer of that kind; null when it could not be sent, the connection ended or no answer came
-    /// within <paramref name="timeout"/>. A feedback save's answer comes only here, never to <see cref="LastHostReply"/>.
+    /// within <paramref name="timeout"/>. A feedback save's and the world settings' answers come only here, never to
+    /// <see cref="LastHostReply"/>.
     /// </summary>
     public async Task<HostResult?> AskHost(HostRequestKind kind, string text, TimeSpan timeout)
     {
@@ -511,14 +579,24 @@ public sealed class ReplicaConnection : IDisposable
     }
 
     /// <summary>
+    /// Takes a Faction tab answer: its lists and the Thieves Guild membership.
+    /// </summary>
+    void ReadFactionInfo(WireReader answer)
+    {
+        FactionInfo = QueryAnswers.ReadFactionInfo(answer);
+        ThievesGuildMember = QueryAnswers.ReadThievesGuildMember(answer);
+    }
+
+    /// <summary>
     /// An answer arrived (receive thread).
     /// </summary>
     void OnReply(uint id, QueryKind kind, WireReader answer)
     {
-        if (kind == QueryKind.FactionInfo) FactionInfo = QueryAnswers.ReadFactionInfo(answer);
+        if (kind == QueryKind.FactionInfo) ReadFactionInfo(answer);
         else if (kind == QueryKind.HostPlayers) HostPlayers = HostAnswers.ReadPlayers(answer);
         else if (kind == QueryKind.HostSaves) HostSaves = HostAnswers.ReadSaves(answer);
         else if (kind == QueryKind.HostBans) HostBans = HostAnswers.ReadBans(answer);
+        else if (kind == QueryKind.HostWarnings) HostWarnings = HostAnswers.ReadWarnings(answer);
         else if (kind == QueryKind.HostMap) HostMap = HostAnswers.ReadMap(answer);
     }
 
@@ -527,9 +605,14 @@ public sealed class ReplicaConnection : IDisposable
     /// </summary>
     void OnHostAnswered(HostRequestKind kind, HostResult result)
     {
-        if (kind == HostRequestKind.FeedbackSave) return;   // the feedback form's, through AskHost: not a server window's request
+        // The feedback form's and the settings menu's, through AskHost: not a server window's request.
+        if (kind is HostRequestKind.FeedbackSave or HostRequestKind.WorldSettings) return;
 
-        LastHostReply = new(kind, result, Interlocked.Increment(ref _hostReplies));
+
+        var reply = new HostReply(kind, result, Interlocked.Increment(ref _hostReplies));
+        if (kind == HostRequestKind.Save && result != HostResult.Soon) LastSaveReply = reply;
+
+        LastHostReply = reply;
     }
 
     /// <summary>
@@ -553,6 +636,16 @@ public sealed class ReplicaConnection : IDisposable
     public bool SendAdminLogout() => _link.SendAdminLogout();
 
     /// <summary>
+    /// Server-confirmed display of this admin's chat name.
+    /// </summary>
+    public bool BlueAdminName => _link.BlueAdminName;
+
+    /// <summary>
+    /// Change how other players see this admin's name on future lines.
+    /// </summary>
+    public bool ToggleAdminColour() => _link.ToggleAdminColour();
+
+    /// <summary>
     /// An admin login or logout was answered (receive thread).
     /// </summary>
     void OnAdminAnswered(AdminAnswer answer) => LastAdminAnswer = new(answer, Interlocked.Increment(ref _adminAnswers));
@@ -567,14 +660,115 @@ public sealed class ReplicaConnection : IDisposable
     readonly System.Collections.Concurrent.ConcurrentQueue<ChatArrival> _chat = new();
 
     /// <summary>
+    /// Updated custom chat channel rosters queued by the receive thread.
+    /// </summary>
+    readonly System.Collections.Concurrent.ConcurrentQueue<ChatChannelRoster> _channelRosters = new();
+
+    /// <summary>
+    /// Custom chat channel notices queued by the receive thread.
+    /// </summary>
+    readonly System.Collections.Concurrent.ConcurrentQueue<ChatChannelNotice> _channelNotices = new();
+
+    /// <summary>
     /// Sends a chat message on <paramref name="channel"/>; the server's line or refusal comes back through <see cref="TryTakeChat"/>.
     /// </summary>
     public bool SendChat(ChatChannel channel, string text) => _link.SendChat(channel, text);
 
     /// <summary>
+    /// Sends a chat message on <paramref name="channel"/> carrying <paramref name="items"/>.
+    /// </summary>
+    public bool SendChat(ChatChannel channel, string text, IReadOnlyList<ChatItemLink>? items) => _link.SendChat(channel, text, items);
+
+    /// <summary>
+    /// Sends a chat message on custom channel <paramref name="channelId"/>.
+    /// </summary>
+    public bool SendCustomChat(ushort channelId, string text) => _link.SendCustomChat(channelId, text);
+
+    /// <summary>
+    /// Sends a chat message on custom channel <paramref name="channelId"/> carrying <paramref name="items"/>.
+    /// </summary>
+    public bool SendCustomChat(ushort channelId, string text, IReadOnlyList<ChatItemLink>? items) =>
+        _link.SendCustomChat(channelId, text, items);
+
+    /// <summary>
+    /// Sends a private whisper to the player named <paramref name="recipient"/>.
+    /// </summary>
+    public bool SendWhisper(string recipient, string text) => _link.SendWhisper(recipient, text);
+
+    /// <summary>
+    /// Sends a private whisper to the player named <paramref name="recipient"/> carrying <paramref name="items"/>.
+    /// </summary>
+    public bool SendWhisper(string recipient, string text, IReadOnlyList<ChatItemLink>? items) => _link.SendWhisper(recipient, text, items);
+
+    /// <summary>
+    /// Sends the player's chat translation choices: the language they read chat in and what they allow (docs/replication.md "Chat translation").
+    /// </summary>
+    public bool SendChatTranslation(string language, ChatTranslationChoice choice) => _link.SendChatTranslation(language, choice);
+
+    /// <summary>
+    /// Sends a custom chat channel action to the server.
+    /// </summary>
+    public bool SendChatChannelAction(ChatChannelActionKind kind, string channel, string arg = "", byte flags = 0) =>
+        _link.SendChatChannelAction(kind, channel, arg, flags);
+
+    /// <summary>
     /// Takes the oldest chat arrival not taken yet (game's thread); false when there is none.
     /// </summary>
     public bool TryTakeChat(out ChatArrival arrival) => _chat.TryDequeue(out arrival);
+
+    /// <summary>
+    /// Takes the oldest queued custom chat channel roster update (game's thread); false when there is none.
+    /// </summary>
+    public bool TryTakeChannelRoster(out ChatChannelRoster? roster) => _channelRosters.TryDequeue(out roster);
+
+    /// <summary>
+    /// Takes the oldest queued custom chat channel notice (game's thread); false when there is none.
+    /// </summary>
+    public bool TryTakeChannelNotice(out ChatChannelNotice? notice) => _channelNotices.TryDequeue(out notice);
+
+    #endregion
+
+    #region Tickets
+
+    /// <summary>
+    /// Private inbox changes from the receive thread.
+    /// </summary>
+    readonly System.Collections.Concurrent.ConcurrentQueue<TicketPage> _tickets = new();
+
+    /// <summary>
+    /// Takes the next change on the game thread.
+    /// </summary>
+    internal bool TryTakeTicket(out TicketPage? page) => _tickets.TryDequeue(out page);
+
+    /// <summary>
+    /// Sends one operation to the dedicated server.
+    /// </summary>
+    internal bool SendTicket(TicketAction action, int id, string text = "") => _link.SendTicket(action, id, text);
+
+    #endregion
+
+    #region Warnings
+
+    /// <summary>
+    /// The moderators' warnings the server showed this player, queued by the receive thread until the game shows them (docs/replication.md
+    /// "Moderation").
+    /// </summary>
+    readonly System.Collections.Concurrent.ConcurrentQueue<HostWarning> _warnings = new();
+
+    /// <summary>
+    /// Takes the oldest warning not shown yet (game's thread); false when there is none.
+    /// </summary>
+    public bool TryTakeWarning(out HostWarning? warning) => _warnings.TryDequeue(out warning);
+
+    /// <summary>
+    /// Tells the server the player confirmed the warning <paramref name="id"/>; until it hears, it shows the warning again on every join.
+    /// </summary>
+    public bool ConfirmWarning(long id) => _link.SendWarningSeen(id);
+
+    /// <summary>
+    /// Tells the server the player accepted its join rules matching <paramref name="hash"/>; until it hears, it requires acceptance on the next join.
+    /// </summary>
+    public bool ConfirmServerRules(string hash) => _link.SendRulesAccepted(hash);
 
     #endregion
 

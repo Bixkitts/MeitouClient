@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using Meitou.Simulation.Player;
@@ -9,55 +8,114 @@ namespace Meitou.Simulation.Replication.Hub;
 /// <summary>
 /// The admin login (docs/replication.md "Host and join"), on the tick thread: a connection whose password equals the server's admin password becomes an
 /// admin's (<see cref="HubClient.IsAdmin"/>), which may send the debug commands. Wrong passwords are counted by the connection's address, not by the
-/// connection or the player id (both of which a client picks again freely): <see cref="MaxFailures"/> of them lock the address out for
-/// <see cref="LockFor"/>.
+/// connection or the player id (both of which a client picks again freely): too many lock the address out
+/// (<see cref="LoginLockout"/>).
 /// </summary>
 sealed class HubAdmins(HubSettings settings, HubReplies replies)
 {
     /// <summary>
-    /// How many wrong passwords from one address lock it out.
+    /// The wrong passwords so far, by address.
     /// </summary>
-    const int MaxFailures = 5;
+    readonly LoginLockout _lockout = new();
 
     /// <summary>
-    /// How long a locked-out address is refused.
+    /// Custom chat channels notified on admin login and logout so channel visibility updates immediately.
     /// </summary>
-    static readonly TimeSpan LockFor = TimeSpan.FromMinutes(5);
+    public HubChatChannels? ChatChannels { get; set; }
 
     /// <summary>
-    /// How many addresses with wrong passwords are kept before the ones no longer locked out are forgotten.
+    /// Refreshes the private inbox when the connection's privileges change.
     /// </summary>
-    const int PruneAbove = 1024;
+    public HubTickets? Tickets { get; init; }
 
     /// <summary>
-    /// The wrong passwords so far by address, and the clock until which the address is locked out (0: not locked).
+    /// The key proof, moderation and join password checks have all succeeded. Never transfer access by seat, name or address.
     /// </summary>
-    readonly Dictionary<string, (int Failures, long LockedUntil)> _failures = [];
+    public void Restore(HubClient client, string identity)
+    {
+        if (!settings.RememberAdmins || settings.Store is null || client.IsHost || string.IsNullOrEmpty(settings.AdminPassword)) return;
+
+        try
+        {
+            var saved = settings.Store.Admin(identity, client.KeyId);
+            client.BlueAdminName = saved.Blue;
+            if (!saved.Granted) return;
+
+            client.IsAdmin = true;
+            Console.WriteLine($"hub       restored admin login for {JoinProof.Short(identity)} from {client.Connection.Remote}");
+            replies.AdminGrant(client, AdminAnswer.Granted);
+        }
+        catch (IOException)
+        {
+            Console.Error.WriteLine("hub       could not read remembered admin login");
+        }
+    }
+
+    /// <summary>
+    /// A storage failure leaves the current session usable and never confirms an uncommitted logout.
+    /// </summary>
+    bool Save(HubClient client, bool? granted = null, bool? blue = null)
+    {
+        if (!settings.RememberAdmins || settings.Store is null || client.IsHost) return true;
+        if (client.PlayerId is null || client.KeyId.Length == 0) return false;
+
+        try
+        {
+            settings.Store.SetAdmin(client.PlayerId, client.KeyId, granted, blue);
+            return true;
+        }
+        catch (IOException)
+        {
+            Console.Error.WriteLine("hub       could not save admin login or chat colour");
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// The server confirms the change so F10 always displays the effective colour.
+    /// </summary>
+    public void ToggleColour(HubClient client)
+    {
+        if (!client.IsAdmin) return;
+
+        bool blue = !client.BlueAdminName;
+        if (Save(client, blue: blue)) client.BlueAdminName = blue;
+        replies.AdminColour(client);
+    }
 
     /// <summary>
     /// A login: the connection becomes an admin's when <paramref name="proof"/> proves the server's password for its challenge
     /// <paramref name="nonce"/>; the client is told how it ended. The server's log says who logged in or gave a wrong password; the refusals without
     /// a check (no password set, locked out) are not logged, so a client repeating them cannot flood it.
     /// </summary>
-    public void Authenticate(HubClient client, byte[] nonce, byte[] proof)
+    public void Authenticate(HubClient client, byte[] nonce, byte[] proof, IReadOnlyList<HubClient> clients)
     {
-        var answer = Check(client, nonce, proof);
-        if (answer == AdminAnswer.Granted) client.IsAdmin = true;
+        var answer = _lockout.Check(client, settings.AdminPassword, host: false, nonce, proof);
+        if (answer == AdminAnswer.Granted)
+        {
+            client.IsAdmin = true;
+            Save(client, granted: true);
+        }
 
         if (answer is AdminAnswer.Granted or AdminAnswer.Wrong) Console.WriteLine($"hub       admin login by {client.LogName}: {answer}");
         replies.AdminGrant(client, answer);
+        if (answer == AdminAnswer.Granted) RefreshRole(client, clients);
     }
 
     /// <summary>
     /// A logout: the connection is no admin's any more (the host's stays one, as it owns the server) and is told so; the seat's clock request is
     /// withdrawn when only an admin could make it. The server's log says who logged out; a connection that was no admin's is answered alone.
     /// </summary>
-    public void LogOut(World world, HubClient client)
+    public void LogOut(World world, HubClient client, IReadOnlyList<HubClient> clients)
     {
+        bool changed = false;
         if (client.IsAdmin && !client.IsHost)
         {
+            if (!Save(client, granted: false)) return;
+
             Console.WriteLine($"hub       admin logout by {client.LogName}");
             client.IsAdmin = false;
+            changed = true;
             if (client.Seat is { } seat)
             {
                 DropAdminClock(world, seat);
@@ -71,6 +129,16 @@ sealed class HubAdmins(HubSettings settings, HubReplies replies)
         }
 
         replies.AdminGrant(client, AdminAnswer.LoggedOut);
+        if (changed) RefreshRole(client, clients);
+    }
+
+    /// <summary>
+    /// Updates both views scoped to the client's current role.
+    /// </summary>
+    void RefreshRole(HubClient client, IReadOnlyList<HubClient> clients)
+    {
+        ChatChannels?.SendRoster(client, clients);
+        Tickets?.Refresh(client);
     }
 
     /// <summary>
@@ -83,63 +151,6 @@ sealed class HubAdmins(HubSettings settings, HubReplies replies)
 
         bool clansPause = request.Paused && world.Players.Mode == PlayerMode.FreeClans;
         if (request.Forced || clansPause) seat.TimeRequest = null;
-    }
-
-    /// <summary>
-    /// Whether <paramref name="proof"/> proves the password for the challenge <paramref name="nonce"/>, counting a wrong one against the client's
-    /// address.
-    /// </summary>
-    AdminAnswer Check(HubClient client, byte[] nonce, byte[] proof)
-    {
-        if (settings.AdminPassword is not { Length: > 0 } expected) return AdminAnswer.NoPassword;
-
-        string address = AddressOf(client.Connection.Remote);
-        if (IsLockedOut(address)) return AdminAnswer.LockedOut;
-
-        if (JoinProof.Proves(expected, host: false, nonce, proof))
-        {
-            _failures.Remove(address);
-            return AdminAnswer.Granted;
-        }
-
-        CountFailure(address);
-        return AdminAnswer.Wrong;
-    }
-
-    /// <summary>
-    /// Whether <paramref name="address"/> is locked out now; a lock that ran out is forgotten with its count.
-    /// </summary>
-    bool IsLockedOut(string address)
-    {
-        if (!_failures.TryGetValue(address, out var entry) || entry.LockedUntil == 0) return false;
-        if (Stopwatch.GetTimestamp() < entry.LockedUntil) return true;
-
-        _failures.Remove(address);
-        return false;
-    }
-
-    /// <summary>
-    /// Counts a wrong password from <paramref name="address"/>, locking it out at the <see cref="MaxFailures"/>th.
-    /// </summary>
-    void CountFailure(string address)
-    {
-        if (_failures.Count > PruneAbove) Prune();
-
-        int failures = (_failures.TryGetValue(address, out var entry) ? entry.Failures : 0) + 1;
-        long lockedUntil = failures >= MaxFailures ? Stopwatch.GetTimestamp() + (long)(LockFor.TotalSeconds * Stopwatch.Frequency) : 0;
-        _failures[address] = (failures, lockedUntil);
-    }
-
-    /// <summary>
-    /// Forgets the addresses that are not locked out now.
-    /// </summary>
-    void Prune()
-    {
-        long now = Stopwatch.GetTimestamp();
-        foreach (var (address, entry) in _failures.ToList())
-        {
-            if (entry.LockedUntil <= now) _failures.Remove(address);
-        }
     }
 
     /// <summary>

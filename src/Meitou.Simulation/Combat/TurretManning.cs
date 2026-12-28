@@ -170,12 +170,12 @@ sealed class TurretManning
     int _townTurretsRevision = -1;
 
     /// <summary>
-    /// A gunner's turret this tick: its key, BUILDING, place, facing, efficiency and research damage multiplier, for a town turret its site, and the
-    /// building it is mounted on (a town turret's wall, a placed turret's <see cref="Construction.BuildSite.Container"/>; read only when the
-    /// turret's state is made).
+    /// A gunner's turret this tick: its key, BUILDING, place, facing, whole rotation (a unit quaternion, its lean included), efficiency and
+    /// research damage multiplier, for a town turret its site, and the building it is mounted on (a town turret's wall, a placed turret's
+    /// <see cref="Construction.BuildSite.Container"/>; read only when the turret's state is made).
     /// </summary>
-    readonly record struct Post(string Key, string BuildingId, Vector3 Position, float Yaw, float Efficiency, float DamageMult, int Site = -1,
-        string? MountedOn = null)
+    readonly record struct Post(string Key, string BuildingId, Vector3 Position, float Yaw, Quaternion Rotation, float Efficiency,
+        float DamageMult, int Site = -1, string? MountedOn = null)
     {
         /// <summary>
         /// The turret moves with what carries it (a carrier seat's): its state takes the post's place and facing each tick.
@@ -209,7 +209,7 @@ sealed class TurretManning
     {
         if (cold.Medical is not { Incapacitated: false } medical || !(medical.ArmWorks(left: false) || medical.ArmWorks(left: true))) return null;
 
-        return new Post(turret.Key, turret.Building, turret.Position, turret.Yaw, 1, 1) { Moves = true };
+        return new Post(turret.Key, turret.Building, turret.Position, turret.Yaw, TurretRig.Upright(turret.Yaw), 1, 1) { Moves = true };
     }
 
     /// <summary>
@@ -261,7 +261,8 @@ sealed class TurretManning
         if (gun.IsConsumer) e = world.Machines.Find(id) is { } m ? m.HasPower ? m.Power : 0 : 0;
 
         float research = world.Players.ResearchOf(site.Owner).Upgrade(site.Record).ProductionMult;
-        return new Post(site.Id, site.Record, site.Position, TownBuildings.YawOf(site.Rotation), e, research, MountedOn: site.Container);
+        return new Post(site.Id, site.Record, site.Position, TownBuildings.YawOf(site.Rotation), TownBuildings.UnitOf(site.Rotation), e, research,
+            MountedOn: site.Container);
     }
 
     /// <summary>
@@ -341,7 +342,7 @@ sealed class TurretManning
         string key = building.Key;
         if (world.Fixtures.Saved?.GetValueOrDefault(key)?.Bools.GetValueOrDefault("broken") == true) return null;
 
-        return new Post(key, building.BuildingId, post.Position, post.Yaw, 1, 1, site, post.MountedOn);
+        return new Post(key, building.BuildingId, post.Position, post.Yaw, post.Rotation ?? TurretRig.Upright(post.Yaw), 1, 1, site, post.MountedOn);
     }
 
     /// <summary>
@@ -390,19 +391,42 @@ sealed class TurretManning
     {
         var table = world.Characters;
         foreach (var t in _turrets.Values) t.Manned = false;
-        for (int i = 0; i < table.HighWater; i++)
-            if (table.Cold(i) is { IsPlayer: true }) FindGunner(world, table, i);
-        for (int i = 0; i < table.HighWater; i++)
-            if (table.Cold(i) is { IsPlayer: false }) FindGunner(world, table, i);
+        foreach (int i in table.Slots(ColdColumn.Player))
+            if (table.Cold(i) is { IsPlayer: true } cold) FindGunner(world, table, i, cold);
+
+        // Include former gunners until their gun and hand have both cleared, even after they lose their AI post.
+        foreach (int i in table.Slots(ColdColumn.Turret))
+            if (table.Cold(i) is { IsPlayer: false } cold) FindGunner(world, table, i, cold);
     }
 
     /// <summary>
-    /// Sets the turret a character mans this tick (its <see cref="CharacterCold.Gunning"/>), creating the turret's state on its first manning.
+    /// The ticks between two full checks of an NPC gunner's post on a server (<see cref="KeepsGun"/>).
     /// </summary>
-    void FindGunner(World world, CharacterTable table, int i)
+    const int ServerPostTicks = 4;
+
+    /// <summary>
+    /// Whether NPC gunner <paramref name="i"/>, still idle at its turret goal and able to man, keeps the town turret it manned last tick with no
+    /// look at its post (a server only, three ticks in four: a town turret and its gunner stand still).
+    /// </summary>
+    bool KeepsGun(World world, in CharacterHot n, int i, CharacterCold cold)
     {
-        var cold = table.Cold(i);
-        if (cold is null) return;
+        if ((world.Tick + i) % ServerPostTicks == 0 || cold.IsPlayer || cold.ModGun is not null || cold.CarriedTurret is not null) return false;
+        if (cold.Gunning is not { } key || cold.Ai is not { Behaviour: Ai.AiBehaviour.Turret } mind || Ai.AiSystem.GuardsTurret(mind)) return false;
+        if (!n.Alive || n.Task != (byte)CharacterTask.Idle || !CanMan(cold) || !_turrets.TryGetValue(key, out var t)) return false;
+        if (t.Manned || t.Gunner != i || t.GunnerGeneration != n.Generation) return false;
+
+        t.Manned = true;
+        cold.UseSkill(StatsEnumerated.Turrets, world.Tick);
+        return true;
+    }
+
+    /// <summary>
+    /// Sets the turret character <paramref name="i"/> (<paramref name="cold"/>) mans this tick (its <see cref="CharacterCold.Gunning"/>), creating
+    /// the turret's state on its first manning.
+    /// </summary>
+    void FindGunner(World world, CharacterTable table, int i, CharacterCold cold)
+    {
+        if (world.Settings.Server is not null && KeepsGun(world, in table.Next[i], i, cold)) return;
 
         cold.Gunning = cold.ModGun;
         if (cold.TurretHand is not null && table.Previous[i].Velocity.LengthSquared() > HandKeptBelow * HandKeptBelow)
@@ -414,16 +438,13 @@ sealed class TurretManning
             var catalog = TurretGuns!;
             if (catalog.Get(post.BuildingId) is not { } gun) return;
 
-            _turrets[post.Key] = t = new TurretState(post.Key, gun, post.Position, post.Yaw, MountOf(world, catalog, post), post.MountedOn);
+            _turrets[post.Key] = t = new TurretState(post.Key, gun, post.Position, post.Yaw, post.Rotation, MountOf(world, catalog, post),
+                post.MountedOn);
             t.Loaded = SavedShots(world, post.Key, gun);
         }
 
         // A moving carrier turret or a relocated player turret follows its site's current transform (dropping cached mount geometry).
-        if (t.Position != post.Position || t.Yaw != post.Yaw)
-        {
-            (t.Position, t.Yaw) = (post.Position, post.Yaw);
-            t.MountTriangles = null;
-        }
+        if (t.Position != post.Position || t.Yaw != post.Yaw || t.Rotation != post.Rotation) t.Stand(post.Position, post.Yaw, post.Rotation);
 
         // One gunner a turret (max operators 1): the lowest slot.
         if (t.Manned) return;
@@ -455,7 +476,7 @@ sealed class TurretManning
 /// One turret building's gun state (the original's <c>GunClassTurret</c> and <c>TurretBuilding</c> fields, and its gunner's controller fields while
 /// one mans it).
 /// </summary>
-internal sealed class TurretState(string key, TurretGun gun, Vector3 position, float yaw, float mount, string? mountedOn)
+internal sealed class TurretState(string key, TurretGun gun, Vector3 position, float yaw, Quaternion rotation, float mount, string? mountedOn)
 {
     /// <summary>
     /// The turret's key: its building instance id (a town turret's building key).
@@ -476,6 +497,11 @@ internal sealed class TurretState(string key, TurretGun gun, Vector3 position, f
     /// The building's facing (radians).
     /// </summary>
     public float Yaw = yaw;
+
+    /// <summary>
+    /// The building's whole rotation, its lean included (a unit quaternion): the frame its parts turn in (<see cref="TurretRig"/>).
+    /// </summary>
+    public Quaternion Rotation = rotation;
 
     /// <summary>
     /// The <see cref="TurretFormulas.MountFactor"/> of the wall it stands on.
@@ -559,6 +585,15 @@ internal sealed class TurretState(string key, TurretGun gun, Vector3 position, f
     /// The last gunner's Turrets level x 0.01 (see <see cref="User"/>).
     /// </summary>
     public float UserSkill;
+
+    /// <summary>
+    /// Puts the turret where its building stands now; its mount's collision is read again.
+    /// </summary>
+    public void Stand(Vector3 at, float facing, Quaternion turned)
+    {
+        (Position, Yaw, Rotation) = (at, facing, turned);
+        MountTriangles = null;
+    }
 
     /// <summary>
     /// Adds the gun's and its gunner's controller state (not the panel's last user).

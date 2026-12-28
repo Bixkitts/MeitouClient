@@ -39,11 +39,6 @@ internal sealed class AssaultGoals(LockSystem locks)
     ];
 
     /// <summary>
-    /// One member's cached target: who looked and the gate door or wall site found.
-    /// </summary>
-    readonly record struct Pick(CharacterId Id, PlanTarget Target);
-
-    /// <summary>
     /// The lock system whose gate regions and bash loops drive the assault.
     /// </summary>
     readonly LockSystem _locks = locks;
@@ -51,7 +46,7 @@ internal sealed class AssaultGoals(LockSystem locks)
     /// <summary>
     /// Cached finder picks by slot (hashed).
     /// </summary>
-    readonly SortedDictionary<int, Pick> _picks = [];
+    readonly SortedDictionary<int, TargetPick> _picks = [];
 
     /// <summary>
     /// Population data resolved on first look.
@@ -59,16 +54,64 @@ internal sealed class AssaultGoals(LockSystem locks)
     PopulationData? _data;
 
     /// <summary>
-    /// Updates cached 270 targets every <see cref="WardenGoals.LookEveryTicks"/> and prunes gone slots (serial, the lock step).
+    /// Server look round for parallel goal 270 target computation (<see cref="Look"/>).
+    /// </summary>
+    readonly LookRound<PlanTarget> _round = new(slotsPerJob: 2);
+
+    /// <summary>
+    /// Updates cached 270 targets every <see cref="WardenGoals.LookEveryTicks"/> and prunes gone slots (serial, the lock step; on servers,
+    /// proposals run on workers via <see cref="_round"/>).
     /// </summary>
     internal void Look(World world)
     {
         ResolveData(world);
         var table = world.Characters;
-        for (int s = 0; s < table.HighWater; s++)
-            if (world.Turn(s, WardenGoals.LookEveryTicks)) LookAt(world, s);
+        if (_round.Applies(world))
+        {
+            _round.Begin();
+            foreach (int s in world.SlowTurns(WardenGoals.LookEveryTicks))
+            {
+                var cold = table.Next[s].Alive ? table.Cold(s) : null;
+                if (cold is not { IsPlayer: false, IsImprisoned: false, Ai: { Player: false } })
+                {
+                    _picks.Remove(s);
+                    continue;
+                }
 
-        Prune(table, _picks);
+                _round.Take(s);
+            }
+
+            _round.Run(world, new RoundLook(this));
+        }
+        else
+        {
+            foreach (int s in world.SlowTurns(WardenGoals.LookEveryTicks)) LookAt(world, s);
+        }
+
+        GoalPicks.Prune(table, _picks, static p => p.Id);
+    }
+
+    /// <summary>
+    /// Adapter for <see cref="LookRound{T}"/> evaluating goal 270 targets read-only on workers.
+    /// </summary>
+    readonly struct RoundLook(AssaultGoals owner) : IRoundLook<PlanTarget>
+    {
+        /// <summary>
+        /// Proposes goal 270's target for <paramref name="slot"/> on a worker.
+        /// </summary>
+        public void Propose(World world, int slot, ref PlanTarget proposal)
+        {
+            if (!AiSystem.WeighsGoal(world, slot, TaskType.AssaultFortificationsPreferGates)) return;
+
+            var table = world.Characters;
+            proposal = owner.PickTarget(world, table.Cold(slot)!, table.Next[slot].Position);
+        }
+
+        /// <summary>
+        /// Stores or clears <paramref name="slot"/>'s proposed target on the tick thread.
+        /// </summary>
+        public void Grant(World world, int slot, ref PlanTarget proposal) =>
+            GoalPicks.Keep(owner._picks, slot, world.Characters.IdOf(slot), proposal);
     }
 
     /// <summary>
@@ -86,30 +129,7 @@ internal sealed class AssaultGoals(LockSystem locks)
         }
 
         var id = table.IdOf(s);
-        Keep(_picks, s, id, PickTarget(world, cold, table.Next[s].Position));
-    }
-
-    /// <summary>
-    /// Stores <paramref name="target"/> for <paramref name="slot"/> or clears it when none.
-    /// </summary>
-    static void Keep(SortedDictionary<int, Pick> picks, int slot, CharacterId id, PlanTarget target)
-    {
-        if (target.IsNone) picks.Remove(slot);
-        else picks[slot] = new Pick(id, target);
-    }
-
-    /// <summary>
-    /// Drops slots whose owner has changed or died.
-    /// </summary>
-    static void Prune(CharacterTable table, SortedDictionary<int, Pick> picks)
-    {
-        if (picks.Count == 0) return;
-
-        List<int>? stale = null;
-        foreach (var (slot, pick) in picks)
-            if (!table.TryResolveNext(pick.Id, out int at) || at != slot) (stale ??= []).Add(slot);
-
-        if (stale is not null) foreach (int slot in stale) picks.Remove(slot);
+        GoalPicks.Keep(_picks, s, id, PickTarget(world, cold, table.Next[s].Position));
     }
 
     /// <summary>
@@ -201,6 +221,7 @@ internal sealed class AssaultGoals(LockSystem locks)
         int owner = town.Owner(world, data);
         int player = data.PlayerFactionOf(world);
         if (owner < 0 || owner != player && !world.Players.IsHuman(owner)) return false;
+        if (!cold.IsPlayer && world.Offline.BreakInBlocked(owner)) return false;
 
         return !(cold.Faction >= 0 && data.Relations.Knows(cold.Faction) && data.Relations.IsAlly(cold.Faction, owner));
     }
@@ -307,7 +328,7 @@ internal sealed class AssaultGoals(LockSystem locks)
     /// <summary>
     /// Whether an intact gate door needs bashing (neither broken nor open or opening).
     /// </summary>
-    static bool WantsGateBash(Fixture door) => !door.DoorBroken && door.Motion is not (DoorMotion.Open or DoorMotion.Opening);
+    static bool WantsGateBash(Fixture door) => !door.OpenForEntry;
 
     #endregion
 
@@ -415,7 +436,7 @@ internal sealed class AssaultGoals(LockSystem locks)
     static void WalkThere(World world, int slot, CharacterCold c, string id, bool isWall)
     {
         var from = Flat(world.Characters.Next[slot].Position);
-        var goal = isWall ? WallGoal(world, id, from) : GateGoal(world, id, from);
+        var goal = isWall ? WallGoal(world, id, from) : GateGoal(world, id, world.Characters.Next[slot].Position);
         var walk = new TaskRequest(CharacterTask.GoTo, TaskType.SmashBuilding, TaskSource.Goal)
         {
             Goal = goal,
@@ -430,10 +451,12 @@ internal sealed class AssaultGoals(LockSystem locks)
     /// The stand spot <see cref="LockSystem.BashStandOff"/> out from gate door <paramref name="id"/>'s leaf on the side of
     /// <paramref name="from"/>, as the bash loop walks to; the door's position without a leaf.
     /// </summary>
-    static Vector2 GateGoal(World world, string id, Vector2 from)
+    static Vector2 GateGoal(World world, string id, Vector3 from)
     {
         var door = world.Fixtures.Find(id)!;
-        return world.Fixtures.DoorSpotOf(door) is { } spot ? LockSystem.GateStandSpot(spot, from) : Flat(door.Position);
+        return world.Fixtures.DoorSpotOf(door) is { } spot
+            ? LockSystem.GateStandSpot(world.SystemOf<LockSystem>()?.Regions, door.Building, spot, from)
+            : Flat(door.Position);
     }
 
     /// <summary>

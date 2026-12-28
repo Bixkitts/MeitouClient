@@ -32,6 +32,7 @@ internal sealed class GateCodePass
         _flood = new GateCodeFlood(world, footprint, connections);
         First = new int[gates.Count];
         Second = new int[gates.Count];
+        Codes = new int[]?[world.ZoneCount];
     }
 
     /// <summary>
@@ -45,9 +46,9 @@ internal sealed class GateCodePass
     public int[] Second { get; }
 
     /// <summary>
-    /// The faces' codes by polygon key.
+    /// The faces' codes per loaded zone slot (null when a zone has no labelled faces; 0 for an unlabelled face).
     /// </summary>
-    public Dictionary<long, int> Codes { get; } = [];
+    public int[]?[] Codes { get; }
 
     /// <summary>
     /// The pass's log lines.
@@ -59,15 +60,18 @@ internal sealed class GateCodePass
     /// </summary>
     public void Run()
     {
-        EnabledTest();
-        InteriorRegionTest();
-        FloodAll(First, skipUnset: true);
-        SecondCodes();
-        int next = UpdateCodes();
-        ExternalCodeFix();
-        FloodAll(Second, skipUnset: false);
-        if (_failed.Count == 1) SwapWithZero(next);
-        ZeroFailed();
+        using (_flood)
+        {
+            EnabledTest();
+            InteriorRegionTest();
+            FloodAll(First, skipUnset: true);
+            SecondCodes();
+            int next = UpdateCodes();
+            ExternalCodeFix();
+            FloodAll(Second, skipUnset: false);
+            if (_failed.Count == 1) SwapWithZero(next);
+            ZeroFailed();
+        }
     }
 
     /// <summary>
@@ -90,7 +94,7 @@ internal sealed class GateCodePass
             if (First[i] <= 0) continue;
 
             for (int j = i + 1; j < _gates.Count; j++)
-                if (First[j] > 0 && _flood.Connected(_gates[i].First, _gates[j].First)) First[j] = First[i];
+                if (First[j] > 0 && First[j] != First[i] && _flood.Connected(_gates[i].First, _gates[j].First)) First[j] = First[i];
         }
     }
 

@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using Meitou.Content;
-using Meitou.Data;
 using Meitou.Data.Ogre;
 using Meitou.Data.Particles;
 using Meitou.Data.World;
@@ -57,7 +56,7 @@ sealed class HeadlessEffects : IEffectGroups
     double _lastSeconds = double.NaN;
 
     /// <summary>
-    /// The weather areas the groups' area was last set from, and their colour at the eye (a forced weather's, <see cref="WorldFrame.FeedWeatherEffects"/>).
+    /// The weather areas the groups' area was last set from, and their colour at the camera's centre (a forced weather's, <see cref="WorldFrame.FeedWeatherEffects"/>).
     /// </summary>
     WeatherAreas? _areasSeen;
 
@@ -80,6 +79,11 @@ sealed class HeadlessEffects : IEffectGroups
 
     /// <inheritdoc/>
     public IReadOnlyList<EffectGroup> Groups => _groups.WeatherGroups;
+
+    /// <summary>
+    /// Map feature groups eligible to supply local weather damage.
+    /// </summary>
+    public IReadOnlyList<EffectGroup> MapGroups => _groups.MapGroups;
 
     /// <inheritdoc/>
     public IReadOnlyList<EffectGroup> PlacerGroups => _groups.Placers;
@@ -141,17 +145,7 @@ sealed class HeadlessEffects : IEffectGroups
     /// <inheritdoc/>
     public void SetBuildingEffects(string key, IReadOnlyList<PlacedEffect> effects)
     {
-        if (_hazardsOnly)
-        {
-            var hazards = FilterBuildingEffects(effects);
-            if (hazards.Count == 0)
-            {
-                _groups.RemoveBuildingEffects(key);
-                return;
-            }
-
-            effects = hazards;
-        }
+        if (_hazardsOnly) return;
 
         _groups.SetBuildingEffects(key, effects);
     }
@@ -168,12 +162,6 @@ sealed class HeadlessEffects : IEffectGroups
     static bool IsHazard(EffectRecord e) => e.AffectType is WeatherAffecting.Burning or WeatherAffecting.Gas && e.EffectRadius > 0;
 
     /// <summary>
-    /// Whether the EFFECT record <paramref name="effect"/> is a local hazard effect (burning or gas with a positive radius).
-    /// </summary>
-    static bool IsHazard(GameRecord effect) =>
-        (WeatherAffecting)effect.GetInt("affect type") is WeatherAffecting.Burning or WeatherAffecting.Gas && effect.GetFloat("effect radius") > 0;
-
-    /// <summary>
     /// Returns <paramref name="weather"/> with its <see cref="WeatherEffectInput.Effects"/> reduced to hazards only.
     /// </summary>
     WeatherEffectInput FilterWeather(WeatherEffectInput weather)
@@ -188,6 +176,8 @@ sealed class HeadlessEffects : IEffectGroups
             Effects = filtered,
             Strength = weather.Strength,
             Wind = weather.Wind,
+            WindDirection = weather.WindDirection,
+            WindPush = weather.WindPush,
             Version = weather.Version,
             Region = weather.Region,
         };
@@ -214,26 +204,6 @@ sealed class HeadlessEffects : IEffectGroups
     }
 
     /// <summary>
-    /// Filters a building's placed effects to hazards only.
-    /// </summary>
-    static IReadOnlyList<PlacedEffect> FilterBuildingEffects(IReadOnlyList<PlacedEffect> effects)
-    {
-        int count = 0;
-        for (int i = 0; i < effects.Count; i++)
-            if (IsHazard(effects[i].Effect)) count++;
-
-        if (count == 0) return [];
-        if (count == effects.Count) return effects;
-
-        var result = new PlacedEffect[count];
-        int k = 0;
-        for (int i = 0; i < effects.Count; i++)
-            if (IsHazard(effects[i].Effect)) result[k++] = effects[i];
-
-        return result;
-    }
-
-    /// <summary>
     /// The time in seconds on the high-resolution clock (the weather groups' rebuild timing, as the renderer's).
     /// </summary>
     static double Now() => Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
@@ -243,15 +213,16 @@ sealed class HeadlessEffects : IEffectGroups
     #region Frame
 
     /// <summary>
-    /// One frame at <paramref name="seconds"/> of the game's effect clock: the level's building effects once read, the weather's inputs at the eye
-    /// (none in flight, <paramref name="heightOverGround"/> at the platoons' gate), then the groups advanced and stepped, as the renderer's frame does.
+    /// One frame at <paramref name="seconds"/> of the game's effect clock: the level's building effects once read, the weather's inputs at the centre
+    /// of <paramref name="camera"/> (none in flight, <paramref name="heightOverGround"/> of its eye at the platoons' gate), then the groups advanced
+    /// and stepped, as the renderer's frame does.
     /// </summary>
-    internal void Update(double seconds, Vector3 eye, Vector3 forward, float heightOverGround, WorldWeather? weather)
+    internal void Update(double seconds, WorldCamera camera, float heightOverGround, WorldWeather? weather)
     {
         TakeBuildingEffects();
-        FeedWeather(weather, eye, heightOverGround);
+        FeedWeather(weather, camera.Centre, heightOverGround);
 
-        var view = new EffectCamera(eye, forward);
+        var view = new EffectCamera(camera.Eye, camera.Forward) { Centre = camera.Centre };
         _groups.ApplyBurstMoves();
         _groups.Advance(view, Now(), _preload);
         float dt = double.IsNaN(_lastSeconds) ? 0 : (float)Math.Clamp(seconds - _lastSeconds, 0, 0.25);
@@ -262,9 +233,9 @@ sealed class HeadlessEffects : IEffectGroups
     }
 
     /// <summary>
-    /// The weather's effects at the eye; in flight they stop, as the renderer's do (<see cref="SkyRenderer.WeatherFogScale"/>).
+    /// The weather's effects at the camera's centre; in flight they stop, as the renderer's do (<see cref="SkyRenderer.WeatherFogScale"/>).
     /// </summary>
-    void FeedWeather(WorldWeather? weather, Vector3 eye, float heightOverGround)
+    void FeedWeather(WorldWeather? weather, Vector3 centre, float heightOverGround)
     {
         if (weather is null) return;
 
@@ -274,8 +245,8 @@ sealed class HeadlessEffects : IEffectGroups
             return;
         }
 
-        var inputs = WorldFrame.WeatherEffectInputs(weather, eye);
-        WorldFrame.FeedWeatherEffects(this, weather, eye, inputs, ref _areasSeen, ref _colourSeen);
+        var inputs = WorldFrame.WeatherEffectInputs(weather, centre);
+        WorldFrame.FeedWeatherEffects(this, weather, centre, inputs, ref _areasSeen, ref _colourSeen);
     }
 
     /// <summary>

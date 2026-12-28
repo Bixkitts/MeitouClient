@@ -182,6 +182,14 @@ public sealed record EffectRecord(
     internal static Vector3 UnpackRgb(int rgb) => new(((rgb >> 16) & 255) / 255f, ((rgb >> 8) & 255) / 255f, (rgb & 255) / 255f);
 
     /// <summary>
+    /// The factor the sky puts on the particles' rgb (Verified (decompiled), FUN_1404085b0, the affector FUN_1404079c0 adds to every technique when
+    /// <c>sky colour multiplier</c> is above 0): white towards <paramref name="skyColour"/> (<see cref="World.KenshiLighting.SunColour"/>, the colour
+    /// the light passes read as <c>sunColour</c>) by the multiplier. The game cuts the coloured particle at 1, here the factor is cut.
+    /// </summary>
+    public Vector3 SkyTint(Vector3 skyColour) => SkyColourMultiplier > 0
+        ? Vector3.Clamp(Vector3.Lerp(Vector3.One, skyColour, SkyColourMultiplier), Vector3.Zero, Vector3.One) : Vector3.One;
+
+    /// <summary>
     /// Whether the group is a camera group (CAMERA, CAMERA_RAIN, CAMERA_ACID_RAIN).
     /// </summary>
     public bool IsCameraGroup => Type is EffectType.Camera or EffectType.CameraRain or EffectType.CameraAcidRain;
@@ -231,6 +239,15 @@ public sealed class WeatherEffectInput
     /// </summary>
     public Vector2 Wind { get; init; }
     /// <summary>
+    /// The unit wind direction in x and z. Kept when the speed is 0, as the weather's wind state keeps it.
+    /// </summary>
+    public Vector2 WindDirection { get; init; } = Vector2.UnitX;
+    /// <summary>
+    /// Whether this frame pushes the wind onto wind-affected effects: a new weather, or a wind change still interpolating
+    /// (docs/formats/weather.md "Wind on effects").
+    /// </summary>
+    public bool WindPush { get; init; }
+    /// <summary>
     /// Bumped by whoever fills the input when <see cref="Effects"/> changed (a new weather), so the groups are rebuilt.
     /// </summary>
     public int Version { get; init; }
@@ -279,7 +296,10 @@ public static class WeatherEffectAdapter
             if (db.Find(reference.TargetStringId) is { Type: FcsRecordType.Effect } effect)
                 entries.Add(new WeatherEffectEntry(
                     EffectRecord.From(effect, db), reference.Values.Value0, reference.Values.Value1, reference.Values.Value2));
-        return new WeatherEffectInput { Effects = entries, Strength = 1, Wind = new Vector2(weather.GetFloat("wind speed max"), 0) };
+        return new WeatherEffectInput
+        {
+            Effects = entries, Strength = 1, Wind = new Vector2(weather.GetFloat("wind speed max"), 0), WindDirection = Vector2.UnitX,
+        };
     }
 
     /// <summary>

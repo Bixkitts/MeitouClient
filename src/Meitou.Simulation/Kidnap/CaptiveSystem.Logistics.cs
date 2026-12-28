@@ -51,7 +51,7 @@ public sealed partial class CaptiveSystem
                 yield return s;
         }
 
-        for (int s = 0; s < table.HighWater; s++)
+        foreach (int s in table.Slots(ColdColumn.SlaveState, 1))
         {
             if (!table.Next[s].Alive || table.Cold(s) is not { SlaveState: 1, Medical.Dead: false } c) continue;
             if (c.SlaveMaster == squad.Id && c.SquadId != squad.Id) yield return s;
@@ -192,11 +192,18 @@ public sealed partial class CaptiveSystem
         // 173 claims nothing (FUN_1408db510 with the finder limit 0x100): gatherers of any squad may head for the same cage, the first lifts.
         if (unholy && SquadClaimed(world, goals!, asker, cold, f)) return false;
         if (!export && f.Owner != cold.Faction || OccupantSlot(world, f) is not (>= 0 and var s)) return false;
+
+        // FUN_1408db510 asks canIUseThisBuilding of every cage, as for 183 and 260 (ProcessTarget). For 217, whose cages may be another faction's, it
+        // leaves out an enemy's, and a neutral one's in a building that is not public or standing free outside the squad's home town. The original
+        // lets a gatherer who is a slave too use any cage; that is not done here.
+        if (!world.Fixtures.CanUse(world, cold, f)) return false;
+
         c = table.Cold(s)!;
         if (Spared(cold, c)) return false;
 
-        // 217 (FUN_1408cc600): dropped for a down or crippled occupant, or one its squad mates' claims rule out.
-        bool unfit = c.IsPlayer || c.Medical is { Incapacitated: true } || CombatSystem.IsCrippled(c);
+        // 217 (FUN_1408cc600): dropped for a down or crippled occupant, or one its squad mates' claims rule out. A player character is
+        // taken too: the finder reads the player flag of the cage's owner only, never of the occupant (#2954).
+        bool unfit = c.Medical is { Incapacitated: true } || CombatSystem.IsCrippled(c);
         if (export) return !unfit && !ExportClaimed(goals!, asker, cold, f, table.IdOf(s));
 
         if (unholy) return c.Appearance is { Female: true } || c.Race?.StringId != cold.Race?.StringId;

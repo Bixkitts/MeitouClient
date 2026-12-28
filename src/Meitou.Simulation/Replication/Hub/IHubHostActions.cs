@@ -1,4 +1,5 @@
 using Meitou.Simulation.Replication.Protocol;
+using Meitou.Simulation.Saving;
 
 namespace Meitou.Simulation.Replication.Hub;
 
@@ -31,6 +32,23 @@ public interface IHubHostActions
     /// Queues a load of the save named <paramref name="name"/> (empty: the quicksave).
     /// </summary>
     HostResult Load(string name);
+
+    /// <summary>
+    /// Queues an import of the save named <paramref name="name"/> (empty: the quicksave) with <paramref name="options"/>.
+    /// </summary>
+    HostResult Import(string name, ImportOptions options) => HostResult.Busy;
+
+    /// <summary>
+    /// The settings the world plays by, a JSON object keyed as in meitou.user.json; the same string until one changes. Null: the clients are told none.
+    /// </summary>
+    string? WorldSettings => null;
+
+    /// <summary>
+    /// Changes the world's settings to the ones in <paramref name="json"/> (the changed ones only) and applies them to the running world.
+    /// <see cref="HostResult.Busy"/> while another world loads; <see cref="HostResult.BadText"/>, with nothing changed, for a text that is no JSON
+    /// object or a value of the wrong type.
+    /// </summary>
+    HostResult ChangeWorldSettings(string json) => HostResult.BadText;
 
     /// <summary>
     /// The saves the server can load, the newest first.

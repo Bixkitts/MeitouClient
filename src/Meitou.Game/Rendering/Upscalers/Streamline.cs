@@ -623,6 +623,12 @@ public sealed unsafe class Streamline : IDisposable
     /// </summary>
     public static Streamline? TryInit(bool frameGeneration, out string? reason)
     {
+        if (VendorUpscalers.DlssDisabled)
+        {
+            reason = "MEITOU_DLSS=0: Streamline not loaded";
+            return null;
+        }
+
         foreach (var dir in Candidates())
         {
             var path = Path.Combine(dir, InterposerName);
@@ -808,6 +814,14 @@ public sealed unsafe class Streamline : IDisposable
     /// </summary>
     void Attach(VulkanDevice device)
     {
+        // slSetVulkanInfo installs hooks before the feature check, even on a Radeon (#3135).
+        if (!device.IsNvidiaDriver)
+        {
+            Console.WriteLine($"streamline {device.DeviceName} is not on NVIDIA's driver, skipping device hooks");
+            Dispose();
+            return;
+        }
+
         // Streamline's queues follow ours in the graphics family: graphics first, then compute (Apply asked for both there).
         uint graphics = (uint)(GraphicsQueues - _computeQueues);
         var info = new VulkanInfo

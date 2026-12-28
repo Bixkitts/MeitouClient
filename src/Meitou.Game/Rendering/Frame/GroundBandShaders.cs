@@ -26,7 +26,7 @@ static class GroundBandShaders
     /// The band's height ceiling in world units for non-TERRAIN opaque foliage (trunks, cacti, dead wood): kept low so sand grounds the root
     /// without climbing up short desert plants.
     /// </summary>
-    public const float FoliageHeight = 1.0f;
+    public const float FoliageHeight = 0.65f;
 
     /// <summary>
     /// The band's height ceiling in world units for large natural rock formations (TERRAIN-mode rocks and large map features): taller than
@@ -96,9 +96,10 @@ static class GroundBandShaders
 
     /// <summary>
     /// How far the band's fade on a face runs on over its top (<c>tobFade</c>), a share of H, at most <see cref="FadeOverMax"/> units: paired with
-    /// the feathered <c>tobEase</c> tail so sand thins gradually up walls and large desert rock formations without a visible edge or mid-height veil.
+    /// the feathered <c>tobEase</c> tail so sand thins gradually up walls and large desert rock formations without a visible edge or climbing high
+    /// up thin posts and stalks.
     /// </summary>
-    public const float FadeOverShare = 4.0f, FadeOverMax = 28.0f;
+    public const float FadeOverShare = 2.0f, FadeOverMax = 14.0f;
 
     /// <summary>
     /// How far the drift's shape runs on over the band's top (<c>tobShape</c>), a share of H, at most <see cref="ShapeOverMax"/> units: its normal
@@ -108,12 +109,10 @@ static class GroundBandShaders
     public const float ShapeOverShare = 1.0f, ShapeOverMax = 6.0f;
 
     /// <summary>
-    /// How far out in front of a face's foot the band reads the ground for each unit of length up the face (<c>tobFoldOut</c>): the ground
-    /// folded up the face, as KenshiNative folds it, fixed in the world. Read in under the face instead, the reads of a round post's band met at its
-    /// axis a radius up, and the texture stretched round it in rings; folded one for one, a face seen edge on drew the ground's pebbles in upright
-    /// streaks (**Observed**, a placed Concrete Wall and the rock walls on Squin's pebbled ground).
+    /// How far under a face the band reads the ground for each unit of height up it (<c>tobUnder</c>): 1 on an upright face keeps the ground's
+    /// scale; a little more keeps it from stretching on one that leans over.
     /// </summary>
-    public const float FoldOut = 2.0f;
+    public const float UnderStep = 1.4f;
 
     /// <summary>
     /// The farthest the ground side reaches from an object: its band's highest top.
@@ -121,13 +120,22 @@ static class GroundBandShaders
     public const float GroundReach = GroundShare * Height * (1 + Spread + Softness);
 
     /// <summary>
-    /// <c>tobTop(n, H)</c>, the band's top for a noise value, and <c>tobReach(n, H)</c>, the highest its sand reaches on a face with the fade over
-    /// the top: part of <see cref="Functions"/>, and apart for the objects' band pass vertex shader (BuildingLodShaders.BandVertexNative).
+    /// <c>tobTop(n, H)</c>, the band's top for a noise value; <c>tobStart(n, H)</c>, where the fade starts above the solid contact;
+    /// <c>tobReach(n, H)</c>, the highest its sand reaches on a face with the fade over the top; and <c>tobVisReach(n, H)</c>, the visible cutoff
+    /// where <c>tobEase</c> falls below 1/255: part of <see cref="Functions"/>, and apart for the objects' band pass vertex shader
+    /// (BuildingLodShaders.BandVertexNative).
     /// </summary>
     public static readonly string ReachFunctions = $$"""
         float tobTop(float n, float H) { return H * (1.0 + {{F(Spread)}} * (2.0 * n - 1.0)) + {{F(Softness)}} * H; }
+        float tobStart(float n, float H)
+        {
+            float top = tobTop(n, H);
+            return min(0.3 * top, max(0.0, top - min(2.0 * {{F(Softness)}} * H, {{F(FadeMax)}})));
+        }
         // The highest the band's sand reaches on a face for a noise value: its top and the fade over it (tobFade).
         float tobReach(float n, float H) { return tobTop(n, H) + min({{F(FadeOverShare)}} * H, {{F(FadeOverMax)}}); }
+        // Where tobFade falls below the 8-bit visibility floor (tobEase(0, 1, 0.87) ~ 0.0022).
+        float tobVisReach(float n, float H) { return mix(tobStart(n, H), tobReach(n, H), 0.87); }
         """;
 
     /// <summary>
@@ -136,7 +144,7 @@ static class GroundBandShaders
     /// 4 and 2 in 3D,
     /// contrast 2.4, period 3072 units; the position scaled up for a band under 4 units so its drifts keep their size against it);
     /// <c>tobTop(n, H)</c>, the band's top for a noise value; <c>tobCoord(h, n, H)</c>, the band's coordinate (the height's share of the top);
-    /// <c>tobRise(h, n, H)</c>, the terminator's share up the drift; <c>tobFoldOut</c>, where the band reads the ground (<see cref="FoldOut"/>);
+    /// <c>tobRise(h, n, H)</c>, the terminator's share up the drift; <c>tobUnderShares</c> and <c>tobUnder</c>, where the band reads the ground;
     /// <c>tobSunFace(nFace, nGround, toSun, w)</c>, the sun left to the band on a face it grazes or misses;
     /// <c>groundBandNormals</c>, the band's normals, with the turns they are made of;
     /// <c>tobGroundFootprint</c> and <c>tobGroundWiden</c>, the band's texture footprint filtered as the ground's beside it;
@@ -214,6 +222,23 @@ static class GroundBandShaders
 
         float tobCoord(float h, float n, float H) { return clamp(h / max(tobTop(n, H), 1e-6), 0.0, 1.0); }
 
+        // The share of the band a rock's face takes by its normal's height y: all of it, leaning out over the ground too, but for its undersides.
+        // Dropped from 15 degrees of lean, a boulder's foot met the ground in a hard line (**Observed**, a red boulder in Shem, 12:00).
+        float tobRockShare(float y) { return smoothstep(-0.65, -0.3, y); }
+
+        // How far down to the ground the band's point at height h goes (AtmosphereShaders atmoFilletDrop), less up the drift near the contact but
+        // always to within 0.4 of the ground: left higher on a wall or rock's tall band the point hung over the ground's GI cells, found no light in
+        // them, and leaked coarse probes (**Observed**, a red boulder in Shem, 12:00, and buildings with ground blend). Matches the slope-following
+        // outward step in GiCacheShaders.texelSurface (vertical walls and overhangs drop straight down; flared faces follow their slope out).
+        float tobDrop(float h, float n, float H, vec3 nFace, vec3 nGround)
+        {
+            float side = length(nFace.xz);
+            float slopeOut = clamp(nFace.y / max(side, 0.2), 0.0, 1.0);
+            float rise = -dot(nGround.xz, nFace.xz) / max(side * nGround.y, 0.05);
+            float down = max(max(h, 0.0) * (1.0 - tobCoord(h, n, H)), h - 0.4);
+            return down / max(1.0 + rise * slopeOut, 0.6);
+        }
+
         // How far up its drift height h lies for the terminator's turn on a face turned from the sun, 0 at the contact to 1 at the top, so the band
         // at the contact shades as the ground beside it. Turned the whole way up, the band's foot fell dark against the lit ground in front in a
         // line along the contact (**Observed**, Sho Battai's walls at 17:30).
@@ -224,10 +249,12 @@ static class GroundBandShaders
         // than the face's own share. The band shades by the ground's normal: with the sun along a wall it stood lit at the foot of a face near
         // black, and no shadow ray tells, for the sun does reach that face (**Observed**, the Hub's Longhouse from 9:00 to 11:00, the traced sun's
         // debug view). Where the band is thin the pixel is the face's, whose own light is near 0 there.
+        // A face leaning out over the ground takes its own share alone: with more, the sand under a boulder's lean glowed pale (**Observed**, Shem).
         float tobSunFace(vec3 nFace, vec3 nGround, vec3 toSun, float w)
         {
             float share = clamp(dot(nFace, toSun) / max(dot(nGround, toSun), 1e-3), 0.0, 1.0);
-            return mix(1.0, max(share, smoothstep(0.0, 0.5, share)), smoothstep(0.0, 0.25, w));
+            float whole = max(share, smoothstep(0.0, 0.5, share));
+            return mix(1.0, mix(share, whole, smoothstep(-0.3, 0.0, nFace.y)), smoothstep(0.0, 0.25, w));
         }
 
         vec3 groundSlerpNormal(vec3 a, vec3 b, float t)
@@ -240,11 +267,17 @@ static class GroundBandShaders
             return normalize(a * (sin((1.0 - t) * theta) * invSin) + b * (sin(t * theta) * invSin));
         }
 
+        // How far the band's frame turns from the ground's normal to the face's at the drift's top. On a face turned from the sun: to the sun's
+        // terminator. On a sunlit face over a slope the sun only grazes: toward the face, to half of level ground's sun, else the band kept the
+        // slope's dark up a bright wall, a black patch, and turned all the way it was a pale rim over the dim ground (**Observed**, two town walls
+        // behind slopes at Mongrel, 12:00). Level ground takes none of that turn.
         float groundFilletTurn(vec3 nObjSmooth, vec3 nGroundSmooth, vec3 toSun, bool haveSun)
         {
             if (!haveSun) return 0.0;
             float a = dot(nGroundSmooth, toSun);
             float b = dot(nObjSmooth, toSun);
+            if (b > a && b > 0.0) return clamp((0.5 * toSun.y - a) / max(b - a, 0.05), 0.0, 1.0);
+
             float shade = clamp(-b / 0.35, 0.0, 1.0);
             float c = clamp(dot(nGroundSmooth, nObjSmooth), -1.0, 1.0);
             float angle = acos(c);
@@ -292,17 +325,28 @@ static class GroundBandShaders
             indirect = normalize(mix(nObjSmooth, ground, share));
         }
 
-        // The band's step over the ground per unit of height on a face of normal nObj, along the level: out in front of the face, the face laid
-        // down on the ground about its foot (FoldOut the share of its length up the face): the foot of a face leaning back lies out in front of
-        // a point on it, by its lean, and the length up it is the height over the cosine. Folded one unit per unit of height, a battered wall's
-        // lean took the step back and the read stood on one point of the ground, the texture stretched upright (**Observed**, Squin's walls).
-        // None on a surface lying flat.
-        vec2 tobFoldOut(vec3 nObj)
+        // How the band reads the ground on a face of normal nObj: the ground runs on under the face, laid up it, so its pattern goes on
+        // over the contact as it does on the level. Read out in front of the face it was the ground's mirror image, and stepped along the face's
+        // own normal it was warped wherever that turned, the more the higher (**Observed**, a placed Concrete Wall and a rock at Shark). So
+        // the steps are along the world's axes (tobUnder) and the normal only weighs the reads (tobUnderShares: x and z the two level ones, y
+        // straight down): at the contact all are one point, whatever the weights. The least of the three is taken from each, so two remain.
+        vec3 tobUnderShares(vec3 nObj)
         {
-            float side = length(nObj.xz);
-            float ramp = smoothstep(0.15, 0.45, side);
-            if (ramp <= 0.0) return vec2(0.0);
-            return nObj.xz / side * min((nObj.y + {{F(FoldOut)}}) / side, 4.0) * ramp;
+            vec3 a = vec3(abs(nObj.x), max(nObj.y, 0.0), abs(nObj.z));
+            a *= a;
+            a *= a;
+            a /= max(a.x + a.y + a.z, 1e-6);
+            a = max(a - min(a.x, min(a.y, a.z)) - 0.06, vec3(0.0));
+            return a / max(a.x + a.y + a.z, 1e-6);
+        }
+
+        // The step over the ground per unit of height for tobUnderShares' read k: UnderStep of them, for a face leaning over its foot (its normal's y
+        // under 0) takes its lean back from the step, and one for one the ground was stretched up it in streaks (**Observed**, a rock at Shark).
+        // Nor is it fitted to the lean to keep the ground's scale: seen square on beside ground seen grazing, the pattern stood tall and wavy on a
+        // plinth leaning back (**Observed**, the statue at World's End).
+        vec2 tobUnder(vec3 nObj, int k)
+        {
+            return k == 0 ? vec2(nObj.x < 0.0 ? 1.0 : -1.0, 0.0) * {{F(UnderStep)}} : k == 2 ? vec2(0.0, nObj.z < 0.0 ? 1.0 : -1.0) * {{F(UnderStep)}} : vec2(0.0);
         }
 
         // How far a face's normal from the pixel's world derivatives (dx, dy at world point p) can be trusted: the position holds a float's
@@ -312,18 +356,6 @@ static class GroundBandShaders
         {
             float ulp = max(max(abs(p.x), abs(p.y)), abs(p.z)) * 1.19e-7;
             return smoothstep(16.0 * ulp, 32.0 * ulp, min(length(dx), length(dy)));
-        }
-
-        // How much tobFoldOut turns for a step dn of the face's normal: round a post it turns with the face, and the read the height up the
-        // face carries out turns with it, a footprint (1 + height / radius) times the face's own round. Left out, the band read the pebbles
-        // two mips too fine round Squin's posts, in grains (**Observed**).
-        vec2 tobFoldOutDelta(vec3 nObj, vec3 dn)
-        {
-            float side = length(nObj.xz);
-            float ramp = smoothstep(0.15, 0.45, side);
-            if (ramp <= 0.0) return vec2(0.0);
-            vec2 u = nObj.xz / side;
-            return (dn.xz - u * dot(u, dn.xz)) / side * min((nObj.y + {{F(FoldOut)}}) / side, 4.0) * ramp;
         }
 
         // A pixel's footprint d (a world derivative on the face) as the ground beside the band shows it: carried along the view ray onto the
@@ -372,8 +404,7 @@ static class GroundBandShaders
         {
             if (h < -max(2.0, 0.5 * H)) return 0.0;
 
-            float start = max(0.0, tobTop(n, H) - min(2.0 * {{F(Softness)}} * H, {{F(FadeMax)}}));
-            return tobEase(start, tobReach(n, H), h);
+            return tobEase(tobStart(n, H), tobReach(n, H), h);
         }
 
         // The drift's shape on a face (its normal, the fillet's treatment): whole at the contact, easing out ShapeOver over the top.
@@ -382,8 +413,7 @@ static class GroundBandShaders
             if (h < -max(2.0, 0.5 * H)) return 0.0;
 
             float top = tobTop(n, H);
-            float start = max(0.0, top - min(2.0 * {{F(Softness)}} * H, {{F(FadeMax)}}));
-            return tobEase(start, top + min({{F(ShapeOverShare)}} * H, {{F(ShapeOverMax)}}), h);
+            return tobEase(tobStart(n, H), top + min({{F(ShapeOverShare)}} * H, {{F(ShapeOverMax)}}), h);
         }
 
         float tobBand(float h, float n, float H)

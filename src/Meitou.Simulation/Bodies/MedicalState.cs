@@ -35,7 +35,11 @@ public sealed partial class MedicalState
     /// A medical state of <paramref name="parts"/>, all whole, put in the part order (<see cref="BodyPartTemplate.PartOrder"/>; parts it does not
     /// tell apart keep the order given); the rest starts at its defaults.
     /// </summary>
-    public MedicalState(IEnumerable<HealthPart> parts) => this._parts = [.. parts.OrderBy(p => p.Template, BodyPartTemplate.PartOrder)];
+    public MedicalState(IEnumerable<HealthPart> parts)
+    {
+        _parts = [.. parts.OrderBy(p => p.Template, BodyPartTemplate.PartOrder)];
+        _changes = PartChanges.Track(_parts);
+    }
 
     /// <summary>
     /// The body parts in the part order (<see cref="BodyPartTemplate.PartOrder"/>).
@@ -44,7 +48,12 @@ public sealed partial class MedicalState
     /// <summary>
     /// The body parts behind <see cref="Parts"/> and <see cref="PartSpan"/>.
     /// </summary>
-    readonly HealthPart[] _parts;
+    HealthPart[] _parts;
+
+    /// <summary>
+    /// Changes to the current anatomy, or null for a body constructed from already tracked parts.
+    /// </summary>
+    PartChanges? _changes;
 
     /// <summary>
     /// <see cref="Parts"/> for the every-tick loops (no enumerator to allocate).
@@ -52,14 +61,105 @@ public sealed partial class MedicalState
     internal ReadOnlySpan<HealthPart> PartSpan => _parts;
 
     /// <summary>
+    /// The table columns this medical state updates while its owner is bound in a <see cref="CharacterTable"/>; null when unbound.
+    /// </summary>
+    ColdColumns? _columns;
+
+    /// <summary>
+    /// The owner's slot in <see cref="_columns"/>.
+    /// </summary>
+    int _slot;
+
+    /// <summary>
+    /// Binds this medical state to <paramref name="columns"/> at <paramref name="slot"/> so posture and dirty columns stay current.
+    /// </summary>
+    internal void BindColumns(ColdColumns columns, int slot)
+    {
+        _columns = columns;
+        _slot = slot;
+        if (_changes is not null) _changes.BoundOwner = this;
+        WritePosture();
+    }
+
+    /// <summary>
+    /// Unbinds this medical state from <paramref name="columns"/>.
+    /// </summary>
+    internal void UnbindColumns(ColdColumns columns)
+    {
+        if (!ReferenceEquals(_columns, columns)) return;
+
+        if (_changes is not null && ReferenceEquals(_changes.BoundOwner, this)) _changes.BoundOwner = null;
+        _columns = null;
+    }
+
+    /// <summary>
+    /// Whether this body tracks per-part changes through <see cref="_changes"/> (true for every body with independent parts).
+    /// </summary>
+    internal bool HasPartTracker => _changes is not null;
+
+    /// <summary>
+    /// Whether any collapsible body part is currently down (leg-down, stump/crushed, or arm <see cref="HealthPart.IsDown"/>), for the
+    /// <see cref="PostureBits.LimbDown"/> column bit.
+    /// </summary>
+    internal bool HasAnyLimbDown
+    {
+        get
+        {
+            foreach (var p in _parts)
+            {
+                if (!p.Template.Collapses) continue;
+                if (p.IsLeg ? p.LegDown(_legKoPoint) : p.IsDown) return true;
+            }
+
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Refreshes the <see cref="ColdColumn.Posture"/> byte for this slot.
+    /// </summary>
+    void WritePosture() => _columns?.SetByte(ColdColumn.Posture, _slot, ColdColumns.PostureOf(this));
+
+    /// <summary>
+    /// Marks <see cref="ColdColumn.HealthDirty"/> and refreshes <see cref="ColdColumn.Posture"/> when a collapsible part changed.
+    /// </summary>
+    internal void NotifyPartChanged(bool collapses)
+    {
+        if (_columns is not { } cols) return;
+
+        cols.SetByte(ColdColumn.HealthDirty, _slot, 1);
+        if (collapses) cols.SetByte(ColdColumn.Posture, _slot, ColdColumns.PostureOf(this));
+    }
+
+    /// <summary>
+    /// Marks <see cref="ColdColumn.StateDirty"/> when a limb's state changed.
+    /// </summary>
+    internal void NotifyLimbChanged() => _columns?.SetByte(ColdColumn.StateDirty, _slot, 1);
+
+    /// <summary>
     /// Save key <c>blood</c>. Current blood; a character has capacity <see cref="BloodCapacity(RaceData, float, bool, float, float)"/>.
     /// </summary>
-    public float Blood { get; set; }
+    public float Blood
+    {
+        get;
+        set
+        {
+            if (field.Equals(value)) return;
+            field = value;
+            _columns?.SetByte(ColdColumn.HealthDirty, _slot, 1);
+        }
+    }
 
     /// <summary>
     /// Save key <c>bleeding</c>: the current bleed rate (blood per second of character time), recomputed each tick.
     /// </summary>
     public float Bleeding { get; private set; }
+
+    /// <summary>
+    /// Per-tick stump blood-loss sum (original <c>MedicalSystem +0x74</c>, 0 without a bleeding stump): used by <see cref="FirstAidNeeds"/>
+    /// instead of the global <c>extra blood loss from bodyparts</c> multiplier (#3753).
+    /// </summary>
+    public float ExtraBloodLoss { get; private set; }
 
     /// <summary>
     /// Save key <c>hung</c>: the hunger level 0 to 3 (3 full; 2 and above well fed, below 1 starving).
@@ -92,12 +192,35 @@ public sealed partial class MedicalState
     /// <summary>
     /// Save key <c>unconcious</c> (sic): knocked out.
     /// </summary>
-    public bool Unconscious { get; private set; }
+    public bool Unconscious
+    {
+        get;
+        private set
+        {
+            if (field == value) return;
+            field = value;
+            if (_columns is { } cols)
+            {
+                cols.SetByte(ColdColumn.Posture, _slot, ColdColumns.PostureOf(this));
+                cols.SetByte(ColdColumn.StateDirty, _slot, 1);
+            }
+        }
+    }
 
     /// <summary>
     /// Save key <c>dead</c>.
     /// </summary>
-    public bool Dead { get; private set; }
+    public bool Dead
+    {
+        get;
+        private set
+        {
+            if (field == value) return;
+            field = value;
+            WritePosture();
+            if (value) _columns?.NoteDeath();
+        }
+    }
 
     /// <summary>
     /// What killed the character (<see cref="DeathCause.None"/> while alive).
@@ -108,7 +231,22 @@ public sealed partial class MedicalState
     /// Set when the character dies and cleared when its death is reported to the code mods' death observers (<see cref="DeathObservers"/>); never
     /// saved or hashed, so a body loaded dead is never reported.
     /// </summary>
-    internal bool DeathUnreported { get; set; }
+    internal bool DeathUnreported
+    {
+        get;
+        set
+        {
+            if (field == value) return;
+            field = value;
+            WritePosture();
+        }
+    }
+
+    /// <summary>
+    /// Set when the blow that killed the character has been charged to its striker (<see cref="Combat.CombatSystem.Died"/> then charges nobody);
+    /// never saved.
+    /// </summary>
+    internal bool DeathCharged { get; set; }
 
     /// <summary>
     /// Set when blood reached 0 or while a limb is freshly cut off (<c>+0x163 bloodlossTrauma</c>, <see cref="HasFreshStump"/>); clears only on a
@@ -133,7 +271,17 @@ public sealed partial class MedicalState
     /// The KO point (<see cref="KoPoint"/>) the legs' collapse test uses, from the owner's toughness at the last <see cref="Tick"/> (0 before the
     /// first). Derived, not saved: the first tick after a load sets it again.
     /// </summary>
-    public float LegKoPoint { get => _legKoPoint; private set { _legKoPoint = value; _legKoKnown = true; } }
+    public float LegKoPoint
+    {
+        get => _legKoPoint;
+        private set
+        {
+            bool changed = !_legKoKnown || _legKoPoint != value;
+            _legKoPoint = value;
+            _legKoKnown = true;
+            if (changed) WritePosture();
+        }
+    }
     /// <summary>
     /// The value behind <see cref="LegKoPoint"/>.
     /// </summary>
@@ -163,6 +311,20 @@ public sealed partial class MedicalState
     }
 
     /// <summary>
+    /// Whether any leg part is amputated or crushed (no prosthetic fitted): such a character cannot leave a bed on its own (#3692).
+    /// </summary>
+    public bool MissingLeg
+    {
+        get
+        {
+            foreach (var p in Parts)
+                if (p.IsLeg && p.Limb is LimbState.Stump or LimbState.Crushed) return true;
+
+            return false;
+        }
+    }
+
+    /// <summary>
     /// The original's forced crawl (posture 2, <c>FUN_140649320</c>, <b>Observed</b>): a conscious character with a stats object (not an animal) any
     /// of whose legs is down by <see cref="HealthPart.LegDown"/>. One leg is enough; it moves at <see cref="Speed.CrawlSpeed"/> and plays the
     /// grounded clips. Read live, so a hit shows at once.
@@ -178,16 +340,28 @@ public sealed partial class MedicalState
     }
 
     /// <summary>
-    /// Cached <see cref="LegsDown"/> result, valid while <see cref="_legsDownKnown"/> and the part version sum and KO point match.
+    /// The last <see cref="LegsDown"/> answer in one word, so the looks of several threads read and write it without a lock: the KO point's bits
+    /// (high half), the part version (its low 31 bits) and the answer (bit 0); <see cref="LegsDownUnknown"/> for none.
     /// </summary>
-    (int Version, float KoPoint, bool Down) _legsDownCache;
+    long _legsDownCache = LegsDownUnknown;
     /// <summary>
-    /// Whether <see cref="_legsDownCache"/> holds a valid entry.
+    /// No cached <see cref="LegsDown"/>: the KO point's half is a NaN no KO point has.
     /// </summary>
-    bool _legsDownKnown;
+    const long LegsDownUnknown = -1;
 
     /// <summary>
-    /// Cached part-only base aid need of <see cref="FirstAidNeeds"/>, valid while <see cref="_aidBaseKnown"/> and the part version sum and race match.
+    /// Cached <see cref="PartVersion"/> when every part was verified pristine (full flesh, zero stun/bandage/rig/wear, original limb),
+    /// paired with the minimum flesh across all parts so <see cref="Tick"/> can skip per-part loops and <see cref="LegsDown"/> locking.
+    /// </summary>
+    (int Version, bool Pristine, float MinFlesh) _pristineCache;
+
+    /// <summary>
+    /// Whether <see cref="_pristineCache"/> has been populated for the current anatomy.
+    /// </summary>
+    bool _pristineKnown;
+
+    /// <summary>
+    /// Cached part-only base aid need of <see cref="FirstAidNeeds"/>, valid while <see cref="_aidBaseKnown"/> and the part version and race match.
     /// </summary>
     (int Version, RaceData? Race, float Organic, float Robot) _aidBaseCache;
     /// <summary>
@@ -196,12 +370,61 @@ public sealed partial class MedicalState
     bool _aidBaseKnown;
 
     /// <summary>
-    /// Sum of <see cref="HealthPart.Version"/> across all parts (monotonic per change).
+    /// Whether every part is currently pristine (at or above full HP, zero stun/bandage/rig/wear, normal hit focus, original limb, never down) and
+    /// strictly above <paramref name="koPoint"/>, cached against <see cref="PartVersion"/>.
     /// </summary>
-    int PartVersionSum()
+    bool PartsPristineAbove(float koPoint)
     {
+        int version = PartVersion();
+        if (!_pristineKnown || _pristineCache.Version != version)
+        {
+            bool pristine = true;
+            float minFlesh = float.PositiveInfinity;
+            for (int i = 0; i < _parts.Length; i++)
+            {
+                var p = _parts[i];
+                float m = MathF.Max(p.MaxHp, 0.01f);
+                if (p.Flesh < m || p.Stun > 0 || p.Bandage > 0 || p.Rig > 0 || p.Wear > 0 || p.Limb != LimbState.Original)
+                {
+                    pristine = false;
+                    minFlesh = 0;
+                    break;
+                }
+
+                if (p.Flesh < minFlesh) minFlesh = p.Flesh;
+            }
+
+            _pristineCache = (version, pristine, minFlesh);
+            _pristineKnown = true;
+        }
+
+        return _pristineCache.Pristine && koPoint < _pristineCache.MinFlesh && !AnyPartFocusedOrDown();
+    }
+
+    /// <summary>
+    /// Whether a part's hit focus is raised or it went down: both are set without bumping <see cref="HealthPart.Version"/>, so they are read live
+    /// rather than cached in <see cref="_pristineCache"/>.
+    /// </summary>
+    bool AnyPartFocusedOrDown()
+    {
+        foreach (var p in _parts)
+        {
+            if (p.HitMult > 1 || p.WasDown) return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Cache stamp for the current anatomy, including changes made directly through <see cref="Parts"/>.
+    /// </summary>
+    int PartVersion()
+    {
+        if (_changes is { } changes) return changes.Version;
+
         int version = 0;
         foreach (var p in _parts) version += p.Version;
+
         return version;
     }
 
@@ -215,27 +438,26 @@ public sealed partial class MedicalState
         {
             if (!HasStatsObject || !_legKoKnown) return false;
 
-            int version = PartVersionSum();
             float ko = LegKoPoint;
-            lock (_summaryLock)
-            {
-                if (_legsDownKnown && _legsDownCache.Version == version && _legsDownCache.KoPoint.Equals(ko)) return _legsDownCache.Down;
+            long key = (long)BitConverter.SingleToInt32Bits(ko) << 32 | (uint)PartVersion() << 1;
+            long cached = Volatile.Read(ref _legsDownCache);
+            if ((cached & ~1L) == key) return (cached & 1) != 0;
 
-                bool down = false;
-                foreach (var p in _parts)
-                {
-                    if (p.IsLeg && p.LegDown(ko))
-                    {
-                        down = true;
-                        break;
-                    }
-                }
-
-                _legsDownCache = (version, ko, down);
-                _legsDownKnown = true;
-                return down;
-            }
+            bool down = AnyLegDown(ko);
+            Volatile.Write(ref _legsDownCache, down ? key | 1 : key);
+            return down;
         }
+    }
+
+    /// <summary>
+    /// Whether any leg is down at the KO point <paramref name="ko"/> (<see cref="HealthPart.LegDown"/>), from the parts themselves.
+    /// </summary>
+    bool AnyLegDown(float ko)
+    {
+        foreach (var p in _parts)
+            if (p.IsLeg && p.LegDown(ko)) return true;
+
+        return false;
     }
 
     /// <summary>
@@ -278,7 +500,16 @@ public sealed partial class MedicalState
     /// order, sneak off, Stand Up or a melee attack. Kept on the medical state beside <see cref="Crawling"/> so <see cref="Prone"/> reads both; not
     /// saved (the original's save key, if any, is <b>Unknown</b>).
     /// </summary>
-    public bool StayingLow { get; set; }
+    public bool StayingLow
+    {
+        get;
+        set
+        {
+            if (field == value) return;
+            field = value;
+            WritePosture();
+        }
+    }
 
     /// <summary>
     /// Playing dead (posture 3 <c>PS_PLAYING_DEAD</c>, docs/game/ragdolls.md "Playing dead"): the knockout is over but the character lies on, still
@@ -286,6 +517,11 @@ public sealed partial class MedicalState
     /// after a load the next tick decides again.
     /// </summary>
     public bool PlayingDead { get; private set; }
+
+    /// <summary>
+    /// Out cold and not playing dead (<c>Character::isLiterallyUnconciousNotPretending</c>, <c>FUN_1405c9df0</c>, which also counts the dead).
+    /// </summary>
+    internal bool OutCold => Unconscious && !PlayingDead;
 
     /// <summary>
     /// The knockout is over (the original's knocked-out byte, medical <c>+0x161</c>, is clear) but the character still lies as knocked out, still
@@ -308,9 +544,9 @@ public sealed partial class MedicalState
 
     /// <summary>
     /// Knocked out with nothing but the KO timer keeping it down (vital parts and blood allow waking): whether it may wake within
-    /// <paramref name="dt"/> seconds.
+    /// <paramref name="dt"/> seconds. Read-only: never mutates <see cref="Coma"/>.
     /// </summary>
-    public bool WakesWithin(float dt) => Unconscious && !Dead && KoTimer <= dt && !VitalPartsKeepDown(LegKoPoint) && Blood >= WakeBloodFloor;
+    public bool WakesWithin(float dt) => Unconscious && !Dead && KoTimer <= dt && !VitalPartsWouldKeepDown() && Blood >= WakeBloodFloor;
 
     /// <summary>
     /// An arm or leg stump whose h - s is still under -M (M of the stump's base HP 5), as right after the cut (<c>hasFreshlySeveredALimb</c>
@@ -350,11 +586,45 @@ public sealed partial class MedicalState
     public bool? WokenLow { get; set; }
 
     /// <summary>
+    /// A wake requested mid-tick by being eaten (<c>Character +0xec</c> <c>playerWantsMeToGetUp</c>, <c>FUN_140650370</c>), carrying whether the
+    /// victim was sneaking; null when none is pending. Consumed on the next tick's <see cref="BodySystem"/> step so <see cref="Unconscious"/> clears
+    /// before combat, animation, captives and ragdolls rather than mid-<c>SlowWorld</c>. Not saved.
+    /// </summary>
+    internal bool? PendingStandUp { get; private set; }
+
+    /// <summary>
+    /// Queues <c>playerWantsMeToGetUp</c> for the next tick's body step (<see cref="PendingStandUp"/>); ignored when dead or already awake.
+    /// </summary>
+    internal void RequestStandUp(bool stayLow = false)
+    {
+        if (Dead || !Unconscious) return;
+
+        PendingStandUp = stayLow;
+    }
+
+    /// <summary>
+    /// Takes and clears <see cref="PendingStandUp"/>; true when a wake was requested, with <paramref name="stayLow"/> set to its sneak flag.
+    /// </summary>
+    internal bool TakePendingStandUp(out bool stayLow)
+    {
+        if (PendingStandUp is not { } low)
+        {
+            stayLow = false;
+            return false;
+        }
+
+        stayLow = low;
+        PendingStandUp = null;
+        return true;
+    }
+
+    /// <summary>
     /// Posture 0 (or 1 with <paramref name="stayLow"/>): ends staying low, and playing dead at once.
     /// </summary>
     public void StandUp(bool stayLow = false)
     {
         StayingLow = stayLow;
+        PendingStandUp = null;
         if (!PlayingDead) return;
         PlayingDead = false;
         KnockoutOver = false;
@@ -410,6 +680,83 @@ public sealed partial class MedicalState
         var state = new MedicalState(parts) { HasStatsObject = hasStats, ScaleK = hpMultiplier, ScaleZ = bodyScale };
         state.Blood = BloodCapacity(race, strength, hasStats, hpMultiplier, bodyScale);
         return state;
+    }
+
+    /// <summary>
+    /// Rebuilds the body parts on this existing <see cref="MedicalState"/> for <paramref name="race"/> (matching the original's
+    /// <c>Character::setRace</c>), carrying stumps, crushed limbs and fitted prosthetics (with their damage/wear/stun) from the previous parts
+    /// while keeping blood, hunger, knockout and all other medical fields intact.
+    /// </summary>
+    internal void SetRaceParts(RaceData race)
+    {
+        HealthPart[] previous = _parts;
+        var next = race.Anatomy.Select(a =>
+        {
+            var p = new HealthPart(a.Part, a.HitWeight, a.BaseHp)
+            {
+                HpMultiplier = ScaleK,
+                BodyScale = ScaleZ,
+                SelfHealing = race.SelfHealing,
+            };
+            p.Flesh = p.MaxHp;
+            return p;
+        }).OrderBy(p => p.Template, BodyPartTemplate.PartOrder).ToArray();
+
+        _parts = next;
+        if (_changes is not null && ReferenceEquals(_changes.BoundOwner, this)) _changes.BoundOwner = null;
+        _changes = PartChanges.Track(next);
+        if (_columns is not null && _changes is not null) _changes.BoundOwner = this;
+        CarryLimbs(previous, this);
+        if (_columns is { } cols)
+        {
+            cols.SetByte(ColdColumn.HealthDirty, _slot, 1);
+            cols.SetByte(ColdColumn.StateDirty, _slot, 1);
+            WritePosture();
+        }
+        _pristineKnown = false;   // the new anatomy's tracker counts from 0 again, so its version may match the old cache's
+
+        lock (_summaryLock)
+        {
+            _summaryKnown = false;
+            _aidBaseKnown = false;
+        }
+
+        Volatile.Write(ref _legsDownCache, LegsDownUnknown);
+    }
+
+    /// <summary>
+    /// Puts the old body's limbs onto <paramref name="medical"/>'s rebuilt parts (<c>FUN_14064dd10</c>): stumps and crushed limbs stay so
+    /// (with stump flesh clamped to stump max HP), and fitted prosthetics keep their item, damage, wear and stun.
+    /// </summary>
+    internal static void CarryLimbs(ReadOnlySpan<HealthPart> previous, MedicalState medical)
+    {
+        for (int k = 0; k < 4; k++)
+        {
+            HealthPart? old = null;
+            foreach (var p in previous)
+            {
+                if (p.Template.LimbSlot == k) { old = p; break; }
+            }
+
+            if (old is null || medical.LimbPart(k) is not { } part) continue;
+
+            if (old is { Limb: LimbState.Replaced, Replacement: { } limb })
+            {
+                medical.FitReplacement(limb, old.ReplacementItem);
+                part.Wear = old.Wear;
+                part.Stun = old.Stun;
+                part.Bandage = old.Bandage;
+                part.Rig = old.Rig;
+                part.Flesh = MathF.Min(old.Flesh, part.MaxHp);
+            }
+            else if (old.Limb is LimbState.Stump or LimbState.Crushed)
+            {
+                part.Limb = old.Limb;
+                if (old.Limb == LimbState.Stump) part.Flesh = MathF.Min(old.Flesh, part.MaxHp);
+            }
+
+            part.WasDown = part.IsDown;
+        }
     }
 
     /// <summary>
@@ -525,12 +872,12 @@ public sealed partial class MedicalState
     public ulong ShownBlood => Summary.Blood;
 
     /// <summary>
-    /// The part figures, kept while no part changed (HealthPart.Version only grows, so the sum moves with every change). A value under a lock: the
+    /// The part figures, kept while no part changed. A value under a lock: the
     /// publish reads it from several threads, and a new record on every change (a bleeding or healing character's every tick) was garbage.
     /// </summary>
-    readonly record struct PartSummary(int Version, BodyAggregates Aggregates, float Worst, ulong Blood);
+    internal readonly record struct PartSummary(int Version, BodyAggregates Aggregates, float Worst, ulong Blood);
     /// <summary>
-    /// The part figures last computed; valid while <see cref="_summaryKnown"/> and the part versions sum to its version.
+    /// The part figures last computed; valid while <see cref="_summaryKnown"/> and its version matches <see cref="PartVersion"/>.
     /// </summary>
     PartSummary _summary;
     /// <summary>
@@ -545,11 +892,11 @@ public sealed partial class MedicalState
     /// <summary>
     /// The part figures for the parts as they are now, computed again only when a part's version moved.
     /// </summary>
-    PartSummary Summary
+    internal PartSummary Summary
     {
         get
         {
-            int version = PartVersionSum();
+            int version = PartVersion();
             lock (_summaryLock)
             {
                 if (_summaryKnown && _summary.Version == version) return _summary;
@@ -654,6 +1001,24 @@ public sealed partial class MedicalState
     }
 
     /// <summary>
+    /// The sum of the fitted prosthetics' <c>unarmed damage bonus</c> (<see cref="LimbReplacement.UnarmedDamageBonus"/>, truncated to an int as the
+    /// original stores and displays it) across arms and legs.
+    /// </summary>
+    public int UnarmedDamageBonus
+    {
+        get
+        {
+            int bonus = 0;
+            foreach (var p in _parts)
+            {
+                if (p.Limb == LimbState.Replaced && p.Replacement is { } r && p.Template.Type is BodyPartType.Arm or BodyPartType.Leg)
+                    bonus += r.UnarmedDamageBonus(p.ReplacementQuality);
+            }
+            return bonus;
+        }
+    }
+
+    /// <summary>
     /// The product of the fitted prosthetics' multipliers for <paramref name="stat"/>, over the legs or over the arms.
     /// </summary>
     float ItemFactor(StatsEnumerated stat, bool legs)
@@ -667,6 +1032,22 @@ public sealed partial class MedicalState
                 f *= r.Multiplier(stat, p.ReplacementQuality);
         }
         return f;
+    }
+
+    /// <summary>
+    /// Read-only check matching <see cref="VitalPartsKeepDown"/> without mutating <see cref="Coma"/>: when <see cref="_legKoKnown"/> is false
+    /// (before the first <see cref="Tick"/> after a load), only an already-set <see cref="Coma"/> with a vital part under 0 counts, rather than
+    /// treating the uninitialized 0 <see cref="LegKoPoint"/> as a 0 HP coma threshold.
+    /// </summary>
+    bool VitalPartsWouldKeepDown()
+    {
+        foreach (var p in _parts)
+        {
+            if (!p.IsVital) continue;
+            float v = p.Flesh - p.Stun + p.Rig;
+            if (_legKoKnown && v < _legKoPoint || Coma && v < 0) return true;
+        }
+        return false;
     }
 
     /// <summary>

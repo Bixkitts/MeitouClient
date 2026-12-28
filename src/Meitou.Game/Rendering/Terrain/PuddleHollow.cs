@@ -172,6 +172,11 @@ internal sealed class PuddleHollow(IGpuContext gpu) : IDisposable
     }
 
     /// <summary>
+    /// Compiles the puddle hollow compute kernel and pipeline ahead of the first wet frame.
+    /// </summary>
+    internal void Warm() => Kernel();
+
+    /// <summary>
     /// The kernel and its pipeline, made the first time.
     /// </summary>
     (GpuProgram Program, GpuComputePipeline Pipeline) Kernel()
@@ -213,6 +218,7 @@ internal sealed class PuddleHollow(IGpuContext gpu) : IDisposable
         #define uFineCells pc.cells.zw
         #define uFineBand pc.origin.w
         #define uHasFine true
+        #define FINE_NO_RADIAL
         #define texture(s, uv) textureLod(s, uv, 0.0)
 
         """ + TerrainShaders.HeightCode + """

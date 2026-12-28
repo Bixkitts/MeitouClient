@@ -1,5 +1,9 @@
 using System.Globalization;
+using System.Net;
+using Meitou.Simulation.Construction;
+using Meitou.Simulation.Factions;
 using Meitou.Simulation.Player;
+using Meitou.Simulation.Population;
 using Meitou.Simulation.Replication.Protocol;
 
 namespace Meitou.Simulation.Replication.Hub;
@@ -23,9 +27,9 @@ public sealed record ModerationActor(string Identity, string Name)
 }
 
 /// <summary>
-/// The moderation of the server (docs/replication.md "Moderation"), on the tick thread: kicks (for <see cref="KickFor"/>, in memory), bans and mutes (in
-/// the <see cref="ModerationFile"/>), the refusal of a joining identity, and the players and bans lists the host and the admins are shown. The host and
-/// the one asking are never a target; the host is never refused.
+/// The moderation of the server (docs/replication.md "Moderation"), on the tick thread: kicks (for <see cref="KickFor"/>, in memory), bans, mutes and
+/// warnings (in the <see cref="ModerationFile"/>), the refusal of a joining identity, the warnings shown to their players, and the players, bans and
+/// warnings lists the host and the admins are shown. The host and the one asking are never a target; the host is never refused.
 /// </summary>
 sealed class HubModeration(HubSettings settings, HubReplies replies)
 {
@@ -37,9 +41,9 @@ sealed class HubModeration(HubSettings settings, HubReplies replies)
     public static readonly TimeSpan KickFor = TimeSpan.FromMinutes(10);
 
     /// <summary>
-    /// The bans and mutes.
+    /// The bans, mutes and warnings.
     /// </summary>
-    readonly ModerationFile _file = new(settings.ModerationFile);
+    readonly ModerationFile _file = new(settings.ModerationFile, settings.Store);
 
     /// <summary>
     /// Identities that were kicked, and the time (UTC) until which each is refused.
@@ -52,8 +56,13 @@ sealed class HubModeration(HubSettings settings, HubReplies replies)
     readonly HashSet<string> _hosts = [];
 
     /// <summary>
-    /// Why <paramref name="client"/>, proven as <paramref name="identity"/>, may not join: kicked, banned, or the moderation file cannot be read; null
-    /// when it may. The host's connection is never refused (its identity is kept, so it is never a target).
+    /// The last-seen routable IP address of each identity that proved itself this run, so banning a disconnected player still records their IP.
+    /// </summary>
+    readonly Dictionary<string, string> _lastIp = [];
+
+    /// <summary>
+    /// Why <paramref name="client"/>, proven as <paramref name="identity"/>, may not join: kicked, banned (by identity or IP), or the moderation file
+    /// cannot be read; null when it may. The host's connection is never refused (its identity is kept, so it is never a target).
     /// </summary>
     public string? Refusal(HubClient client, string identity)
     {
@@ -67,7 +76,34 @@ sealed class HubModeration(HubSettings settings, HubReplies replies)
         if (KickedFor(identity, now) is { } left) return string.Create(CultureInfo.InvariantCulture, $"kicked: you can rejoin in {Minutes(left)} minutes");
         if (!_file.Readable) return "the server's moderation file cannot be read: ask its host";
 
-        return _file.BanOf(identity, now) is { } ban ? BanRefusal(ban) : null;
+        return _file.BanOf(identity, IpOf(client.Connection.Remote), now) is { } ban ? BanRefusal(ban) : null;
+    }
+
+    /// <summary>
+    /// Records the last-seen routable IP address of <paramref name="identity"/> from <paramref name="client"/>.
+    /// </summary>
+    public void NoteConnection(HubClient client, string identity)
+    {
+        if (IpOf(client.Connection.Remote) is { } ip) _lastIp[identity] = ip;
+    }
+
+    /// <summary>
+    /// The normalized non-loopback IP address of <paramref name="remote"/> (IPv4-mapped IPv6 mapped to IPv4), or null when <paramref name="remote"/>
+    /// is not a routable IP endpoint (a Steam peer, loopback, or in-memory link).
+    /// </summary>
+    internal static string? IpOf(string remote) => ParseBanIp(HubAdmins.AddressOf(remote));
+
+    /// <summary>
+    /// Parses <paramref name="address"/> as a normalized non-loopback IP string, or null when it is not a valid non-loopback IP address.
+    /// </summary>
+    internal static string? ParseBanIp(string? address)
+    {
+        if (string.IsNullOrWhiteSpace(address)) return null;
+        if (!IPAddress.TryParse(address.Trim(), out var parsed)) return null;
+        if (parsed.IsIPv4MappedToIPv6) parsed = parsed.MapToIPv4();
+        if (IPAddress.IsLoopback(parsed) || parsed.Equals(IPAddress.Any) || parsed.Equals(IPAddress.IPv6Any)) return null;
+
+        return parsed.ToString();
     }
 
     /// <summary>
@@ -115,7 +151,8 @@ sealed class HubModeration(HubSettings settings, HubReplies replies)
     /// Whether <paramref name="kind"/> is a moderation request, which an admin may make as well as the host.
     /// </summary>
     public static bool Moderates(HostRequestKind kind) =>
-        kind is HostRequestKind.Kick or HostRequestKind.Ban or HostRequestKind.Unban or HostRequestKind.Mute or HostRequestKind.Unmute;
+        kind is HostRequestKind.Kick or HostRequestKind.Ban or HostRequestKind.Unban or HostRequestKind.Mute or HostRequestKind.Unmute
+            or HostRequestKind.Warn;
 
     /// <summary>
     /// Carries out the moderation request <paramref name="kind"/> of <paramref name="actor"/> (authorized by the caller) with <paramref name="text"/>.
@@ -127,6 +164,7 @@ sealed class HubModeration(HubSettings settings, HubReplies replies)
         HostRequestKind.Unban => Unban(actor, text),
         HostRequestKind.Mute => Mute(world, clients, actor, text),
         HostRequestKind.Unmute => Unmute(actor, text),
+        HostRequestKind.Warn => Warn(world, clients, actor, text),
         _ => HostResult.BadText,
     };
 
@@ -146,25 +184,139 @@ sealed class HubModeration(HubSettings settings, HubReplies replies)
     }
 
     /// <summary>
-    /// Bans the identity <paramref name="text"/> names (identity, minutes with 0 for good, reason; a line break between): the ban is written first, then
-    /// its connections are closed with the reason and the expiry.
+    /// Bans the identity <paramref name="text"/> names (identity, minutes with 0 for good, reason, and an optional 4th line <c>noip</c> or
+    /// <c>ip:&lt;address&gt;</c>; line breaks between): bans by identity and IP by default, written before the banned connections are closed.
     /// </summary>
     HostResult Ban(World world, IReadOnlyList<HubClient> clients, ModerationActor actor, string text)
     {
-        if (text.Split('\n', 3) is not [var playerId, var minutesText, var reason]) return HostResult.BadText;
-        if (!int.TryParse(minutesText, NumberStyles.None, CultureInfo.InvariantCulture, out int minutes)) return HostResult.BadText;
+        if (!TryParseBan(text, out string playerId, out int minutes, out string reason, out bool byIp, out string? explicitIp))
+            return HostResult.BadText;
         if (Protects(clients, actor, playerId) is { } refused) return refused;
+
+        string? ip = ResolveBanIp(clients, actor, playerId, explicitIp, byIp, out var ipError);
+        if (ipError is { } failed) return failed;
 
         var now = DateTime.UtcNow;
         DateTime? until = minutes > 0 ? now.AddMinutes(minutes) : null;
-        var ban = new BanRecord(playerId, NameOf(world, clients, playerId), OneLine(reason, MaxReason), actor.Identity, actor.Name, now, until);
+        var ban = new BanRecord(playerId, NameOf(world, clients, playerId), OneLine(reason, MaxReason), actor.Identity, actor.Name, now, until, ip);
         if (!_file.Ban(ban)) return HostResult.NoModerationFile;
 
-        Disconnect(clients, playerId, BanRefusal(ban));
+        settings.Notify?.Invoke(new(now, 0, ban.Name, actor.Name, ban.Reason, minutes));
+        DisconnectBan(clients, actor, playerId, ip, BanRefusal(ban));
         string length = until is null ? "for good" : string.Create(CultureInfo.InvariantCulture, $"for {minutes} minutes");
-        Console.WriteLine($"hub       {actor.Name} banned {ban.Name} ({JoinProof.Short(playerId)}) {length}: {ban.Reason}");
+        string who = ip is not null ? $"{JoinProof.Short(playerId)}, ip {ip}" : JoinProof.Short(playerId);
+        Console.WriteLine($"hub       {actor.Name} banned {ban.Name} ({who}) {length}: {ban.Reason}");
+        if (until is null) CleanUpPermabannedFaction(world, playerId, now);
         return HostResult.Ok;
     }
+
+    /// <summary>
+    /// Immediately reclaims town houses by eminent domain and removes player-built buildings for a Free Clans faction when every member of that
+    /// faction is permanently banned (leaving shared clans with unbanned members untouched).
+    /// </summary>
+    void CleanUpPermabannedFaction(World world, string playerId, DateTime now)
+    {
+        if (world.Players.Mode != PlayerMode.FreeClans) return;
+
+        var faction = world.Players.FactionOfPlayer(playerId)
+            ?? world.Players.Seats.FirstOrDefault(s => s.Id > 0 && !s.Retired && s.PlayerId == playerId)?.Faction;
+        if (faction is null || !faction.Exists || faction.Dissolved) return;
+
+        bool hostPlays = ClanMembership.IsPlayed(world, world.Players.Seats[0]);
+        var members = world.Players.MembersOf(faction, hostPlays);
+        if (members.Count == 0 || !members.All(id => _file.BanOf(id, now) is { Until: null })) return;
+
+        int houses = world.SystemOf<PopulationSystem>()?.Data is { } data
+            ? world.Players.Reclaims.ReclaimBannedFactionNow(world, data, faction)
+            : 0;
+        int buildings = world.SystemOf<ConstructionSystem>()?.OperatorDismantleBulk(world, faction, centre: null, radius: null).Buildings ?? 0;
+        if (houses == 0 && buildings == 0) return;
+
+        string name = FactionName(world, faction);
+        Console.WriteLine($"hub       cleaned up permanently banned faction {name}: reclaimed {houses} town houses, removed {buildings} player buildings");
+    }
+
+    /// <summary>
+    /// Parses a <see cref="HostRequestKind.Ban"/> payload (<c>identity\nminutes\nreason[\nnoip|\nip:&lt;address&gt;]</c>).
+    /// </summary>
+    static bool TryParseBan(string text, out string playerId, out int minutes, out string reason, out bool byIp, out string? explicitIp)
+    {
+        (playerId, minutes, reason, byIp, explicitIp) = ("", 0, "", true, null);
+        string[] parts = text.Split('\n', 4);
+        if (parts.Length < 3) return false;
+        if (!int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out minutes)) return false;
+
+        (playerId, reason) = (parts[0], parts[2]);
+        if (parts.Length < 4) return true;
+
+        string option = parts[3].Trim();
+        if (option.Length == 0) return true;
+        if (option == "noip")
+        {
+            byIp = false;
+            return true;
+        }
+
+        if (option.StartsWith("ip:", StringComparison.Ordinal))
+        {
+            explicitIp = option[3..].Trim();
+            return explicitIp.Length > 0;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Resolves the IP address to record with a ban of <paramref name="playerId"/>: null when <paramref name="byIp"/> is false, the validated
+    /// <paramref name="explicitIp"/> when given, or the player's current or last-seen IP (skipped when shared with the host or banning actor).
+    /// </summary>
+    string? ResolveBanIp(IReadOnlyList<HubClient> clients, ModerationActor actor, string playerId, string? explicitIp, bool byIp,
+        out HostResult? error)
+    {
+        error = null;
+        if (!byIp) return null;
+
+        if (explicitIp is not null)
+        {
+            string? parsed = ParseBanIp(explicitIp);
+            if (parsed is null)
+            {
+                error = HostResult.BadText;
+                return null;
+            }
+
+            if (IsProtectedIp(clients, actor, parsed))
+            {
+                error = HostResult.Protected;
+                return null;
+            }
+
+            return parsed;
+        }
+
+        string? ip = clients.Where(c => c.PlayerId == playerId).Select(c => IpOf(c.Connection.Remote)).FirstOrDefault(a => a is not null)
+            ?? (_lastIp.TryGetValue(playerId, out string? seen) ? seen : null);
+        if (ip is null || IsProtectedIp(clients, actor, ip)) return null;
+
+        return ip;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="ip"/> belongs to the host or to <paramref name="actor"/>, so it must not be IP-banned.
+    /// </summary>
+    bool IsProtectedIp(IReadOnlyList<HubClient> clients, ModerationActor actor, string ip)
+    {
+        if (clients.Any(c => IpOf(c.Connection.Remote) == ip && IsProtectedClient(c, actor))) return true;
+        if (_lastIp.TryGetValue(actor.Identity, out string? actorIp) && actorIp == ip) return true;
+
+        return _hosts.Any(hostId => _lastIp.TryGetValue(hostId, out string? hostIp) && hostIp == ip);
+    }
+
+    /// <summary>
+    /// Whether <paramref name="client"/> is the host or <paramref name="actor"/>.
+    /// </summary>
+    bool IsProtectedClient(HubClient client, ModerationActor actor) =>
+        client.IsHost || client.PlayerId == actor.Identity || client.PlayerId is not null && _hosts.Contains(client.PlayerId);
 
     /// <summary>
     /// Lifts the ban of the identity <paramref name="playerId"/>.
@@ -207,6 +359,27 @@ sealed class HubModeration(HubSettings settings, HubReplies replies)
     }
 
     /// <summary>
+    /// Warns the identity <paramref name="text"/> names (identity, reason; a line break between): the warning is written, then shown to every
+    /// connection of the identity that plays.
+    /// </summary>
+    HostResult Warn(World world, IReadOnlyList<HubClient> clients, ModerationActor actor, string text)
+    {
+        if (text.Split('\n', 2) is not [var playerId, var reasonText]) return HostResult.BadText;
+        if (Protects(clients, actor, playerId) is { } refused) return refused;
+
+        string reason = OneLine(reasonText, MaxReason);
+        if (reason.Length == 0) return HostResult.BadText;
+
+        var draft = new WarningRecord(0, playerId, NameOf(world, clients, playerId), reason, actor.Identity, actor.Name, DateTime.UtcNow, null);
+        if (_file.Warn(draft) is not { } warning) return HostResult.NoModerationFile;
+
+        settings.Notify?.Invoke(new(warning.At, 0, warning.Name, actor.Name, warning.Reason));
+        foreach (var client in Playing(clients, playerId)) replies.Warn(client, Shown(warning));
+        Console.WriteLine($"hub       {actor.Name} warned {warning.Name} ({JoinProof.Short(playerId)}): {warning.Reason}");
+        return HostResult.Ok;
+    }
+
+    /// <summary>
     /// Why <paramref name="playerId"/> may not be a target of <paramref name="actor"/>: not an identity, the actor's own, or the host's (its connection's,
     /// or one that proved the host token this run); null when it may.
     /// </summary>
@@ -224,6 +397,22 @@ sealed class HubModeration(HubSettings settings, HubReplies replies)
     void Disconnect(IReadOnlyList<HubClient> clients, string playerId, string reason)
     {
         foreach (var client in clients.Where(c => c.PlayerId == playerId && c.Connection.IsOpen)) replies.Reject(client, reason);
+    }
+
+    /// <summary>
+    /// Closes every open connection of <paramref name="playerId"/> and, when <paramref name="ip"/> is banned, every non-protected connection from
+    /// <paramref name="ip"/>.
+    /// </summary>
+    void DisconnectBan(IReadOnlyList<HubClient> clients, ModerationActor actor, string playerId, string? ip, string reason)
+    {
+        foreach (var client in clients)
+        {
+            if (!client.Connection.IsOpen) continue;
+
+            bool byId = client.PlayerId == playerId;
+            bool byIp = ip is not null && !IsProtectedClient(client, actor) && IpOf(client.Connection.Remote) == ip;
+            if (byId || byIp) replies.Reject(client, reason);
+        }
     }
 
     /// <summary>
@@ -248,6 +437,59 @@ sealed class HubModeration(HubSettings settings, HubReplies replies)
 
     #endregion
 
+    #region Warnings shown
+
+    /// <summary>
+    /// Shows <paramref name="client"/>, just seated, each warning of its identity it has not confirmed, the oldest first.
+    /// </summary>
+    public void Remind(HubClient client)
+    {
+        if (client.PlayerId is not { } playerId) return;
+
+        foreach (var warning in _file.Unseen(playerId)) replies.Warn(client, Shown(warning));
+    }
+
+    /// <summary>
+    /// <paramref name="client"/>'s player confirmed the warning <paramref name="id"/>: it is marked seen when it is theirs and was not before.
+    /// </summary>
+    public void Seen(HubClient client, long id)
+    {
+        if (client.PlayerId is not { } playerId || !_file.MarkSeen(playerId, id, DateTime.UtcNow)) return;
+
+        Console.WriteLine($"hub       {client.PlayerName} ({JoinProof.Short(playerId)}) confirmed warning {id}");
+    }
+
+    /// <summary>
+    /// Whether <paramref name="playerId"/> has already accepted the server's join rules matching <paramref name="hash"/>.
+    /// </summary>
+    public bool HasAcceptedRules(string playerId, string hash) => _file.HasAcceptedRules(playerId, hash);
+
+    /// <summary>
+    /// Records that <paramref name="client"/> accepted the server's join rules matching <paramref name="hash"/>.
+    /// </summary>
+    public void AcceptRules(HubClient client, string hash)
+    {
+        if (client.PlayerId is not { } playerId) return;
+        if (_file.HasAcceptedRules(playerId, hash)) return;
+        if (!_file.AcceptRules(playerId, client.PlayerName ?? "", hash, DateTime.UtcNow)) return;
+
+        Console.WriteLine($"hub       {client.PlayerName} ({JoinProof.Short(playerId)}) accepted the server rules");
+    }
+
+    /// <summary>
+    /// The connections of <paramref name="playerId"/> that play (seated): those a warning is shown to.
+    /// </summary>
+    static IEnumerable<HubClient> Playing(IReadOnlyList<HubClient> clients, string playerId) =>
+        clients.Where(c => c.PlayerId == playerId && c.Phase == ClientPhase.Active && c.Connection.IsOpen);
+
+    /// <summary>
+    /// <paramref name="warning"/> as the lists and the warned player are shown it.
+    /// </summary>
+    static HostWarning Shown(WarningRecord warning) =>
+        new(warning.Id, warning.PlayerId, warning.Name, warning.Reason, warning.ByName, warning.At.Ticks, warning.SeenAt?.Ticks ?? 0);
+
+    #endregion
+
     #region Lists
 
     /// <summary>
@@ -256,14 +498,15 @@ sealed class HubModeration(HubSettings settings, HubReplies replies)
     public List<HostPlayer> Players(World world, IReadOnlyList<HubClient> clients)
     {
         var players = new List<HostPlayer>();
-        foreach (var seat in world.Players.Seats.Where(s => s.Id >= 1))
+        foreach (var seat in world.Players.Seats.Where(s => s.Id >= 1 && !s.Retired))
         {
             var holder = clients.FirstOrDefault(c => c.Seat == seat);
-            var player = new HostPlayer(seat.Id, seat.PlayerId ?? "", FactionName(world, seat.Faction), holder?.PingMs ?? -1, holder?.IsHost == true,
+            string login = holder?.PlayerId ?? seat.PlayerId ?? "";
+            var player = new HostPlayer(seat.Id, login, FactionName(world, seat.Faction), holder?.PingMs ?? -1, holder?.IsHost == true,
                 holder is not null)
             {
                 Name = seat.Name,
-                Muted = seat.PlayerId is { } id && _file.IsMuted(id),
+                Muted = _file.IsMuted(login),
             };
             players.Add(player);
         }
@@ -277,8 +520,13 @@ sealed class HubModeration(HubSettings settings, HubReplies replies)
     public List<HostBan> Bans()
     {
         var bans = _file.Bans(DateTime.UtcNow);
-        return [.. bans.Select(b => new HostBan(b.PlayerId, b.Name, b.Reason, b.ByName, b.At.Ticks, b.Until?.Ticks ?? 0))];
+        return [.. bans.Select(b => new HostBan(b.PlayerId, b.Name, b.Reason, b.ByName, b.At.Ticks, b.Until?.Ticks ?? 0) { Ip = b.Ip })];
     }
+
+    /// <summary>
+    /// Every warning, the newest first, as the host and the admins are shown them.
+    /// </summary>
+    public List<HostWarning> Warnings() => [.. _file.Warnings().Select(Shown)];
 
     /// <summary>
     /// The name of <paramref name="faction"/> the players' list and the host's map show: its players' name for it, else its record's from the last publish.

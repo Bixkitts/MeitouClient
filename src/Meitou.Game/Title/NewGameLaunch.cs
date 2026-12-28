@@ -33,6 +33,12 @@ sealed class NewGameLaunch(GameHost host)
         if (!MainMenuRequested) return;
 
         MainMenuRequested = false;
+        if (host.Replays.InLiveRewind) host.Replays.ExitLiveRewind();
+        if (host.Replays.InStandaloneReplay)
+        {
+            host.Replays.Leave();
+            return;
+        }
         if (host.Replica is not null)
         {
             host.Servers.Leave(notice: null);
@@ -62,8 +68,11 @@ sealed class NewGameLaunch(GameHost host)
     /// </summary>
     internal void LoadTitleWorld(Action<StandardSystemSet> installWorld, string? notice, Func<Task?> then)
     {
+        host.TitleScreen.PrepareReturn();
+
         host.Transitions.StartSceneLoad(mainMenuTransition: true, host.TitleScreen.TitleHour, SceneTransitions.Stage("build", () =>
         {
+            host.PopData = host.LevelEditorHost.ForNextWorld(host.PopData!, save: null);
             var built = host.Saves.BuildSystems(interactive: true);
             // Unload any loaded zones that held the old world's base before clearing Nav.Runtime so their on-disk cache files stay intact.
             host.Saves.PrepareEmptyNavmesh(null, out _);
@@ -126,7 +135,7 @@ sealed class NewGameLaunch(GameHost host)
         StandardSystemSet? built = null;
         Host.GameSaves.NavRollback? rollback = null;
         var nextDifficulty = host.Player.AdvancedOptions.NewGameOptions;
-        var nextData = nextDifficulty.Apply(host.PopData!, host.Saves.Gameplay.Dismemberment);
+        var nextData = nextDifficulty.Apply(host.LevelEditorHost.ForNextWorld(host.PopData!, save: null), host.Saves.Gameplay.Dismemberment);
 
         // A fresh seed per game, as the original rolls its names and squads anew each time (docs/characters.md "Names"); --seed keeps one.
         ulong seed = host.GameOptions.SeedGiven ? host.GameOptions.Seed : (ulong)Random.Shared.NextInt64(1, long.MaxValue);

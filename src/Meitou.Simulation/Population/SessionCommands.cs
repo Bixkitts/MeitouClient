@@ -15,7 +15,9 @@ static class SessionCommands
     /// (<see cref="PopulationSystem.ApplySessionCommands"/>), so a paused server still seats a player who joins.
     /// </summary>
     internal static bool Is(SimCommand command) =>
-        command is SeatJoinCommand or PlayerModeCommand or MutualWarCommand or TreatyCommand or SeatFactionCommand or RestartClanCommand;
+        command is SeatJoinCommand or PlayerModeCommand or MutualWarCommand or TreatyCommand or SeatFactionCommand
+            or RecoverOwnershipCommand or RestartClanCommand
+            or OperatorFactionCommand;
 
     /// <summary>
     /// Applies <paramref name="command"/> when it is a session command from an eligible seat.
@@ -38,23 +40,11 @@ static class SessionCommands
             case SeatFactionCommand give:
                 Give(world, population, data, give);
                 break;
+            case RecoverOwnershipCommand recovery:
+                Leadership.RecoverOwnership(world, recovery);
+                break;
             case PlayerModeCommand mode:
-                world.Players.Mode = mode.Mode;
-                if (mode.Mode == PlayerMode.FreeClans && world.Players.Factions[0].InCreation)
-                {
-                    var shared = world.Players.Factions[0];
-                    shared.InCreation = false;
-                    shared.InitialCreationMembers = null;
-                    foreach (var s in world.Players.Seats)
-                    {
-                        if (s.Faction == shared && s.OwnsFactionCreation)
-                        {
-                            s.OwnsFactionCreation = false;
-                            s.Starter = CharacterId.None;
-                            s.CreationMembers = null;
-                        }
-                    }
-                }
+                SetMode(world, mode.Mode);
                 break;
             case MutualWarCommand mutual:
                 Diplomacy.SetMutualWar(world, mutual.On);
@@ -62,6 +52,49 @@ static class SessionCommands
             case TreatyCommand treaty:
                 SetTreaty(world, data, treaty);
                 break;
+            case OperatorKickCommand kick:
+                ClanMembership.Expel(world, data, kick.Member);
+                break;
+            case OperatorRenameCommand rename:
+                Rename(world, data, rename);
+                break;
+            case OperatorCoalitionCommand coalition:
+                world.Players.Coalitions.Operate(world, data, coalition);
+                break;
+            case OperatorRebindCommand rebind:
+                Rebind(world, population, data, rebind);
+                break;
+            case OperatorAddMemberCommand add:
+                AddMember(world, population, data, add);
+                break;
+        }
+    }
+
+    /// <summary>
+    /// Puts the roster in <paramref name="mode"/> where the world may change to it (<see cref="PlayerModes.MayBecome"/>: clans stay clans); going
+    /// to clans ends a creation the shared faction was still in.
+    /// </summary>
+    static void SetMode(World world, PlayerMode mode)
+    {
+        if (!world.Players.Mode.MayBecome(mode)) return;
+
+        world.Players.Mode = mode;
+        if (mode == PlayerMode.FreeClans && world.Players.Factions[0].InCreation) EndSharedCreation(world.Players);
+    }
+
+    /// <summary>
+    /// Ends the creation of the shared faction and of the seats that owned it.
+    /// </summary>
+    static void EndSharedCreation(PlayerRoster players)
+    {
+        var shared = players.Factions[0];
+        shared.InCreation = false;
+        shared.InitialCreationMembers = null;
+        foreach (var seat in players.Seats.Where(s => s.Faction == shared && s.OwnsFactionCreation))
+        {
+            seat.OwnsFactionCreation = false;
+            seat.Starter = CharacterId.None;
+            seat.CreationMembers = null;
         }
     }
 
@@ -91,8 +124,11 @@ static class SessionCommands
         var players = world.Players;
         var faction = players.Factions[0];
         var seat = players.AddSeat(faction, join.PlayerId, join.PlayerName);
-        population.WakeSleepers(world, faction);
-        world.Departures.Return(world);
+        if (!seat.AwaitingRules)
+        {
+            population.WakeSleepers(world, faction);
+            world.Departures.Return(world);
+        }
 
         bool hasInitialCreator = players.Seats.Any(s => s.Id > 0 && s.Faction == faction && s.OwnsFactionCreation && !s.Away);
         if (faction.InCreation && !hasInitialCreator)
@@ -105,11 +141,7 @@ static class SessionCommands
 
         var squads = population.StartCoopJoiner(world, start, faction, seat);
         CharacterId[] members = [.. squads.SelectMany(s => s.Members)];
-        if (seat.PlayerId is not null && members.Length > 0)
-        {
-            seat.Starter = members[0];
-            seat.CreationMembers = members;
-        }
+        if (seat.PlayerId is not null && members.Length > 0) BeginCreation(world, seat, members, start);
     }
 
     /// <summary>
@@ -150,8 +182,7 @@ static class SessionCommands
         if (members.Length > 0)
         {
             present.OwnsFactionCreation = true;
-            present.Starter = members[0];
-            present.CreationMembers = members;
+            BeginCreation(world, present, members);
         }
     }
 
@@ -161,7 +192,10 @@ static class SessionCommands
     /// </summary>
     static void SeatAsItStands(World world, PopulationSystem population, PlayerFaction faction, SeatJoinCommand join)
     {
-        SquadManagement.SelectLeader(world, world.Players.AddSeat(faction, join.PlayerId, join.PlayerName));
+        var seat = world.Players.AddSeat(faction, join.PlayerId, join.PlayerName);
+        SquadManagement.SelectLeader(world, seat);
+        if (seat.AwaitingRules) return;
+
         population.WakeSleepers(world, faction);
         world.Departures.Return(world);
     }
@@ -215,6 +249,7 @@ static class SessionCommands
         string name = ClanMembership.FreeName(world, data, ClanMembership.DefaultName(seat.Name), alone ? old : null);
         if (Clans.Add(world, data, ClanMembership.FreeId(data), name) is not { } clan) return;
 
+        ClanMembership.ForgetJoinedWith(world, seat);
         players.MoveSeat(seat, clan);
         Start(world, population, start, seat);
         if (alone) End(world, data, old);
@@ -250,11 +285,78 @@ static class SessionCommands
     {
         population.StartClan(world, start, seat.Faction, seat);
         CharacterId[] members = [.. SquadManagement.PlayerSquads(world, seat.Faction).SelectMany(s => s.Members)];
-        if (seat.PlayerId is not null && members.Length > 0)
+        if (seat.PlayerId is not null && members.Length > 0) BeginCreation(world, seat, members, start);
+    }
+
+    /// <summary>
+    /// Cleans up a remote seat that disconnected before confirming character creation: removes its unconfirmed starter characters and emptied
+    /// squads, unbinds its player id so they can rejoin cleanly, retires the seat, and silently dissolves an empty clan founded for them.
+    /// </summary>
+    internal static void AbandonCreation(World world, PlayerSeat seat)
+    {
+        if (seat.Id == 0 || seat.Retired || seat.OwnsFactionCreation) return;
+        if (seat.Starter.IsNone && seat.CreationMembers is not { Length: > 0 }) return;
+
+        var faction = seat.Faction;
+        CharacterId[] members = seat.CreationMembers is { Length: > 0 } list ? list : [seat.Starter];
+        Bodies.Deaths.Remove(world, members);
+
+        foreach (var squad in SquadManagement.PlayerSquads(world, faction).ToList())
         {
-            seat.Starter = members[0];
-            seat.CreationMembers = members;
+            if (squad.Members.All(m => !world.Characters.TryResolveNext(m, out _))) world.Squads.Remove(squad.Id);
         }
+
+        seat.Starter = CharacterId.None;
+        seat.CreationMembers = null;
+        if (seat.PlayerId is { } playerId)
+        {
+            seat.PlayerId = null;
+            world.Players.Unbind(playerId);
+            seat.PlayerName = null;
+        }
+
+        seat.Retired = true;
+        if (faction == world.Players.Factions[0] || faction.Dissolved) return;
+        if (world.Players.SeatsOf(faction) > 0 || world.Players.Bindings.Any(b => b.Faction == faction)) return;
+        if (HasAnyFactionCharacter(world.Characters, faction.Index) || HasAnyFactionBuilding(world, faction.Index)) return;
+
+        if (world.SystemOf<PopulationSystem>() is { } population) ClanDissolution.DissolveSilently(world, population.Data, faction);
+        else faction.Dissolved = true;
+    }
+
+    /// <summary>
+    /// Whether any character (living or dead) of <paramref name="faction"/> remains in <paramref name="table"/>.
+    /// </summary>
+    static bool HasAnyFactionCharacter(CharacterTable table, int faction)
+    {
+        foreach (int i in table.Slots(ColdColumn.Player))
+        {
+            if (table.IsKept(i) && table.Cold(i) is { IsPlayer: true } cold && cold.Faction == faction) return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Whether any building site or owned town house belongs to <paramref name="faction"/>.
+    /// </summary>
+    static bool HasAnyFactionBuilding(World world, int faction) =>
+        world.Buildings.All.Any(site => site.Owner == faction)
+        || world.Fixtures.OwnedProperties(faction).Count > 0;
+
+    /// <summary>
+    /// Opens one editor for the seat's entire start, with the same town offer through confirmation.
+    /// </summary>
+    static void BeginCreation(World world, PlayerSeat seat, CharacterId[] members, NewGameStart? start = null)
+    {
+        seat.Starter = members[0];
+        seat.CreationMembers = members;
+
+        if (world.Settings.Server?.SpawnTowns is not { Length: > 0 } list) return;
+        if (world.SystemOf<PopulationSystem>() is not { } population) return;
+
+        start ??= GameStart(population.Data, world.Players);
+        if (start is not null) seat.SpawnTowns = SpawnTowns.Offer(population.Data, world.Seed, start, list);
     }
 
     /// <summary>
@@ -268,6 +370,15 @@ static class SessionCommands
         if (!data.Relations.IsClan(index) || world.Players.Of(index) is not { Dissolved: false } clan) return null;
 
         return world.Players.Seats.Any(seat => seat.Faction == clan) ? null : clan;
+    }
+
+    /// <summary>
+    /// The operator's rename, under the same rules as the faction tab's.
+    /// </summary>
+    static void Rename(World world, PopulationData data, OperatorRenameCommand rename)
+    {
+        if (world.Players.Of(data.Relations.IndexOf(rename.FactionId)) is { Dissolved: false } faction)
+            world.SystemOf<PlayerSystem>()?.RenameFaction(world, faction, rename.Name);
     }
 
     /// <summary>
@@ -286,11 +397,180 @@ static class SessionCommands
             return;
         }
 
+        ClanMembership.ForgetJoinedWith(world, seat);
         players.MoveSeat(seat, faction);
         SquadManagement.SelectLeader(world, seat);
         population.WakeSleepers(world, faction);
         world.Departures.Return(world);
         world.Post(faction, Loc.Tr("The host gave this faction to {1}.", seat.Name));
+    }
+
+    /// <summary>
+    /// Transfers <see cref="OperatorRebindCommand.OldMember"/>'s faction membership, owner/leader role, squad control lists and character
+    /// return-rights onto <see cref="OperatorRebindCommand.NewMember"/>, retiring any away seat of the old identity and moving any seat of the new
+    /// identity live. Works even when teammates in the faction are online.
+    /// </summary>
+    static void Rebind(World world, PopulationSystem population, PopulationData data, OperatorRebindCommand rebind)
+    {
+        if (rebind.OldMember == rebind.NewMember) return;
+
+        var players = world.Players;
+        var oldSeat = players.Seats.FirstOrDefault(s => !s.Retired && s.Id > 0 && s.PlayerId == rebind.OldMember);
+        if (oldSeat is { Away: false }) return;
+        if ((oldSeat?.Faction ?? players.FactionOfPlayer(rebind.OldMember)) is not { Exists: true, Dissolved: false } target) return;
+
+        var newSeat = players.Seats.FirstOrDefault(s => !s.Retired && s.Id > 0 && s.PlayerId == rebind.NewMember);
+        if (newSeat?.Faction == target || players.FactionOfPlayer(rebind.NewMember) == target) return;
+
+        target.Roles.TransferMember(rebind.OldMember, rebind.NewMember);
+        TransferJoinedWith(world, target, rebind.OldMember, rebind.NewMember);
+        players.Logins.Forget(rebind.OldMember);
+
+        if (newSeat is not null)
+        {
+            if (oldSeat is not null) RetireSeat(oldSeat);
+
+            var previous = newSeat.Faction;
+            bool unconfirmed = PrepareSeatMove(world, newSeat);
+            players.ReplaceBinding(rebind.OldMember, rebind.NewMember, target);
+            MoveSeatToFaction(world, population, data, newSeat, target, previous, unconfirmed, rebind.DropNew);
+            return;
+        }
+
+        var oldNewFaction = players.FactionOfPlayer(rebind.NewMember);
+        players.ReplaceBinding(rebind.OldMember, rebind.NewMember, target);
+        if (oldSeat is not null) oldSeat.PlayerId = rebind.NewMember;
+        if (rebind.DropNew && oldNewFaction is not null) DropAbandonedSoloClan(world, data, oldNewFaction);
+    }
+
+    /// <summary>
+    /// Adds or moves <see cref="OperatorAddMemberCommand.Member"/> into the faction <see cref="OperatorAddMemberCommand.FactionId"/>, even when
+    /// other members of that faction are currently online.
+    /// </summary>
+    static void AddMember(World world, PopulationSystem population, PopulationData data, OperatorAddMemberCommand add)
+    {
+        var players = world.Players;
+        if (players.Of(data.Relations.IndexOf(add.FactionId)) is not { Exists: true, Dissolved: false } target) return;
+
+        var seat = players.Seats.FirstOrDefault(s => !s.Retired && s.Id > 0 && s.PlayerId == add.Member);
+        if (seat?.Faction == target || players.FactionOfPlayer(add.Member) == target) return;
+
+        if (seat is null)
+        {
+            players.Rebind(add.Member, target);
+            return;
+        }
+
+        var previous = seat.Faction;
+        bool unconfirmed = PrepareSeatMove(world, seat);
+        MoveSeatToFaction(world, population, data, seat, target, previous, unconfirmed, dropPrevious: false);
+    }
+
+    /// <summary>
+    /// Prepares <paramref name="seat"/> to leave its current faction: removes any unconfirmed character-creation starters, otherwise returns held
+    /// items, closes open windows and clears <see cref="CharacterCold.JoinedWith"/> on the old faction. Returns true when unconfirmed creation was
+    /// cleared.
+    /// </summary>
+    static bool PrepareSeatMove(World world, PlayerSeat seat)
+    {
+        if (!seat.Starter.IsNone || seat.CreationMembers is { Length: > 0 })
+        {
+            CharacterId[] members = seat.CreationMembers is { Length: > 0 } list ? list : [seat.Starter];
+            Bodies.Deaths.Remove(world, members);
+            foreach (var squad in SquadManagement.PlayerSquads(world, seat.Faction).ToList())
+            {
+                if (squad.Members.All(m => !world.Characters.TryResolveNext(m, out _))) world.Squads.Remove(squad.Id);
+            }
+
+            seat.Starter = CharacterId.None;
+            seat.CreationMembers = null;
+            return true;
+        }
+
+        world.SystemOf<PlayerSystem>()?.ReturnHeldItem(world, seat);
+        world.CloseInventories(seat);
+        ClanMembership.ForgetJoinedWith(world, seat);
+        return false;
+    }
+
+    /// <summary>
+    /// Completes moving <paramref name="seat"/> onto <paramref name="target"/>, cleaning up <paramref name="previous"/> when requested or empty,
+    /// waking sleepers, returning departed characters and posting a join notice.
+    /// </summary>
+    static void MoveSeatToFaction(World world, PopulationSystem population, PopulationData data, PlayerSeat seat, PlayerFaction target,
+        PlayerFaction previous, bool unconfirmed, bool dropPrevious)
+    {
+        world.Players.MoveSeat(seat, target);
+        if (dropPrevious) DropAbandonedSoloClan(world, data, previous);
+        else if (unconfirmed) DissolveIfEmpty(world, data, previous);
+
+        SquadManagement.SelectLeader(world, seat);
+        population.WakeSleepers(world, target);
+        world.Departures.Return(world);
+        world.Post(target, Loc.Tr("{1} joined {2}.", seat.Name, ClanMembership.FactionLabel(data, target)));
+    }
+
+    /// <summary>
+    /// Retires an away seat whose identity was transferred to another seat so it no longer appears in player or faction rosters.
+    /// </summary>
+    static void RetireSeat(PlayerSeat seat)
+    {
+        seat.PlayerId = null;
+        seat.PlayerName = null;
+        seat.Selection.Clear();
+        seat.Away = true;
+        seat.Retired = true;
+    }
+
+    /// <summary>
+    /// Moves <see cref="CharacterCold.JoinedWith"/> tags in <paramref name="faction"/> from <paramref name="oldMember"/> to
+    /// <paramref name="newMember"/>, including departed characters held out of the world.
+    /// </summary>
+    static void TransferJoinedWith(World world, PlayerFaction faction, string oldMember, string newMember)
+    {
+        var table = world.Characters;
+        foreach (int slot in table.Slots(ColdColumn.Player))
+        {
+            if (table.IsKept(slot) && table.Cold(slot) is { IsPlayer: true } cold && cold.JoinedWith == oldMember && faction.Includes(cold))
+                cold.JoinedWith = newMember;
+        }
+    }
+
+    /// <summary>
+    /// Removes all characters and empty squads of an unplayed, non-host clan and dissolves it silently.
+    /// </summary>
+    static void DropAbandonedSoloClan(World world, PopulationData data, PlayerFaction faction)
+    {
+        if (faction == world.Players.Factions[0] || faction.Dissolved) return;
+        if (world.Players.SeatsOf(faction) > 0 || world.Players.Bindings.Any(b => b.Faction == faction)) return;
+
+        var table = world.Characters;
+        var members = new List<CharacterId>();
+        foreach (int slot in table.Slots(ColdColumn.Player))
+        {
+            if (table.IsKept(slot) && table.Cold(slot) is { IsPlayer: true } cold && cold.Faction == faction.Index)
+                members.Add(table.IdOf(slot));
+        }
+
+        if (members.Count > 0) Bodies.Deaths.Remove(world, members);
+        foreach (var squad in SquadManagement.PlayerSquads(world, faction).ToList())
+        {
+            if (squad.Members.All(m => !table.TryResolveNext(m, out _))) world.Squads.Remove(squad.Id);
+        }
+
+        ClanDissolution.DissolveSilently(world, data, faction);
+    }
+
+    /// <summary>
+    /// Silently dissolves <paramref name="faction"/> when it is a non-host clan with no remaining seats, bindings, characters or buildings.
+    /// </summary>
+    static void DissolveIfEmpty(World world, PopulationData data, PlayerFaction faction)
+    {
+        if (faction == world.Players.Factions[0] || faction.Dissolved) return;
+        if (world.Players.SeatsOf(faction) > 0 || world.Players.Bindings.Any(b => b.Faction == faction)) return;
+        if (HasAnyFactionCharacter(world.Characters, faction.Index) || HasAnyFactionBuilding(world, faction.Index)) return;
+
+        ClanDissolution.DissolveSilently(world, data, faction);
     }
 
     /// <summary>

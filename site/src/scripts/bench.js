@@ -7,15 +7,16 @@
   // #region Definitions
 
   /** Quality tiers in their order; legacy kit data uses "baseline". */
-  const TIERS = ["low", "medium", "high", "ultra", "extreme", "baseline"];
+  const TIERS = ["potato", "low", "medium", "high", "ultra", "extreme", "baseline"];
 
   /** Scenarios in their order and names; the old kit's two (version 0) have names of their own. Others sort after, by id. */
-  const SCENARIOS = { bases: "Bases", "shark-flyby": "Shark flyby", "stress-base": "Stress base" };
+  const SCENARIOS = { bases: "Bases", "shark-flyby": "Shark flyby", "stress-base": "Stress base", "hub-spin": "Hub spin" };
   const LEGACY_SCENARIOS = { play: "Play benchmark", bases: "Base switch" };
 
   /** Groups of a scenario's segments as result.json names them (they differ per scenario); "all" sorts first, others by id. */
   const GROUPS = {
-    all: "All segments", camera: "Camera", streaming: "Streaming", simulation: "Simulation", ui: "UI", views: "Views", flight: "Flight"
+    all: "All segments", camera: "Camera", streaming: "Streaming", simulation: "Simulation", ui: "UI", views: "Views", flight: "Flight",
+    idle: "Idle", spin: "Fast orbit"
   };
 
   /** Human-readable descriptions for each segment group, shown under the controls and as button tooltips. */
@@ -31,6 +32,10 @@
 
   /** Descriptions of groups whose segments differ in a scenario, by scenario. */
   const SCENARIO_GROUP_DESC = {
+    "hub-spin": {
+      idle: "Stationary camera at maximum zoom out over The Hub.",
+      spin: "Twenty turns in 30 seconds over The Hub at maximum zoom out."
+    },
     "stress-base": {
       camera: "Basic camera movement around a large player base: stationary idle, 360\u00B0 orbit, zooming out and in, and steady panning.",
       simulation: "The base's crowd under load: pathfinding bursts and combat at normal speed, then 2x and 5x speed while the fight goes on."
@@ -62,6 +67,12 @@
    * The legacy kit (benchmark version 0) is always the last item.
    */
   const RANGES = [
+    { bench: 1, since: "0.54.0" },
+    { bench: 1, since: "0.47.0" },
+    { bench: 1, since: "0.42.0" },
+    { bench: 1, since: "0.39.1" },
+    { bench: 1, since: "0.36.0" },
+    { bench: 1, since: "0.35.0" },
     { bench: 1, since: "0.32.0" },
     { bench: 1, since: "0.30.2" },
     { bench: 1, since: "0.30.0" },
@@ -174,16 +185,29 @@
     });
   }
 
+  /** Read the service's newest-first pages, including older builds and imported sessions. */
+  async function sessionsFrom(base) {
+    const sessions = [];
+    let cursor = "";
+    do {
+      const page = await getJson(base + "/bench/data" + cursor);
+      for (const session of page.sessions) sessions.push(session);
+      cursor = page.next ? "?before=" + encodeURIComponent(page.next) : "";
+    } while (cursor);
+
+    return sessions;
+  }
+
   /** Targets are optional: without them the targets are ordered by when they were first benchmarked. */
   function load() {
     const base = serviceBase();
-    Promise.allSettled([getJson(base + "/bench/data"), getJson(base + "/bench/targets")]).then((res) => {
+    Promise.allSettled([sessionsFrom(base), getJson(base + "/bench/targets")]).then((res) => {
       if (res[0].status !== "fulfilled") {
         setStatus("The benchmark service can't be reached right now (" + res[0].reason.message + "). Please try again later.");
         return;
       }
       const targets = res[1].status === "fulfilled" && res[1].value ? res[1].value.targets : [];
-      init(res[0].value && res[0].value.sessions, Array.isArray(targets) ? targets : []);
+      init(res[0].value, Array.isArray(targets) ? targets : []);
     }).catch((e) => setStatus("The benchmark results couldn't be read (" + e.message + ")."));
   }
 

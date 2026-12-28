@@ -184,6 +184,8 @@ sealed class SceneTransitions(GameHost host)
     {
         if (ActiveSceneLoad is not null) return;
 
+        if (host.Replays.InLiveRewind) host.Replays.ExitLiveRewind();
+
         host.DebugMenu.DebugMenuOpen = false;
         ActiveSceneLoad = new() { From = host.Session.Epoch };
         // The sky arrival is a picture: a run without one (--no-gpu) loads at once.
@@ -465,14 +467,18 @@ sealed class SceneTransitions(GameHost host)
     }
 
     /// <summary>
-    /// What the host drew of the world before drops: the draw list's index and previous places, the mouse state, the menus.
+    /// What the host drew of the world before drops: the draw list's index and previous places, the mouse state, the menus,
+    /// the character editor's scene (a new game asked for in the editor: its bar stood in the world before, #3562), the mods' holds.
     /// </summary>
     void ForgetShownWorld()
     {
-        host.Characters.IndexedFor = null;
-        host.Characters.PreviousById.Clear();
+        host.Characters.ResetWorld();
         host.Player.Reset();
+        host.CharacterEditor.ResetForNewWorld();
         host.Player.Frontend.CloseFrontend();
+        host.CharacterEditor.ClearEditorStage();
+        host.CharacterEditor.Bar.ClearEditorBar();
+        host.Modding.Mods?.DropOldHolds();
         host.NotifyWorldSettled();
     }
 
@@ -531,7 +537,7 @@ sealed class SceneTransitions(GameHost host)
         if (c.Appearance is null || !InLoadingReach(c)) return false;
 
         // The drawn look may be the one without its hat (Hide hats).
-        var look = host.Characters.HatLooks.WorldLook(c, out _);
+        var look = host.Characters.WorldLook(c, out _);
         return !characters.IsPrepared(look) && !host.Characters.HeldLooks.HeldPrepared(look, c.HeldTool, characters);
     }
 }

@@ -75,6 +75,12 @@ public sealed class ReflectionPass : IDisposable
     public bool FaithfulShadows { get; set; }
 
     /// <summary>
+    /// The scene's shadow pass (set by the frame loop): under <see cref="NoShadows"/> with Meitou shadows, supplies the 1-tap whole-world terrain
+    /// shadow map blocks so canyon walls and mountain valleys stay shadowed in reflections without running cascades.
+    /// </summary>
+    internal ShadowPass? Shadow { get; set; }
+
+    /// <summary>
     /// The shadows-off receiver block swapped in while the pass records under <see cref="NoShadows"/>; made on first use.
     /// </summary>
     FrameBlock? _unshadowed;
@@ -559,7 +565,7 @@ public sealed class ReflectionPass : IDisposable
             return;
         }
 
-        if (!StartImage(camera, eye, fullWidth, fullHeight, terrain, out var rect))
+        if (!StartImage(camera, eye, fullWidth, fullHeight, terrain, out var rect, out var skyRect))
         {
             ReleaseIfIdle();
             return;
@@ -567,7 +573,7 @@ public sealed class ReflectionPass : IDisposable
 
         Resize(Math.Max((int)(fullWidth * RenderScale), 64), Math.Max((int)(fullHeight * RenderScale), 64));
         _timer.Begin();
-        RenderMirrored(camera, eye, fullWidth, fullHeight, plane, rect, sky, colours, light, terrain, render, drawObjects);
+        RenderMirrored(camera, eye, fullWidth, fullHeight, plane, rect, skyRect, sky, colours, light, terrain, render, drawObjects);
         _timer.End();
         if (_hasImage) _lastDrawnMs = Environment.TickCount64;
         else ReleaseIfIdle();
@@ -576,10 +582,37 @@ public sealed class ReflectionPass : IDisposable
     }
 
     /// <summary>
-    /// Takes the view a new image is drawn from, and where the water is on the screen (<paramref name="rect"/>, a rectangle of the
-    /// reflection's clip space: what is outside it is never looked up). False when no water is in view: the verdict is kept like an image.
+    /// Estimates the distance to the nearest water in view when reflections are disabled, avoiding unnecessary scene depth copies inland.
+    /// Returns <see cref="float.NaN"/> during warm-up so water pipelines still prepare, and <see cref="float.PositiveInfinity"/> when no water
+    /// is visible.
     /// </summary>
-    bool StartImage(WorldCamera camera, Vector3 eye, int fullWidth, int fullHeight, TerrainRenderer terrain, out Vector4 rect)
+    public float EstimateNearestWater(WorldCamera camera, int fullWidth, int fullHeight, TerrainRenderer terrain)
+    {
+        if (Warm || fullWidth <= 0 || fullHeight <= 0) return float.NaN;
+
+        // A still camera keeps the answer for MaxAge frames, as an image (CanReuse): the heights stream in.
+        var eye = camera.Eye;
+        bool still = _lastEye == eye && _lastView == camera.View && _lastFov == camera.FieldOfView;
+        if (!float.IsNaN(NearestWater) && still && _age++ < MaxAge) return NearestWater;
+
+        _age = 0;
+        _lastEye = eye;
+        _lastView = camera.View;
+        _lastFov = camera.FieldOfView;
+        _realEye = eye;
+        _heights = terrain.Snapshot();
+        NearestWater = WaterRect(camera, (float)fullWidth / fullHeight, out float nearest, out _) is not null
+            ? nearest
+            : float.PositiveInfinity;
+        return NearestWater;
+    }
+
+    /// <summary>
+    /// Takes the view a new image is drawn from, and where the water is on the screen (<see cref="WaterRect"/>: <paramref name="rect"/> for the
+    /// mirrored scene, <paramref name="skyRect"/> for the sky and the fog). False when no water is in view: the verdict is kept like an image.
+    /// </summary>
+    bool StartImage(WorldCamera camera, Vector3 eye, int fullWidth, int fullHeight, TerrainRenderer terrain, out Vector4 rect,
+        out Vector4 skyRect)
     {
         _age = 0;
         _lastEye = eye;
@@ -588,16 +621,16 @@ public sealed class ReflectionPass : IDisposable
         _heights = terrain.Snapshot();
         _realEye = eye;
 
-        rect = new Vector4(-1, -1, 1, 1);
+        rect = skyRect = new Vector4(-1, -1, 1, 1);
         NearestWater = float.NaN;
         _noWater = false;
 
         // The warm-up draws the whole view without looking for water: a starting view without any skipped the pass, and the first turn that brought
         // water in made its pipelines mid-game (#1857). NearestWater stays unknown, so the water pass prepares its own full path too.
         if (!CropToWater || Warm) return true;
-        if (WaterRect(camera, (float)fullWidth / fullHeight, out float nearestWater) is { } wet)
+        if (WaterRect(camera, (float)fullWidth / fullHeight, out float nearestWater, out var wetToHaze) is { } wet)
         {
-            rect = wet;
+            (rect, skyRect) = (wet, wetToHaze);
             NearestWater = nearestWater;
             return true;
         }
@@ -614,8 +647,8 @@ public sealed class ReflectionPass : IDisposable
     /// The mirrored scene's pass: the world mirrored about the water at <paramref name="plane"/>, the sky first, then the terrain and the
     /// scene's guests (<see cref="DrawScene"/>).
     /// </summary>
-    void RenderMirrored(WorldCamera camera, Vector3 eye, int fullWidth, int fullHeight, float plane, Vector4 rect, SkyRenderer sky,
-        SkyColours colours, WorldLighting light, TerrainRenderer terrain, WorldRenderOptions render, SceneDraw? drawObjects)
+    void RenderMirrored(WorldCamera camera, Vector3 eye, int fullWidth, int fullHeight, float plane, Vector4 rect, Vector4 skyRect,
+        SkyRenderer sky, SkyColours colours, WorldLighting light, TerrainRenderer terrain, WorldRenderOptions render, SceneDraw? drawObjects)
     {
         // The world mirrored about the water, seen from the real eye: the same as the unmirrored world seen from the
         // mirrored eye (which is also where distances for LOD, objects and haze are measured from).
@@ -642,8 +675,20 @@ public sealed class ReflectionPass : IDisposable
         var cmd = Gpu.BeginNative("reflection");
         bool unlit = NoShadows && !FaithfulShadows;
 
-        // zeros: shadows off
-        if (unlit) Gpu.Globals.OverrideBlock(ShadowShaders.ReceiverBlock, (_unshadowed ??= new FrameBlock(Gpu, ShadowPass.ReceiverBytes)).Binding);
+        // Skip cascades in Meitou reflections, keeping the 1-tap whole-world terrain shadow map (msTerrain) when available so shadowed canyon walls
+        // and mountain valleys do not glow brightly in the reflection; fall back to zeros when shadows or the terrain shadow map are absent.
+        if (unlit)
+        {
+            if (Shadow is { } shadow && shadow.TryGetReflectionTerrainBlocks(out var reflReceiver, out var reflMeitou))
+            {
+                Gpu.Globals.OverrideBlock(ShadowShaders.ReceiverBlock, reflReceiver);
+                Gpu.Globals.OverrideBlock(MeitouShadowShaders.Block, reflMeitou);
+            }
+            else
+            {
+                Gpu.Globals.OverrideBlock(ShadowShaders.ReceiverBlock, (_unshadowed ??= new FrameBlock(Gpu, ShadowPass.ReceiverBytes)).Binding);
+            }
+        }
         var target = _msColour is not null ? PassTargets.Of(_msColour, _msDepth) : PassTargets.Of(_colour, _depth);
 
         // Wave 4 (docs/renderer-native.md 6): the guests' segments are secondaries, recorded on the job threads when the pass ends.
@@ -659,17 +704,21 @@ public sealed class ReflectionPass : IDisposable
         if (secondaries && Gpu is GpuContext vulkanGpu)
             vulkanGpu.Frame.Parallel.Begin((CommandList)cmd, target.Formats, ReflectionStage);
         Lap(4);
-        sky.Draw(skyProjection, colours, behind: false, hideClouds: !drawClouds);
+
+        // The passes that shade every pixel, the sky and the fog volumes, draw only where the water looks the image up: with a strip of far water in
+        // view that is a small part of it.
+        var skyPixels = PixelRect.OfClip(skyRect, _width, _height, Gpu.RenderTargetsBottomUp);
+        sky.Draw(skyProjection, colours, behind: false, hideClouds: !drawClouds, scissor: skyPixels);
         Lap(0);
-        DrawScene(cmd, camera, aspect, view, clip, rect, mirroredEye, light, terrain, render, drawObjects, unlit);
+        DrawScene(cmd, camera, aspect, view, clip, rect, skyPixels, mirroredEye, light, terrain, render, drawObjects, unlit);
     }
 
     /// <summary>
     /// The mirrored terrain and the scene's guests into the open pass, the pass ended (the multisampled colour resolved), then the fog
     /// volumes over the image.
     /// </summary>
-    void DrawScene(IGpuCommandList cmd, WorldCamera camera, float aspect, Matrix4x4 view, Vector4 clip, Vector4 rect, Vector3 mirroredEye,
-        WorldLighting light, TerrainRenderer terrain, WorldRenderOptions render, SceneDraw? drawObjects, bool unlit)
+    void DrawScene(IGpuCommandList cmd, WorldCamera camera, float aspect, Matrix4x4 view, Vector4 clip, Vector4 rect, PixelRect fogPixels,
+        Vector3 mirroredEye, WorldLighting light, TerrainRenderer terrain, WorldRenderOptions render, SceneDraw? drawObjects, bool unlit)
     {
         _options.Textures = render.Textures;
         _options.NormalMaps = false;
@@ -686,7 +735,11 @@ public sealed class ReflectionPass : IDisposable
         // texels of the half-resolution image per unit of (size / distance)
         _texelScale = 0.5f * _height / (MathF.Tan(camera.FieldOfView / 2) * Margin);
         var drawn = DrawMirrored(camera, aspect, view, clip, rect, mirroredEye, terrain, light, drawObjects);
-        if (unlit) Gpu.Globals.OverrideBlock(ShadowShaders.ReceiverBlock, null);
+        if (unlit)
+        {
+            Gpu.Globals.OverrideBlock(ShadowShaders.ReceiverBlock, null);
+            Gpu.Globals.OverrideBlock(MeitouShadowShaders.Block, null);
+        }
         (DrawnChunks, DrawnTriangles) = (terrain.DrawnChunks, terrain.DrawnTriangles);
         var (mapped, nearest) = drawn ?? default;
         ViewProjection = mapped;   // x and y do not depend on the near plane
@@ -702,7 +755,7 @@ public sealed class ReflectionPass : IDisposable
         }
 
         Gpu.EndHostPass(cmd);
-        if (FogVolumes && _hasImage) RunFog(cmd, nearest, mapped, mirroredEye);
+        if (FogVolumes && _hasImage) RunFog(cmd, nearest, mapped, mirroredEye, fogPixels);
         Gpu.EndNative(cmd);
     }
 
@@ -876,20 +929,24 @@ public sealed class ReflectionPass : IDisposable
     /// with the reflection's matrix (the water does the same with its own position); padded by the ripples' largest shift of the lookup
     /// (0.04 of the texture, 0.08 in clip space) and a cell. Water past <see cref="MaxDistance"/>, and past
     /// <see cref="WaterDistance"/>, does not count. <paramref name="nearest"/>: the distance to the nearest sample on water (infinity with none; NaN
-    /// when the view could not be inverted).
+    /// when the view could not be inverted). <paramref name="toHaze"/>: the same rectangle with the water past <see cref="MaxDistance"/> (a short
+    /// reflection range), which mirrors no scene but still the sky. Water that falls between the samples is in neither: it mirrors the fog color
+    /// the image is cleared with.
     /// </summary>
-    Vector4? WaterRect(WorldCamera camera, float aspect, out float nearest)
+    Vector4? WaterRect(WorldCamera camera, float aspect, out float nearest, out Vector4 toHaze)
     {
+        toHaze = new Vector4(-1, -1, 1, 1);
         float plane = WorldWater.Height, he = _realEye.Y - plane;
         nearest = float.NaN;
         if (!Matrix4x4.Invert(camera.View, out var inverse)) return new Vector4(-1, -1, 1, 1);
         nearest = float.PositiveInfinity;
-        float far = WaterDistance is { } cap ? MathF.Min(MaxDistance, cap) : MaxDistance;
+        float hazed = WaterDistance ?? float.PositiveInfinity;
         var view = new Matrix4x4(1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 0, 2 * plane, 0, 1) * camera.View;
         var mapped = view * Perspective(camera.FieldOfView, aspect, 1, 1000);
         float tan = MathF.Tan(camera.FieldOfView / 2), level = plane + WaterRise;
         int nx = Math.Clamp((int)(aspect * 54), 8, 160), ny = 54;
-        float x0 = float.MaxValue, y0 = float.MaxValue, x1 = float.MinValue, y1 = float.MinValue;
+        var none = new Vector4(float.MaxValue, float.MaxValue, float.MinValue, float.MinValue);
+        Vector4 scene = none, all = none;
         for (int j = 0; j < ny; j++)
         {
             for (int i = 0; i < nx; i++)
@@ -899,18 +956,26 @@ public sealed class ReflectionPass : IDisposable
                 if (dir.Y > -1e-4f) continue;
                 var p = _realEye + dir * (he / -dir.Y);
                 float distance = dir.Length() * (he / -dir.Y);
-                if (distance > far || _heights.HeightAt(p.X, p.Z) >= level) continue;
-                nearest = MathF.Min(nearest, distance);
+                if (distance > hazed || _heights.HeightAt(p.X, p.Z) >= level) continue;
+                bool inScene = distance <= MaxDistance;
+                if (inScene) nearest = MathF.Min(nearest, distance);
                 var c = Vector4.Transform(new Vector4(p, 1), mapped);
                 if (c.W <= 1e-3f) continue;
                 float x = c.X / c.W, y = c.Y / c.W;
-                (x0, y0, x1, y1) = (MathF.Min(x0, x), MathF.Min(y0, y), MathF.Max(x1, x), MathF.Max(y1, y));
+                all = With(all, x, y);
+                if (inScene) scene = With(scene, x, y);
             }
         }
 
-        if (x0 > x1) return null;
+        if (scene.X > scene.Z) return null;
         float padX = 0.08f + 2f / nx + 0.02f, padY = 0.08f + 2f / ny + 0.02f;
-        return new Vector4(Math.Max(x0 - padX, -1), Math.Max(y0 - padY, -1), Math.Min(x1 + padX, 1), Math.Min(y1 + padY, 1));
+        toHaze = Padded(all);
+        return Padded(scene);
+
+        static Vector4 With(Vector4 r, float x, float y) => new(MathF.Min(r.X, x), MathF.Min(r.Y, y), MathF.Max(r.Z, x), MathF.Max(r.W, y));
+
+        Vector4 Padded(Vector4 r) =>
+            new(Math.Max(r.X - padX, -1), Math.Max(r.Y - padY, -1), Math.Min(r.Z + padX, 1), Math.Min(r.W + padY, 1));
     }
 
     #endregion
@@ -987,7 +1052,7 @@ public sealed class ReflectionPass : IDisposable
     /// Lays the placed fog volumes along the reflected rays over the reflection (in place, blending the fog's light over the scene by its
     /// transmittance).
     /// </summary>
-    void RunFog(IGpuCommandList cmd, Matrix4x4 nearViewProjection, Matrix4x4 nearRays, Vector3 mirroredEye)
+    void RunFog(IGpuCommandList cmd, Matrix4x4 nearViewProjection, Matrix4x4 nearRays, Vector3 mirroredEye, PixelRect pixels)
     {
         var depthTexture = _msDepth ?? _depth;
         if (depthTexture is null || _colour is null || !Matrix4x4.Invert(nearViewProjection, out var inverse) || !Matrix4x4.Invert(nearRays,
@@ -1016,7 +1081,7 @@ public sealed class ReflectionPass : IDisposable
         cmd.Order();
         cmd.BeginRendering(new RenderingDesc(PassTargets.Of(_colour, null).Colour, default, _width, _height));
         cmd.SetViewport(new PixelViewport(0, 0, _width, _height, 0, 1));
-        cmd.SetScissor(new PixelRect(0, 0, (uint)_width, (uint)_height));
+        cmd.SetScissor(pixels);
         cmd.SetRaster(CullMode.None, FrontFaceDirection.Ccw);
         cmd.SetDepth(false, false, DepthFunction.Lequal);
         cmd.SetDepthBias(false, 0, 0);

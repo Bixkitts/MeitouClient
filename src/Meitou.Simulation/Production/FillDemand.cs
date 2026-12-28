@@ -7,10 +7,11 @@ namespace Meitou.Simulation.Production;
 
 /// <summary>
 /// What a fetch takes at its source: <c>Task_EmptyMachine</c> with flag 0 (row 92's factory <c>FUN_14032ebd0</c>, its update
-/// <c>FUN_14033cd10</c>, <b>Verified</b>; docs/game/buildings-production.md "NPC town machines"), for the NPC worker's fetch and an automatic machine's
-/// hauler alike (an operator's Auto haul takes the item it went for, <c>ProductionSystem.FetchAt</c>). The source lists its records (a storage its distinct records in item order, a producer its output); the first that its slot 5
-/// (<c>FUN_140356db0</c>, <see cref="Count"/>) counts above 0 is taken, up to that count, while the character has room. The machine the fetch is
-/// for is not asked. Pure reads but for the take; serial phases only.
+/// <c>FUN_14033cd10</c>, <b>Verified</b>; docs/game/buildings-production.md "NPC town machines"), for the NPC worker's fetch and a "Hauling to" (124)
+/// hauler's at any machine alike (an operator's Auto haul takes the item it went for, <c>ProductionSystem.FetchAt</c>). The source lists its records
+/// (a storage its distinct records in item order, a producer its output); the first that its slot 5 (<c>FUN_140356db0</c>, <see cref="Count"/>)
+/// counts above 0 is taken, up to that count, while the character has room. The machine the fetch is for is not asked. Pure reads but for the take;
+/// serial phases only.
 /// </summary>
 internal static class FillDemand
 {
@@ -22,14 +23,16 @@ internal static class FillDemand
 
     /// <summary>
     /// The take at a storage (<paramref name="source"/>, its id and its building record): the first record of its main grid, in item order, that
-    /// <see cref="Count"/> counts above 0, up to that count (<see cref="ProductionSystem.TakeStored(Inventory, Inventory, string, int)"/>); the
-    /// units moved, 0 when no record is wanted.
+    /// <see cref="Count"/> counts above 0, up to that count (<see cref="ProductionSystem.TakeStored(Inventory, Inventory, string, int)"/>); with
+    /// <paramref name="only"/> that record alone is asked. The units moved, 0 when no record is wanted.
     /// </summary>
     public static int TakeStored(World world, PopulationData? data, CharacterCold cold, Vector3 at, Inventory source, string sourceId,
-        string sourceRecord, Inventory into)
+        string sourceRecord, Inventory into, string? only = null)
     {
         foreach (var stack in Listed(source))
         {
+            if (only is not null && stack.Record != only) continue;
+
             int wanted = Count(world, data, cold, at, stack, sourceId, sourceRecord);
             if (wanted > 0) return ProductionSystem.TakeStored(source, into, stack.Record, wanted);
         }
@@ -48,19 +51,41 @@ internal static class FillDemand
     public static int Count(World world, PopulationData? data, CharacterCold cold, Vector3 at, ItemInstance unit, string sourceId,
         string sourceRecord)
     {
-        var inTown = data is not null ? world.Fixtures.TownCandidates(world, data, cold, at) : null;
+        FixtureRegistry.TownArea inTown = data is null ? default : world.Fixtures.GatherArea(world, data, cold, at);
         if (StorageTakes(world, cold, unit, sourceId, sourceRecord, inTown)) return ElsewhereCount;
 
         int count = ForSelf(cold, unit);
-        foreach (var m in world.Machines.All)
+        foreach (var m in world.Machines.PutTargetsIn(inTown))
         {
-            if (m.Data.IsStorage || !Candidate(world, m, sourceId, sourceRecord, inTown)) continue;
+            if (m.Data.IsStorage || !Candidate(world, m, sourceId, sourceRecord)) continue;
             if (InputWants(m, unit.Record) is not { } room) return ElsewhereCount;
 
             count += room;
         }
 
         return count;
+    }
+
+    /// <summary>
+    /// Whether the storage pick (<c>FUN_14059acd0</c>, <b>Verified</b>) finds a building for a unit of <paramref name="unit"/>'s record held by the
+    /// machine <paramref name="sourceId"/>: a storage that takes it, or a machine with room in its input of it (a farm for a well's water), either
+    /// owned as the pick asks (<see cref="ProductionSystem.FinderOwns"/>). Row 92's desire at a machine asks it (<see cref="Ai.RowDesires"/>). Pure
+    /// reads, safe in the parallel think. Engine choices: no distance bound, as a town's buildings lie well inside the pick's, and none the storage
+    /// rules forbid (<see cref="World.StorageAllows"/>), as the search for where to put the goods passes over it too.
+    /// </summary>
+    public static bool Finds(World world, PopulationData data, CharacterCold cold, Vector3 at, ItemInstance unit, string sourceId, string sourceRecord)
+    {
+        var inTown = world.Fixtures.RegisteredArea(world, data, cold, at);
+        if (StorageTakes(world, cold, unit, sourceId, sourceRecord, inTown, owned: true)) return true;
+
+        foreach (var m in world.Machines.PutTargetsIn(inTown))
+        {
+            if (m.Data.IsStorage || !Candidate(world, m, sourceId, sourceRecord) || InputWants(m, unit.Record) == 0) continue;
+            if (!ProductionSystem.FinderOwns(world, cold, Player.HeldItemTheft.OwnerOf(world, m.Site))) continue;
+            if (world.StorageAllows(cold, m.Site, StorageUse.Put, unit.Record)) return true;
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -75,41 +100,42 @@ internal static class FillDemand
     /// A candidate storage takes a unit (<c>StorageBuilding</c> slot <c>0x4a0</c>, <c>FUN_1402988c0</c>; its entry 0 is empty, so the count's
     /// loop returns 5 on its inventory's room, <c>FUN_14074afa0</c>): a container fixture or a player storage machine the character may use. Only
     /// function 2 stores: the count's vfunc <c>0x2f8</c> cast drops a function 13 one (<see cref="Kidnap.TownDutySystem.Takes"/>).
+    /// <paramref name="owned"/>: only one owned as the storage pick asks (<see cref="ProductionSystem.FinderOwns"/>), which the count does not
+    /// test. Engine choice: none the storage rules forbid the character to put the item in, so nothing is taken for it.
     /// </summary>
     static bool StorageTakes(World world, CharacterCold cold, ItemInstance unit, string sourceId, string sourceRecord,
-        Func<Vector3, bool>? inTown)
+        in FixtureRegistry.TownArea inTown, bool owned = false)
     {
         if (world.SystemOf<Kidnap.TownDutySystem>() is { } duties)
         {
-            foreach (var f in world.Fixtures.All)
+            foreach (var f in world.Fixtures.ContainersIn(inTown))
             {
-                if (f.Id == sourceId || f.RecordId == sourceRecord || !FillSources.InMask(f.Function)) continue;
-                if (inTown is not null && !inTown(f.Position) || !duties.Takes(f, unit) || !world.Fixtures.CanUse(world, cold, f)) continue;
-
-                return true;
+                if (!FillSources.InMask(f.Function) || f.Id == sourceId || f.RecordId == sourceRecord) continue;
+                if (!duties.Takes(f, unit) || !world.StorageAllows(cold, f.Id, StorageUse.Put, unit.Record)) continue;
+                if (owned ? ProductionSystem.FinderOwns(world, cold, f.Owner) : world.Fixtures.CanUse(world, cold, f)) return true;
             }
         }
 
-        foreach (var m in world.Machines.All)
+        foreach (var m in world.Machines.StoresIn(inTown))
         {
-            if (!m.Data.IsStorageBuilding || m.Storage is null || !Candidate(world, m, sourceId, sourceRecord, inTown)) continue;
+            if (!m.Data.IsStorageBuilding || m.Storage is null || !Candidate(world, m, sourceId, sourceRecord)) continue;
             if (!ProductionSystem.Stores(m, unit) || world.Buildings.Find(m.Site) is not { } site) continue;
-            if (world.Fixtures.CanUse(world, cold, site)) return true;
+            if (!world.StorageAllows(cold, m.Site, StorageUse.Put, unit.Record)) continue;
+            if (owned ? ProductionSystem.FinderOwns(world, cold, site.Owner) : world.Fixtures.CanUse(world, cold, site)) return true;
         }
 
         return false;
     }
 
     /// <summary>
-    /// A machine of the mask in the town, complete (slot <c>0x228</c>, the complete byte <c>+0x160</c>; a town machine has no site and stands
-    /// complete), other than the source and of another record.
+    /// A machine of the mask, complete (slot <c>0x228</c>, the complete byte <c>+0x160</c>; a town machine has no site and stands complete), other
+    /// than the source and of another record.
     /// </summary>
-    static bool Candidate(World world, Machine m, string sourceId, string sourceRecord, Func<Vector3, bool>? inTown)
+    static bool Candidate(World world, Machine m, string sourceId, string sourceRecord)
     {
-        if (m.Site == sourceId || m.Data.Id == sourceRecord || !FillSources.InMask(m.Data.Function)) return false;
-        if (world.Buildings.Find(m.Site) is { Complete: false }) return false;
+        if (!FillSources.InMask(m.Data.Function) || m.Site == sourceId || m.Data.Id == sourceRecord) return false;
 
-        return inTown is null || inTown(m.Position);
+        return world.Buildings.Find(m.Site) is not { Complete: false };
     }
 
     /// <summary>

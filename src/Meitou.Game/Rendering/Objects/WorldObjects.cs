@@ -166,7 +166,7 @@ sealed class WorldObjects : IDisposable
             Install = install,
             Levels = levels,
             Towns = new BuildingTowns(db, levels),
-            Features = MapFeatureFile.Open(install),
+            Features = MapFeatureFile.Shared(install),
             Layouts = new BuildingLayouts(db, levels.Interiors),
             DistantTowns = Meitou.Data.World.DistantTowns.Find(install, db, levels),
         };
@@ -244,8 +244,50 @@ sealed class WorldObjects : IDisposable
         lock (_runtimeLock)
         {
             if (!_runtime.Remove(instanceId, out var removed)) return null;
-            Reindex(removed.Zone, instanceId);
+            var zone = removed.Zone;
+            var current = _runtimeByZone[zone];
+            if (current.Length == 1) _runtimeByZone.TryRemove(zone, out _);
+            else
+            {
+                int index = Array.IndexOf(current, removed);
+                var next = new BuildingPlacement[current.Length - 1];
+                current.AsSpan(0, index).CopyTo(next);
+                current.AsSpan(index + 1).CopyTo(next.AsSpan(index));
+                _runtimeByZone[zone] = next;
+            }
+
+            Changed(instanceId);
             return removed;
+        }
+    }
+
+    /// <summary>
+    /// Apply a headless ground-item diff in order. Ground items never change floors. Publish each affected zone once.
+    /// </summary>
+    internal void UpdateGround(IReadOnlyList<(string Key, BuildingPlacement? Placement)> changes)
+    {
+        if (changes.Count == 0) return;
+
+        lock (_runtimeLock)
+        {
+            var zones = new Dictionary<ZoneCoordinate, List<BuildingPlacement>>();
+            foreach (var (key, placement) in changes)
+            {
+                if (_runtime.TryGetValue(key, out var old) && !zones.ContainsKey(old.Zone)) zones.Add(old.Zone, []);
+                if (placement is null)
+                {
+                    _runtime.Remove(key);
+                    continue;
+                }
+
+                _runtime[key] = placement;
+                if (!zones.ContainsKey(placement.Zone)) zones.Add(placement.Zone, []);
+            }
+
+            foreach (var placement in _runtime.Values)
+                if (zones.TryGetValue(placement.Zone, out var list)) list.Add(placement);
+
+            foreach (var (zone, list) in zones) PublishZone(zone, list);
         }
     }
 
@@ -282,6 +324,14 @@ sealed class WorldObjects : IDisposable
     void Reindex(ZoneCoordinate zone, string key)
     {
         RegroupZone(zone);
+        Changed(key);
+    }
+
+    /// <summary>
+    /// Invalidate building floors after publishing the updated placements.
+    /// </summary>
+    void Changed(string key)
+    {
         if (!key.StartsWith(GroundKeyPrefix, StringComparison.Ordinal)) _placementVersion++;
     }
 
@@ -294,10 +344,17 @@ sealed class WorldObjects : IDisposable
         foreach (var placement in _runtime.Values)
             if (placement.Zone == zone) _regroupScratch.Add(placement);
 
-        if (_regroupScratch.Count == 0) _runtimeByZone.TryRemove(zone, out _);
-        else _runtimeByZone[zone] = [.. _regroupScratch];
-
+        PublishZone(zone, _regroupScratch);
         _regroupScratch.Clear();
+    }
+
+    /// <summary>
+    /// Replace the immutable array visible to zone workers.
+    /// </summary>
+    void PublishZone(ZoneCoordinate zone, List<BuildingPlacement> placements)
+    {
+        if (placements.Count == 0) _runtimeByZone.TryRemove(zone, out _);
+        else _runtimeByZone[zone] = [.. placements];
     }
 
     /// <summary>
@@ -339,11 +396,27 @@ sealed class WorldObjects : IDisposable
     /// </summary>
     IEnumerable<BuildingPlacement> FixedIn(ZoneCoordinate zone)
     {
+        if (TerrainEditLayer.Shared.Maps.ClearsBuildings(zone)) return [];
         var list = _buildingsByZone.GetValueOrDefault(zone);
         if (list is null) return [];
         var gone = _cleared;
         return gone.Count == 0 ? list : list.Where(b => !gone.Contains(b.Key));
     }
+
+    /// <summary>
+    /// Invalidates floor listings for zones whose <c>MapKind.Clear</c> flags changed.
+    /// </summary>
+    internal void InvalidateClearedZones(IReadOnlyCollection<ZoneCoordinate> zones)
+    {
+        if (zones.Count == 0) return;
+        _placementVersion++;
+        _featureFloors?.Invalidate(zones);
+    }
+
+    /// <summary>
+    /// The map features of <paramref name="zone"/> changed (the level editor): their floors are listed again.
+    /// </summary>
+    internal void InvalidateFeatures(ZoneCoordinate zone) => _featureFloors?.Invalidate([zone]);
 
     /// <summary>
     /// The number behind <see cref="PlacementVersion"/>.
@@ -388,11 +461,14 @@ sealed class WorldObjects : IDisposable
     /// </summary>
     internal FeatureFloor[] FeatureFloorsOf(ZoneCoordinate zone)
     {
+        if (TerrainEditLayer.Shared.Maps.ClearsFeatures(zone)) return [];
         int index = zone.Y * WorldLayout.ZoneCount + zone.X;
         if (_interiorCollisions is not { } collisions || index >= Features.Zones.Count) return [];
 
-        var result = new List<FeatureFloor>();
-        foreach (var feature in Features.Zones[index])
+        var zoneFeatures = Features.Zones[index];
+        if (zoneFeatures.Count == 0) return [];
+        var result = new List<FeatureFloor>(zoneFeatures.Count);
+        foreach (var feature in zoneFeatures)
             if (FeatureFloorOf(feature, collisions) is { } floor) result.Add(floor);
         return [.. result];
     }
@@ -423,6 +499,7 @@ sealed class WorldObjects : IDisposable
                 Interior = record.GetInt("interior material", 3),
                 Exterior = record.GetInt("exterior material", 2),
                 Make = () => FloorSurfaces.For(Database, record, b.Key, position, b.Rotation, node, collisions, resolved.Destroyed),
+                MakeVisual = () => FloorSurfaces.ForVisual(Database, record, b.Key, position, b.Rotation, collisions, resolved.Destroyed),
             });
         }
         return [.. result];
@@ -444,9 +521,16 @@ sealed class WorldObjects : IDisposable
         {
             Position = feature.Position,
             Reach = MathF.Sqrt(farthest) * scale + BuildingFloors.ReachSlack,
-            Make = () => FloorSurfaces.ForFeature(mesh, node),
+            Mesh = mesh,
+            Node = node,
         };
     }
+
+    /// <summary>
+    /// A map feature record's collision triangles in its own space; null when it has none that reads.
+    /// </summary>
+    internal (Vector3[] Vertices, int[] Indices)? FeatureCollision(MapFeature feature) =>
+        _interiorCollisions?.Mesh(Database.Find(feature.StringId)?.GetPath("collision") ?? "") is { } mesh ? (mesh.Vertices, mesh.Indices) : null;
 
     /// <summary>
     /// The unscaled reach of <paramref name="record"/>'s floor collision (<see cref="_floorReach"/>).
@@ -472,23 +556,28 @@ sealed class WorldObjects : IDisposable
             if (state is not null && state.GetBool("destroyed")) continue;
             bool incomplete = state is not null && state.Bools.TryGetValue("is complete", out bool complete) && !complete;
             bool sounds = !incomplete && record.GetReferences("sounds").Count > 0;
-            var layouts = new List<GameRecord>(2);
+            var layouts = new List<(GameRecord Layout, bool Exterior)>(2);
             foreach (bool exterior in (ReadOnlySpan<bool>)[true, false])
                 if (b.LayoutName(state, exterior) is { Length: > 0 } layoutName && Layouts.Find(record, layoutName, exterior) is { } layout)
-                    layouts.Add(layout);
+                    layouts.Add((layout, exterior));
             if (!sounds && layouts.Count == 0) continue;
             float y = b.WorldY ?? map.HeightAt(b.Position.X, b.Position.Z) + b.Position.Y;
             var position = new Vector3(b.Position.X, y, b.Position.Z);
             string key = b.Key;
             if (sounds && BuildingEmitters.For(Database, record, key, position, b.Rotation) is { } emitter) result.Add(emitter);
-            foreach (var layout in layouts)
+            foreach (var (layout, exterior) in layouts)
+            {
+                // Keyed as the town's contents name the object (Lay's piece id), so its machine finds its emitter.
+                int index = 0;
                 foreach (var item in Layouts.Items(layout, b))
                 {
+                    string piece = exterior ? $"{key}/exterior/{index}" : $"{key}/{index}";
+                    index++;
                     if (item.Building.GetReferences("sounds").Count == 0) continue;
                     var (at, rotation) = BuildingLayouts.Place(position, b.Rotation, item);
-                    if (BuildingEmitters.For(Database, item.Building, $"{key}/{item.InstanceId}", at, rotation) is { } furniture)
-                        result.Add(furniture);
+                    if (BuildingEmitters.For(Database, item.Building, piece, at, rotation) is { } furniture) result.Add(furniture);
                 }
+            }
         }
 
         // The map features' emitters: every sounds entry, hidden features too (FUN_14039c070 checks neither).
@@ -535,7 +624,8 @@ sealed class WorldObjects : IDisposable
     public ZoneObjects BuildZone(ZoneCoordinate zone)
     {
         if (_staged is not null) return _staged.GetValueOrDefault(zone) ?? new() { Zone = zone };
-        return Lay(zone, BuildingPlacements.Overlay(FixedIn(zone), RuntimeIn(zone)), withFeatures: true);
+        return Lay(zone, BuildingPlacements.Overlay(FixedIn(zone), RuntimeIn(zone)),
+            withFeatures: !TerrainEditLayer.Shared.Maps.ClearsFeatures(zone));
     }
 
     /// <summary>

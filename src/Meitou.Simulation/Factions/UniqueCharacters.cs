@@ -45,12 +45,16 @@ public sealed class UniqueEntry
     /// </summary>
     public bool Player { get; set; }
     /// <summary>
+    /// Faction responsible for this capture or death, or -1 when unknown.
+    /// </summary>
+    internal int ResponsibleFaction { get; private set; } = -1;
+    /// <summary>
     /// The handle a loaded save gave it, written back while its character has not been made in this world.
     /// </summary>
     public Hand SavedHandle { get; set; } = Hand.Null;
     /// <summary>
-    /// The game hour the server's boss respawn first found it not alive (<see cref="Population.BossRespawn"/>; Meitou, saved as
-    /// <see cref="UniqueCharacters.AwayKey"/>); -1: alive, or not looked at since. Hashed only while set.
+    /// The game hour the server's boss respawn started timing it (<see cref="Population.BossRespawn"/>; Meitou, saved as
+    /// <see cref="UniqueCharacters.AwayKey"/>); -1 while untimed. Hashed only while set.
     /// </summary>
     public double AwaySince { get; set; } = -1;
     /// <summary>
@@ -59,10 +63,29 @@ public sealed class UniqueEntry
     /// </summary>
     public bool PlayersOwn { get; set; }
     /// <summary>
+    /// The server's boss guards brought its guards to their boosted size once (<see cref="Population.BossGuards"/>; Meitou, saved as
+    /// <see cref="UniqueCharacters.GuardsKey"/>): from then on they come back only by the respawn clock. Hashed only while set.
+    /// </summary>
+    public bool GuardsBoosted { get; set; }
+    /// <summary>
+    /// The game hour the server's boss guards first found its guards under their boosted size (<see cref="Population.BossGuards"/>; Meitou,
+    /// saved as <see cref="UniqueCharacters.GuardsShortKey"/>); -1: at that size, or not looked at since. Hashed only while set.
+    /// </summary>
+    public double GuardsShortSince { get; set; } = -1;
+    /// <summary>
     /// Not alive: dead or imprisoned. The one test of a unique that is gone, the campaigns' for a <c>special leader</c> (<c>FUN_1409c4ed0</c>: state
     /// 1 passes) and the boss respawn's.
     /// </summary>
     public bool Away => State != UniqueState.Alive;
+
+    /// <summary>
+    /// Keeps the original involvement flag and Meitou's faction attribution together.
+    /// </summary>
+    internal void SetPlayer(bool involved, int faction = -1)
+    {
+        Player = involved;
+        ResponsibleFaction = involved ? faction : -1;
+    }
 }
 
 /// <summary>
@@ -94,6 +117,11 @@ public sealed class UniqueCharacters
     /// respawn.
     /// </summary>
     readonly HashSet<string> _prisoners = new(StringComparer.Ordinal);
+    /// <summary>
+    /// How many times each unique CHARACTER record has been returned for respawn by <see cref="Return"/> (persisted in saves as
+    /// <see cref="RespawnsKey"/>).
+    /// </summary>
+    readonly SortedDictionary<string, int> _respawnCounts = new(StringComparer.Ordinal);
 
     /// <summary>
     /// Meitou's CAMERA key of <see cref="UniqueEntry.AwaySince"/>, then the CHARACTER id (a float of game hours; docs/formats/save.md).
@@ -103,6 +131,23 @@ public sealed class UniqueCharacters
     /// Meitou's CAMERA key of <see cref="UniqueEntry.PlayersOwn"/>, then the CHARACTER id (a bool, written only while set).
     /// </summary>
     internal const string OwnKey = "meitou unique own ";
+    /// <summary>
+    /// Meitou's CAMERA key of <see cref="UniqueEntry.GuardsBoosted"/>, then the CHARACTER id (a bool, written only while set).
+    /// </summary>
+    internal const string GuardsKey = "meitou unique guards ";
+    /// <summary>
+    /// Meitou's CAMERA key of <see cref="UniqueEntry.GuardsShortSince"/>, then the CHARACTER id (a float of game hours, written only while set).
+    /// </summary>
+    internal const string GuardsShortKey = "meitou unique guards short ";
+    /// <summary>
+    /// Meitou's CAMERA key of <see cref="RespawnCount"/>, then the CHARACTER id (an int, written only while above 0).
+    /// </summary>
+    internal const string RespawnsKey = "meitou unique respawns ";
+
+    /// <summary>
+    /// CAMERA string alongside usedUniquesPlayer, indexed by the same save slot.
+    /// </summary>
+    internal const string FactionKey = "meitou unique faction ";
 
     /// <summary>
     /// The number of entries.
@@ -140,6 +185,23 @@ public sealed class UniqueCharacters
     /// The unique record of a character in the world (null: not a tracked unique).
     /// </summary>
     public string? RecordOf(CharacterId id) => _byHandle.GetValueOrDefault(id);
+
+    /// <summary>
+    /// How many times the unique record <paramref name="recordId"/> has been returned for respawn by <see cref="Population.BossRespawn"/> (0 before
+    /// its first respawn).
+    /// </summary>
+    public int RespawnCount(string recordId) => _respawnCounts.GetValueOrDefault(recordId);
+
+    /// <summary>
+    /// All unique records with a positive <see cref="RespawnCount"/>, in record id order.
+    /// </summary>
+    internal IEnumerable<KeyValuePair<string, int>> AllRespawnCounts => _respawnCounts;
+
+    /// <summary>
+    /// Whether a character in the world is a boss, as the server's boss rules mean it (the loot claim, no boss assassination): a tracked unique
+    /// (<see cref="RecordOf"/>), a recruitable one and a unique animal too.
+    /// </summary>
+    public bool IsBoss(CharacterId id) => _byHandle.ContainsKey(id);
 
     /// <summary>
     /// Whether a record is a unique CHARACTER or ANIMAL_CHARACTER.
@@ -221,6 +283,7 @@ public sealed class UniqueCharacters
 
         Unbind(e);
         _entries.Remove(recordId);
+        _respawnCounts[recordId] = _respawnCounts.GetValueOrDefault(recordId) + 1;
         Version++;
     }
 
@@ -228,13 +291,18 @@ public sealed class UniqueCharacters
     /// Death (<c>FUN_1407a6200</c>): state 0; the player flag is set (never cleared here) when the killer is the player's. The faction of the dead
     /// character (<paramref name="faction"/>, -1: unknown) is queued, once per unique, for its prosperity drop (<see cref="TakeFallen"/>).
     /// </summary>
-    public void Died(string recordId, bool byPlayer, int faction = -1)
+    public void Died(string recordId, bool byPlayer, int faction = -1) => Died(recordId, byPlayer, faction, -1);
+
+    /// <summary>
+    /// Records the killer separately from the victim faction.
+    /// </summary>
+    internal void Died(string recordId, bool byPlayer, int faction, int responsible)
     {
         Version++;
         var e = Entry(recordId);
         if (e.State != UniqueState.Dead && faction >= 0) _fallen.Add(faction);
         e.State = UniqueState.Dead;
-        e.Player |= byPlayer;
+        if (byPlayer) e.SetPlayer(true, responsible);
     }
 
     /// <summary>
@@ -250,13 +318,18 @@ public sealed class UniqueCharacters
     /// <summary>
     /// Imprisoned or captured (<c>FUN_140330600</c>): state 2 unless dead; the player flag set when the captor is the player's.
     /// </summary>
-    public void Captured(string recordId, bool byPlayer)
+    public void Captured(string recordId, bool byPlayer) => Captured(recordId, byPlayer, -1);
+
+    /// <summary>
+    /// Records the faction responsible for the capture.
+    /// </summary>
+    internal void Captured(string recordId, bool byPlayer, int responsible)
     {
         var e = Entry(recordId);
         if (e.State == UniqueState.Dead) return;
         e.State = UniqueState.Imprisoned;
         Version++;
-        e.Player |= byPlayer;
+        if (byPlayer) e.SetPlayer(true, responsible);
     }
 
     /// <summary>
@@ -266,7 +339,7 @@ public sealed class UniqueCharacters
     {
         var e = Entry(recordId);
         e.State = UniqueState.Alive;
-        e.Player = false;
+        e.SetPlayer(false);
         Version++;
     }
 
@@ -279,7 +352,7 @@ public sealed class UniqueCharacters
         if (!_entries.TryGetValue(recordId, out var e)) return;
 
         e.State = UniqueState.Alive;
-        e.Player = false;
+        e.SetPlayer(false);
         e.AwaySince = -1;
         e.PlayersOwn = false;
         Version++;
@@ -288,12 +361,17 @@ public sealed class UniqueCharacters
     /// <summary>
     /// A loaded save's entry (claimed, as the save writes only made ones and re-derives the prisoners).
     /// </summary>
-    public void Load(string recordId, UniqueState state, bool player, Hand handle)
+    public void Load(string recordId, UniqueState state, bool player, Hand handle) => Load(recordId, state, player, handle, -1);
+
+    /// <summary>
+    /// Restores the responsible faction when the save identifies it.
+    /// </summary>
+    internal void Load(string recordId, UniqueState state, bool player, Hand handle, int responsible)
     {
         var e = Entry(recordId);
         e.Claimed = true;
         e.State = state;
-        e.Player = player;
+        e.SetPlayer(player, responsible);
         e.SavedHandle = handle;
         Version++;
     }
@@ -307,6 +385,26 @@ public sealed class UniqueCharacters
 
         e.AwaySince = since;
         e.PlayersOwn = playersOwn;
+    }
+
+    /// <summary>
+    /// A loaded save's boss guards state of an entry already loaded (<see cref="GuardsKey"/>, <see cref="GuardsShortKey"/>); nothing without
+    /// the entry.
+    /// </summary>
+    public void LoadGuards(string recordId, bool boosted, double shortSince)
+    {
+        if (!_entries.TryGetValue(recordId, out var e)) return;
+
+        e.GuardsBoosted = boosted;
+        e.GuardsShortSince = shortSince;
+    }
+
+    /// <summary>
+    /// Restores a loaded save's respawn count (<see cref="RespawnsKey"/>) for <paramref name="recordId"/>; values at or below 0 are ignored.
+    /// </summary>
+    public void LoadRespawnCount(string recordId, int count)
+    {
+        if (count > 0) _respawnCounts[recordId] = count;
     }
 
     /// <summary>
@@ -351,9 +449,23 @@ public sealed class UniqueCharacters
             h.Add(e.Claimed);
             h.Add((int)e.State);
             h.Add(e.Player);
+            if (e.ResponsibleFaction >= 0) h.Add(e.ResponsibleFaction);
             h.Add(e.Handle.IsNone);
             if (e.AwaySince >= 0) h.Add((int)(e.AwaySince * 64));
             if (e.PlayersOwn) h.Add(0x556E4F77);
+            if (e.GuardsBoosted) h.Add(0x47756172);
+            if (e.GuardsShortSince >= 0) h.Add((int)(e.GuardsShortSince * 64));
+        }
+
+        if (_respawnCounts.Count > 0)
+        {
+            h.Add(0x556E5273);
+            h.Add(_respawnCounts.Count);
+            foreach (var (id, count) in _respawnCounts)
+            {
+                h.Add(Rng.StableHash(id));
+                h.Add(count);
+            }
         }
     }
 }

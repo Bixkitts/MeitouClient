@@ -38,7 +38,9 @@ the microfacet denominator's 1/4, so against its own diffuse (a light of irradia
 `pbrspec` switch multiplies the sun's and the lamps' specular by `π³ / 4 = 7.7515691` (`Sky.LightModel.SpecularNormalisation`, `kenshiLight`,
 `lampLight`; KenshiNative's `KN_PBR_PUNCTUAL_NORM`) and by Kulla-Conty / Turquin punctual multi-scatter compensation `1 + F0 · (1 / Ess − 1)`
 (`lightPunctualMultiScatter`, cubic fit to `LightingFuncGGX_OPT3`'s directional albedo `Ess(α, N·V)` clamped to `[0.25, 1]`; KenshiNative's
-`knPunctualMultiScatter`). The sky's reflection (`LazarovEnvironmentBRDF`) is not a punctual light and keeps its level.
+`knPunctualMultiScatter`). Under planetshine at night (`uAtmoSun.y` below `Planetshine.NoneAbove`, where `uAtmoSunLight` is boosted 60× for diffuse
+visibility), `kenshiLight` keeps a tiny roughness floor (`specA >= 0.04`), eases `pbrspec`'s 7.75× boost back to 1.0, and multiplies direct specular by
+`atmoSkyFogVis()` so dust storms and thick weather fog do not leave bright highlights under an occluded sky. The sky's reflection (`LazarovEnvironmentBRDF`) is not a punctual light and keeps its level.
 
 ### The irradiance and specular cubes (Verified: the files, `DdsReader`)
 
@@ -54,6 +56,11 @@ the microfacet denominator's 1/4, so against its own diffuse (a light of irradia
 **Observed** (the six faces decoded, RGB x alpha): `mp_specularity.dds` (`deferred.material`) is a still of a landscape: a road between rocks,
 green trees, mountains and towers under a blue sky with clouds and the sun. **Verified** (`forward/water.material`): the original's water reads
 `mp_specuwatery.dds` instead (512², one level; **Observed**: a cloudy sky over a coast).
+
+Both cubes are read at a level the shader names (irradiance 3, specular `(1 - gloss) * 7`), so the upscaler's LOD bias
+([post](../render-post.md)) must not reach their samplers: Vulkan adds it to a named level too (`SampledImage.Cube` leaves it off). **Observed** (The Great
+Desert, 08:04, a bare back at gloss 0.1, the same save in the original): with the bias of render scale 0.67 (-1.6 levels) the cube's ground and sky
+showed on the skin as a brown band and pale patches; without it the skin is even, as in the original and as with FXAA.
 
 ## Expression reference
 

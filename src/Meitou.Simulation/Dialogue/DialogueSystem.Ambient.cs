@@ -114,6 +114,11 @@ public sealed partial class DialogueSystem
     /// </summary>
     public const int ContractJobEnded = 30;
     /// <summary>
+    /// The event a hired squad's member says at one of its employer's faction it sees turn on its own (the contract packages' slot +0x40,
+    /// <c>FUN_140289620</c>).
+    /// </summary>
+    internal const int Betrayal = 31;
+    /// <summary>
     /// DC 16 TARGET_IN_TALKING_RANGE's range (the squared 67600 of <c>DAT_1416fdfec</c>, 260 units).
     /// </summary>
     const float TalkingRange = 260;
@@ -143,14 +148,16 @@ public sealed partial class DialogueSystem
 
     /// <summary>
     /// A campaign's <c>dialog announcement</c> (docs/game/factions-squads-towns.md "Campaigns", announcement): <paramref name="dialogueId"/> fired as
-    /// event 2 by <paramref name="npc"/> with no target. Its lines are said one after another as speech bubbles. Their effects run as said (an
-    /// <c>interrupt</c> makes the next talk with the speaker that dialogue). An animal never announces (in the original only the leader's AI package
-    /// does). Returns whether it started.
+    /// event 2 by <paramref name="npc"/> with no target. The lines' conditions ask about the player of the campaign's target faction when it is a
+    /// played one, else about any player's (<see cref="Conversation.Side"/>). Its lines are said one after another as speech bubbles. Their effects
+    /// run as said (an <c>interrupt</c> makes the next talk with the speaker that dialogue). An animal never announces (in the original only the
+    /// leader's AI package does). Returns whether it started.
     /// </summary>
     public bool Announce(World world, CharacterId npc, string dialogueId) =>
         world.Characters.TryResolveNext(npc, out int slot) && world.Characters.Cold(slot) is { } c && !SquadRegistry.IsAnimal(c)
         && _dialogue.Node(dialogueId) is { IsRoot: true } root
-            && StartBubbles(world, npc, CharacterId.None, root, DialogueEvents.Announcement, now: false);
+            && StartBubbles(world, npc, CharacterId.None, root, DialogueEvents.Announcement, now: false,
+                side: Bodies.CharacterFacts.Campaign(world, c) is { } campaign ? world.Players.Of(campaign.Enemy) : null);
 
     /// <summary>
     /// <c>isMessageDelivered</c> (state 76, <c>FUN_140792190</c> -> <c>FUN_140673830(dialogue, 2)</c>, <b>Verified</b>): an ANNOUNCEMENT conversation of
@@ -203,9 +210,11 @@ public sealed partial class DialogueSystem
     /// talking or caged; what it was saying is dropped without the end step (no counter), as the original overwrites the state (a character in the
     /// open player conversation is still refused: engine choice). <paramref name="checkRoot"/>: the root itself must first pass the line check, its
     /// <c>repetition limit</c> included, as the arrival banter's <c>scoreCustomDialog</c> (<c>FUN_14067e060</c>) runs it on the DIALOGUE.
+    /// <paramref name="side"/>: <see cref="Conversation.Side"/>. <paramref name="ended"/>: <see cref="DialogueEvent.EndedContract"/>.
     /// </summary>
     internal bool StartBubbles(
-        World world, CharacterId npc, CharacterId whom, DialogueNode root, int ev, bool now = true, bool force = false, bool checkRoot = false)
+        World world, CharacterId npc, CharacterId whom, DialogueNode root, int ev, bool now = true, bool force = false, bool checkRoot = false,
+        PlayerFaction? side = null, string? ended = null)
     {
         if (!world.Characters.TryResolveNext(npc, out int n)) return false;
         if (force)
@@ -214,12 +223,12 @@ public sealed partial class DialogueSystem
             DropBubbles(npc);
         }
         else if (!Awake(world.Characters, n) || BubbleOf(npc)) return false;
-        var c = new Conversation { Npc = npc, Player = whom, Event = ev, Root = root };
+        var c = new Conversation { Npc = npc, Player = whom, Event = ev, Root = root, Side = side, EndedContract = ended };
         IReadOnlyList<DialogueNode> from = checkRoot ? [root] : root.Children;
         if (Pick(world, c, from) is not { } first) return false;
 
         // An announcement cuts the camera to its speaker once a line of it is picked (FUN_140683f90, Verified).
-        if (ev == DialogueEvents.Announcement) _cuts.Started(world, npc);
+        if (ev == DialogueEvents.Announcement) _cuts.Started(world, npc, side);
         if (!force && Busy(first.Speaker, c)) return false;
 
         _starters.Started(npc, whom);
@@ -294,11 +303,12 @@ public sealed partial class DialogueSystem
     /// picker who opened it and 14 at one whose roll failed, are said from inside the cage: <c>Task_PickLock</c> fires them at the captive still held
     /// (<c>FUN_140359160</c>), and <c>FUN_140684990</c> and its cut-in <c>FUN_140685660</c> test only the dead and out-cold bytes (<c>+0x5bc</c>,
     /// <c>+0x5b9</c>), so a picked prisoner's thanks is said (Espher's <c>Vault break</c>, whose AI change gets him out of the cage and runs his
-    /// escape; <b>Verified</b>, decompile).
+    /// escape; <b>Verified</b>, decompile). So is event 11: a captive killed, eaten or racked screams from its cage.
     /// </summary>
     static bool AwakeFor(CharacterTable table, int slot, int ev, bool awakeAtSource)
     {
-        if (ev is UnlockMyCageOrShackles or UnlockMyCageAttempt) return CanSpeak(table, slot, awakeAtSource);
+        if (ev is UnlockMyCageOrShackles or UnlockMyCageAttempt or Kidnap.CaptiveSystem.ScreamingTorture)
+            return CanSpeak(table, slot, awakeAtSource);
 
         return awakeAtSource ? table.Cold(slot) is { IsImprisoned: false } : Awake(table, slot);
     }
@@ -373,8 +383,9 @@ public sealed partial class DialogueSystem
         if (OwnConversation(npc) is not { } c || UninterruptedByAttack.Contains(c.Event)) return;
 
         var by = world.Characters.IdOf(attacker);
+        bool byTarget = c.Player == by || _opens.Values.Any(o => o.Npc == npc && o.Player == by);
         EndTalkOf(world, npc);
-        Fire(world, npc, by, c.Player == by ? AttackedByTarget : AttackedByStrangers);
+        Fire(world, npc, by, byTarget ? AttackedByTarget : AttackedByStrangers);
     }
 
     /// <summary>
@@ -416,12 +427,12 @@ public sealed partial class DialogueSystem
     }
 
     /// <summary>
-    /// Ends the conversation the character is in (<c>FUN_140674830</c>): the open player conversation when it is its NPC, the bubble chains it owns
+    /// Ends the conversations the character is in (<c>FUN_140674830</c>): every open player conversation it is the NPC of, the bubble chains it owns
     /// or speaks in (each conversation counted once), and its line on show.
     /// </summary>
     void EndTalkOf(World world, CharacterId who)
     {
-        if (OpenWithNpc(who) is { } open) End(world, open);
+        foreach (var open in _opens.Values.Where(o => o.Npc == who).ToArray()) End(world, open);
         foreach (var c in _bubbles.Where(b => b.C.Npc == who || b.Speaker == who).Select(b => b.C).Distinct().ToArray())
         {
             EndBubbles(world, c);
@@ -550,6 +561,11 @@ public sealed partial class DialogueSystem
     const int GetUpPeace = 23, GetUpFight = 24, GetUpUnnecessaryFight = 25;
 
     /// <summary>
+    /// Slots currently tracked as down (<see cref="_down"/> true), so <see cref="SeeGettingUp"/> only visits slots that were down or are down now.
+    /// </summary>
+    readonly List<int> _downSlots = [];
+
+    /// <summary>
     /// Getting up (<c>Task_GetUp</c>, <c>FUN_14033ca10</c> / <c>FUN_1408c6780</c>, docs/game/ragdolls.md): the events fire only when the task starts
     /// with posture 0, so a character that was not standing (out cold, staying low, crawling) at the last look and stands now fires, with no target
     /// (a wake that stays low fires nothing until it stands), 23 when it senses no enemy or neutral (<see cref="BodySystem.Senses"/>); else, stood up
@@ -566,53 +582,76 @@ public sealed partial class DialogueSystem
             Array.Resize(ref _downGen, size);
         }
 
-        for (int i = 0; i < highWater; i++)
+        // First, revisit slots that were down last tick (in ascending slot order) to detect get-ups, deaths or removals.
+        int write = 0;
+        for (int k = 0; k < _downSlots.Count; k++)
         {
-            if (!table.Next[i].Alive || table.Cold(i) is not { Medical: { } medical } c)
+            int i = _downSlots[k];
+            if (i >= highWater || !table.Next[i].Alive || table.Cold(i) is not { Medical: { } medical } c || medical.Dead)
+            {
+                ClearDown(i);
+                continue;
+            }
+
+            // One a standing order stood gets up only once its 65 starts; an order that cleared it leaves no start to fire at.
+            bool waits = medical.Standing && c.GetUpWait != Combat.GetUpWait.None;
+            if (waits && !Combat.BodyOrders.QueuesGetUp(c))
             {
                 ClearDown(i);
                 continue;
             }
 
             var id = table.IdOf(i);
-            if (medical.Dead)
+            if (!medical.Standing || waits)
             {
-                ClearDown(i);
-                continue;
-            }
-
-            // knocked out, staying low or crawling: posture not 0
-            if (!medical.Standing)
-            {
-                if (!_down[i]) _downCount++;
-                _down[i] = true;
                 _downGen[i] = id.Generation;
+                _downSlots[write++] = i;
                 continue;
             }
-
-            if (!_down[i]) continue;
 
             int wasGen = _downGen[i];
             _down[i] = false;
             _downCount--;
             if (wasGen != id.Generation) continue;
 
-            bool ordered = c.OrderedUp;
-            c.OrderedUp = false;
-            int ev;
-            if (world.SystemOf<Combat.CombatSystem>() is { } combat)
-            {
-                var (enemies, neutrals, allies) = BodySystem.Senses(world, combat, i, c);
-                ev = enemies + neutrals == 0 ? GetUpPeace : ordered && allies == 0 ? GetUpUnnecessaryFight : GetUpFight;
-            }
-            else ev = c.InCombat || EnemyNear(world, i, c) ? GetUpFight : GetUpPeace;
-            Fire(world, id, CharacterId.None, ev);
+            FireGettingUp(world, i, id, c);
         }
 
-        if (_downCount > 0)
+        if (write < _downSlots.Count) _downSlots.RemoveRange(write, _downSlots.Count - write);
+
+        // Next, record any newly down/prone/crawling slots from the posture column (skipping dead slots).
+        const byte nonDeadDown = (byte)(PostureBits.Unconscious | PostureBits.StayingLow | PostureBits.LimbDown);
+        bool added = false;
+        foreach (int i in table.AnyBitSlots(ColdColumn.Posture, nonDeadDown))
         {
-            for (int i = highWater; i < _down.Length; i++) ClearDown(i);
+            if (_down[i] || !table.Next[i].Alive || table.Cold(i) is not { Medical: { Dead: false } medical }) continue;
+            if (medical.Standing) continue;
+
+            _down[i] = true;
+            _downGen[i] = table.IdOf(i).Generation;
+            _downCount++;
+            _downSlots.Add(i);
+            added = true;
         }
+
+        if (added) _downSlots.Sort();
+    }
+
+    /// <summary>
+    /// Fires the appropriate getting-up ambient dialogue event for character <paramref name="id"/> in slot <paramref name="i"/>.
+    /// </summary>
+    void FireGettingUp(World world, int i, CharacterId id, CharacterCold c)
+    {
+        bool ordered = c.OrderedUp;
+        c.OrderedUp = false;
+        int ev;
+        if (world.SystemOf<Combat.CombatSystem>() is { } combat)
+        {
+            var (enemies, neutrals, allies) = BodySystem.Senses(world, combat, i, c);
+            ev = enemies + neutrals == 0 ? GetUpPeace : ordered && allies == 0 ? GetUpUnnecessaryFight : GetUpFight;
+        }
+        else ev = c.InCombat || EnemyNear(world, i, c) ? GetUpFight : GetUpPeace;
+        Fire(world, id, CharacterId.None, ev);
     }
 
     /// <summary>
@@ -807,6 +846,11 @@ public sealed partial class DialogueSystem
     {
         foreach (var child in line.Children)
         {
+            if (child.Interjection)
+            {
+                if (FindInterjector(world, c, child) is not null) return true;
+                continue;
+            }
             if (!SpeakerOf(world, c, child, out var speaker)) continue;
             if (!Check(world, c, child, IsNpcSide(child.Speaker) ? speaker : c.Npc, c.Player, retarget: false)) continue;
             if (child.Speaker == Talker.Me || child.Texts.Any(t => t.Length > 0) || MoneySuffix(child).Length > 0) return true;

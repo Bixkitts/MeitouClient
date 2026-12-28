@@ -7,8 +7,9 @@ namespace Meitou.Simulation.Cadence;
 /// A set of discs (a position and a radius each) answering "does any cover this point?" without a scan of all of them: the discs are put in square
 /// cells as wide as the largest radius, so a point is covered only by a disc listed in its own cell or one of the eight round it. The answer equals
 /// the scan's (<c>distance &lt;= radius</c> for some disc). A few discs are scanned instead, and a point in a cell with no disc round it is
-/// turned away by one lookup, which is what most characters of a big world are. Refilled each tick by the far cadence (docs/simulation.md "Far cadence"); reuses its
-/// storage, so a tick allocates nothing once the sets have reached their size. Serial use only.
+/// turned away by one lookup, which is what most characters of a big world are. Refilled each tick by the far cadence (docs/simulation.md "Far cadence")
+/// and the seats' views (<c>SeatEyes</c>); reuses its storage, so a tick allocates nothing once the sets have reached their size. Filled serially;
+/// <see cref="Covers"/> only reads, so several threads may ask it between two fills.
 /// </summary>
 sealed class ProximityGrid
 {
@@ -64,7 +65,7 @@ sealed class ProximityGrid
         if (!_builtGrid) return;
 
         _first.Clear();
-        _reach.Clear();
+        Array.Clear(_reach);
         _builtGrid = false;
     }
 
@@ -102,9 +103,15 @@ sealed class ProximityGrid
     readonly Dictionary<long, int> _first = [];
 
     /// <summary>
-    /// The cells with a disc in them or in one of the eight round them: a point outside them is covered by none.
+    /// A bit per <see cref="ReachBit"/> of the cells with a disc in them or in one of the eight round them: a point whose cell's bit is clear is
+    /// covered by none. Two cells may share a bit, which only costs the point a look at its cells. Made with the first grid.
     /// </summary>
-    readonly HashSet<long> _reach = [];
+    ulong[] _reach = [];
+
+    /// <summary>
+    /// The bits of <see cref="_reach"/> (a power of two): several times the cells hundreds of scattered discs mark.
+    /// </summary>
+    const int ReachBits = 1 << 16;
 
     /// <summary>
     /// With no more discs than this, <see cref="Covers"/> scans them.
@@ -130,6 +137,7 @@ sealed class ProximityGrid
         if (_count <= ScanLimit) return;
 
         _builtGrid = true;
+        if (_reach.Length == 0) _reach = new ulong[ReachBits / 64];
         _cell = MathF.Max(_widest * 1.001f, 1);
         for (int i = 0; i < _count; i++)
         {
@@ -147,8 +155,25 @@ sealed class ProximityGrid
     {
         for (int x = column - 1; x <= column + 1; x++)
         for (int z = row - 1; z <= row + 1; z++)
-            _reach.Add(Key(x, z));
+        {
+            int bit = ReachBit(x, z);
+            _reach[bit >> 6] |= 1UL << (bit & 63);
+        }
     }
+
+    /// <summary>
+    /// Whether the cell (<paramref name="column"/>, <paramref name="row"/>) may be reached by a disc (<see cref="_reach"/>).
+    /// </summary>
+    bool MayReach(int column, int row)
+    {
+        int bit = ReachBit(column, row);
+        return (_reach[bit >> 6] & 1UL << (bit & 63)) != 0;
+    }
+
+    /// <summary>
+    /// The bit of a cell in <see cref="_reach"/>.
+    /// </summary>
+    static int ReachBit(int x, int z) => (int)(((uint)x * 0x9E3779B1u ^ (uint)z * 0x85EBCA77u) >> 16) & ReachBits - 1;
 
     /// <summary>
     /// The cell of a point, as one key.
@@ -170,6 +195,34 @@ sealed class ProximityGrid
     #region Query
 
     /// <summary>
+    /// Squared distance to the nearest centre, capped at the square of the largest radius. An empty grid has no distance limit.
+    /// </summary>
+    internal float NearestSquared(Vector3 at)
+    {
+        if (_count == 0) return float.PositiveInfinity;
+
+        float best = _widest * _widest;
+        if (_count <= ScanLimit)
+        {
+            for (int i = 0; i < _count; i++) best = Math.Min(best, DistanceSquared(_centres[i], at));
+            return best;
+        }
+
+        int column = CellOf(at.X), row = CellOf(at.Z);
+        if (!MayReach(column, row)) return best;
+
+        for (int x = column - 1; x <= column + 1; x++)
+        for (int z = row - 1; z <= row + 1; z++)
+        {
+            if (!_first.TryGetValue(Key(x, z), out int disc)) continue;
+
+            for (; disc >= 0; disc = _next[disc]) best = Math.Min(best, DistanceSquared(_centres[disc], at));
+        }
+
+        return best;
+    }
+
+    /// <summary>
     /// Whether any disc covers <paramref name="at"/>: the point is within its radius of the centre (<c>&lt;=</c>).
     /// </summary>
     public bool Covers(Vector3 at)
@@ -178,11 +231,16 @@ sealed class ProximityGrid
         if (_count <= ScanLimit) return ScanCovers(at);
 
         int column = CellOf(at.X), row = CellOf(at.Z);
-        if (!_reach.Contains(Key(column, row))) return false;
+        if (!MayReach(column, row)) return false;
+
+        long center = Key(column, row);
+
+        // Test the point's own cell first: covered points almost always match a disc in their own cell without checking neighbours.
+        if (_first.TryGetValue(center, out int own) && AnyCovers(own, at)) return true;
 
         for (int x = column - 1; x <= column + 1; x++)
         for (int z = row - 1; z <= row + 1; z++)
-            if (_first.TryGetValue(Key(x, z), out int disc) && AnyCovers(disc, at)) return true;
+            if ((x != column || z != row) && _first.TryGetValue(Key(x, z), out int disc) && AnyCovers(disc, at)) return true;
 
         return false;
     }

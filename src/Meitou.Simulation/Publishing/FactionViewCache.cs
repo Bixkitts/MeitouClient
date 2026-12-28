@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Meitou.Data.Gameplay;
 using Meitou.Simulation.Factions;
 using Meitou.Simulation.Player;
@@ -46,6 +47,26 @@ internal sealed class FactionViewCache(World world)
     int _warVersion = -1;
 
     /// <summary>
+    /// Per-faction capped head and led-squads-in-use counts reused across publishes.
+    /// </summary>
+    readonly Dictionary<int, (int Heads, int Squads)> _counts = [];
+
+    /// <summary>
+    /// Per-faction human member counts reused across publishes (<see cref="PlayerRoster.CountHumanMembers"/>).
+    /// </summary>
+    readonly Dictionary<PlayerFaction, int> _members = [];
+
+    /// <summary>
+    /// The ticks a server keeps <see cref="_counts"/> and <see cref="_members"/> for: the head counts of a list, taken from every clan's squads.
+    /// </summary>
+    const int ServerCountTicks = 6;
+
+    /// <summary>
+    /// The tick <see cref="_counts"/> and <see cref="_members"/> were last taken at; -1 before.
+    /// </summary>
+    long _countedAt = -1;
+
+    /// <summary>
     /// How often the human factions, treaties, coalitions, or wars changed (<see cref="WorldSnapshot.FactionsRevision"/>).
     /// </summary>
     public long FactionsRevision { get; private set; }
@@ -57,6 +78,13 @@ internal sealed class FactionViewCache(World world)
     {
         var relations = population?.Relations;
         var roster = world.Players;
+        if (!KeepsCounts())
+        {
+            _countedAt = world.Tick;
+            CountHeadsAndSquads(roster);
+            roster.CountHumanMembers(_members);
+        }
+
         bool coalSame = _coalitionVersion == roster.Coalitions.Version;
         bool warSame = _warVersion == roster.Wars.Version;
         if (HumansMatch(roster, relations) && TreatiesMatch(relations) && coalSame && warSame) return _humans;
@@ -77,6 +105,39 @@ internal sealed class FactionViewCache(World world)
 
         FactionsRevision++;
         return _humans;
+    }
+
+    /// <summary>
+    /// Whether the counts of an earlier publish still serve this one: on a server for <see cref="ServerCountTicks"/>, but not when a tick is
+    /// published again (<see cref="World.RepeatedPublish"/>).
+    /// </summary>
+    bool KeepsCounts() =>
+        world.Settings.Server is not null && !world.RepeatedPublish && _countedAt >= 0 && world.Tick - _countedAt < ServerCountTicks;
+
+    /// <summary>
+    /// Fills <see cref="_counts"/> with each human faction's capped living heads and count of led squads in use in one pass over player squads.
+    /// </summary>
+    void CountHeadsAndSquads(PlayerRoster roster)
+    {
+        _counts.Clear();
+        var table = world.Characters;
+        foreach (var squad in world.Squads.All)
+        {
+            if (squad.Dead || squad.PlatoonId >= 0 || roster.Of(squad.Faction) is not { Exists: true, Dissolved: false }) continue;
+
+            _counts.TryGetValue(squad.Faction, out var entry);
+            if (!squad.Independent && squad.InUse) entry.Squads++;
+            if (!squad.Uncounted)
+            {
+                foreach (var id in squad.Members)
+                {
+                    if (table.TryResolveNext(id, out int slot) && table.Next[slot].Alive && table.Cold(slot) is { IsPlayer: true, DiedTick: < 0 })
+                        entry.Heads++;
+                }
+            }
+
+            _counts[squad.Faction] = entry;
+        }
     }
 
     /// <summary>
@@ -102,7 +163,7 @@ internal sealed class FactionViewCache(World world)
         var seats = world.Players.Seats;
         if (SeatsMatch(seats)) return _seats;
 
-        return _seats = [.. seats.Select(SeatOf)];
+        return _seats = [.. seats.Where(static s => !s.Retired).Select(SeatOf)];
     }
 
     /// <summary>
@@ -114,21 +175,31 @@ internal sealed class FactionViewCache(World world)
             PlayerName = seat.PlayerName,
             Role = seat.Faction.Roles.RoleOf(seat.MemberKey),
             HideName = seat.HideName,
+            VoiceMuted = seat.VoiceMuted,
         };
 
     /// <summary>
-    /// Whether <see cref="_seats"/> still says who the seats are.
+    /// Whether <see cref="_seats"/> still says who the seats are, compared inline without allocating <see cref="SeatListing"/> instances.
     /// </summary>
     bool SeatsMatch(IReadOnlyList<PlayerSeat> seats)
     {
-        if (seats.Count != _seats.Count) return false;
-
+        int shown = 0;
         for (int i = 0; i < seats.Count; i++)
         {
-            if (_seats[i] != SeatOf(seats[i])) return false;
+            var seat = seats[i];
+            if (seat.Retired) continue;
+            if (shown >= _seats.Count) return false;
+
+            var cur = _seats[shown++];
+            if (cur.Seat != seat.Id || cur.Faction != seat.Faction.Index || cur.Away != seat.Away
+                || cur.HideName != seat.HideName || cur.VoiceMuted != seat.VoiceMuted || cur.PlayerName != seat.PlayerName
+                || cur.Role != seat.Faction.Roles.RoleOf(seat.MemberKey))
+            {
+                return false;
+            }
         }
 
-        return true;
+        return shown == _seats.Count;
     }
 
     /// <summary>
@@ -163,11 +234,20 @@ internal sealed class FactionViewCache(World world)
     /// <summary>
     /// The view of the human faction <paramref name="faction"/>.
     /// </summary>
-    static HumanFactionView HumanOf(PlayerRoster roster, PlayerFaction faction, FactionRelations? relations) =>
-        new(faction.Index, relations?.FactionOf(faction.Index)?.Id ?? "", faction.FactionName, roster.IsOtherHuman(faction.Index));
+    HumanFactionView HumanOf(PlayerRoster roster, PlayerFaction faction, FactionRelations? relations)
+    {
+        _counts.TryGetValue(faction.Index, out var entry);
+        return new(faction.Index, relations?.FactionOf(faction.Index)?.Id ?? "", faction.FactionName, roster.IsOtherHuman(faction.Index))
+        {
+            HumanMembers = _members.GetValueOrDefault(faction),
+            CappedHeads = entry.Heads,
+            SquadCount = entry.Squads,
+            Tag = faction.FactionTag,
+        };
+    }
 
     /// <summary>
-    /// Whether <see cref="_humans"/> still says who the roster's factions are, the dissolved clans left out.
+    /// Whether <see cref="_humans"/> still says who the roster's factions are, compared inline without allocating <see cref="HumanFactionView"/>s.
     /// </summary>
     bool HumansMatch(PlayerRoster roster, FactionRelations? relations)
     {
@@ -175,16 +255,26 @@ internal sealed class FactionViewCache(World world)
         foreach (var faction in roster.Factions)
         {
             if (faction.Dissolved) continue;
-            if (listed >= _humans.Count || _humans[listed] != HumanOf(roster, faction, relations)) return false;
+            if (listed >= _humans.Count) return false;
 
-            listed++;
+            var cur = _humans[listed++];
+            _counts.TryGetValue(faction.Index, out var entry);
+            string id = relations?.FactionOf(faction.Index)?.Id ?? "";
+            if (cur.Index != faction.Index || cur.Id != id || cur.Name != faction.FactionName
+                || cur.Clan != roster.IsOtherHuman(faction.Index)
+                || cur.HumanMembers != _members.GetValueOrDefault(faction)
+                || cur.CappedHeads != entry.Heads || cur.SquadCount != entry.Squads
+                || cur.Tag != faction.FactionTag)
+            {
+                return false;
+            }
         }
 
         return listed == _humans.Count;
     }
 
     /// <summary>
-    /// Whether <see cref="_treaties"/> still says what the relations' treaties are.
+    /// Whether <see cref="_treaties"/> still says what the relations' treaties are, compared inline without allocating <see cref="TreatyView"/>s.
     /// </summary>
     bool TreatiesMatch(FactionRelations? relations)
     {
@@ -194,7 +284,8 @@ internal sealed class FactionViewCache(World world)
         int i = 0;
         foreach (var (pair, treaty) in relations.Treaties)
         {
-            if (_treaties[i++] != new TreatyView(pair.Item1, pair.Item2, treaty)) return false;
+            var cur = _treaties[i++];
+            if (cur.First != pair.Item1 || cur.Second != pair.Item2 || cur.Treaty != treaty) return false;
         }
 
         return true;
@@ -210,40 +301,73 @@ internal sealed class FactionViewCache(World world)
     sealed class Row
     {
         /// <summary>
-        /// The relations' change count the row was made at.
+        /// The relation table the row was made from.
         /// </summary>
-        public long Changes = -1;
+        FactionRelations? _relations;
 
         /// <summary>
-        /// The factions the row covers.
+        /// The source row's version. It can change even when the published values stay the same.
         /// </summary>
-        public int Total = -1;
+        long _version;
 
         /// <summary>
         /// The standings, by faction index.
         /// </summary>
-        public IReadOnlyList<FactionStanding> Standings = [];
+        public FactionStanding[] Standings { get; private set; } = [];
 
         /// <summary>
         /// How often the standings changed.
         /// </summary>
-        public long Revision;
-
-        /// <summary>
-        /// The relations' change count and size <see cref="Hostile"/> was made at.
-        /// </summary>
-        public (long Changes, int Total) HostileAt = (-1, -1);
+        public long Revision { get; private set; }
 
         /// <summary>
         /// Whether the faction's relation to each faction of the table is hostile (<see cref="FactionRelations.IsHostile"/>).
         /// </summary>
-        public IReadOnlyList<bool> Hostile = [];
+        public bool[] Hostile { get; private set; } = [];
+
+        /// <summary>
+        /// Refreshes both views in the same pass. Each array stays shared with earlier snapshots until its own first difference.
+        /// </summary>
+        public void Refresh(int from, FactionRelations relations)
+        {
+            long version = relations.StandingVersion(from);
+            int count = relations.Total;
+            if (ReferenceEquals(_relations, relations) && _version == version && Standings.Length == count) return;
+
+            var standings = Standings.Length == count ? Standings : new FactionStanding[count];
+            var hostile = Hostile.Length == count ? Hostile : new bool[count];
+            for (int to = 0; to < count; to++)
+            {
+                var standing = new FactionStanding(relations.Get(from, to), relations.IsAlly(from, to), relations.IsHostile(from, to));
+                Update(ref standings, Standings, to, standing);
+                Update(ref hostile, Hostile, to, standing.Hostile);
+            }
+
+            if (!ReferenceEquals(Standings, standings)) Revision++;
+
+            Standings = standings;
+            Hostile = hostile;
+            _relations = relations;
+            _version = version;
+        }
+
+        /// <summary>
+        /// Copies the previously published array only if this is the first change in it.
+        /// </summary>
+        static void Update<T>(ref T[] values, T[] previous, int index, T value) where T : struct, IEquatable<T>
+        {
+            if (values[index].Equals(value)) return;
+
+            if (ReferenceEquals(values, previous)) values = (T[])previous.Clone();
+
+            values[index] = value;
+        }
     }
 
     /// <summary>
-    /// The rows made so far, by human faction index.
+    /// The rows made so far, by human faction index (thread-safe across distinct factions during parallel send capture).
     /// </summary>
-    readonly Dictionary<int, Row> _rows = [];
+    readonly ConcurrentDictionary<int, Row> _rows = [];
 
     /// <summary>
     /// The standings of <paramref name="faction"/> to every faction of the table now and how often they changed; the row last published while the
@@ -253,41 +377,25 @@ internal sealed class FactionViewCache(World world)
     {
         if (relations is null || !relations.Knows(faction.Index)) return ([], 0);
 
-        if (!_rows.TryGetValue(faction.Index, out var row)) _rows[faction.Index] = row = new Row();
-        if (row.Changes == relations.Changes && row.Total == relations.Total) return (row.Standings, row.Revision);
+        var row = RowOf(faction.Index, relations);
 
-        var fresh = StandingsRow(faction.Index, relations);
-        (row.Changes, row.Total) = (relations.Changes, relations.Total);
-        if (row.Standings.SequenceEqual(fresh)) return (row.Standings, row.Revision);
-
-        row.Standings = fresh;
-        return (fresh, ++row.Revision);
+        return (row.Standings, row.Revision);
     }
 
     /// <summary>
     /// Whether <paramref name="faction"/>'s relation to each faction of the table is hostile, the row last made while the relations did not change
     /// since (a replication part asks every send; the row is as long as the table).
     /// </summary>
-    public IReadOnlyList<bool> HostileRowOf(PlayerFaction faction, FactionRelations relations)
-    {
-        if (!_rows.TryGetValue(faction.Index, out var row)) _rows[faction.Index] = row = new Row();
-        if (row.HostileAt == (relations.Changes, relations.Total)) return row.Hostile;
-
-        row.HostileAt = (relations.Changes, relations.Total);
-        return row.Hostile = [.. Enumerable.Range(0, relations.Total).Select(f => relations.IsHostile(faction.Index, f))];
-    }
+    public IReadOnlyList<bool> HostileRowOf(PlayerFaction faction, FactionRelations relations) => RowOf(faction.Index, relations).Hostile;
 
     /// <summary>
-    /// <paramref name="from"/>'s standing to each faction of the table.
+    /// The two views of <paramref name="from"/>'s standing towards each faction, shared by the world snapshot and replication.
     /// </summary>
-    static FactionStanding[] StandingsRow(int from, FactionRelations relations)
+    Row RowOf(int from, FactionRelations relations)
     {
-        var row = new FactionStanding[relations.Total];
+        var row = _rows.GetOrAdd(from, static _ => new Row());
 
-        for (int to = 0; to < row.Length; to++)
-        {
-            row[to] = new FactionStanding(relations.Get(from, to), relations.IsAlly(from, to), relations.IsHostile(from, to));
-        }
+        row.Refresh(from, relations);
 
         return row;
     }
@@ -299,17 +407,16 @@ internal sealed class FactionViewCache(World world)
     /// <summary>
     /// Each human faction's published known factions, by its index: the met set and the count of dissolved clans they were made from.
     /// </summary>
-    readonly Dictionary<int, (IReadOnlySet<int> Met, int Dissolved, IReadOnlySet<int> Known)> _known = [];
+    readonly ConcurrentDictionary<int, (IReadOnlySet<int> Met, int Dissolved, IReadOnlySet<int> Known)> _known = [];
 
     /// <summary>
     /// The factions <paramref name="faction"/> has met (<see cref="PlayerFaction.KnownFactions"/>) but the dissolved clans
     /// (<see cref="Factions.ClanDissolution"/>), which leave the faction tab's list: a restart's new clan takes its old one's name. The same set while
     /// neither changes (a clan never comes back from dissolving, so their count tells).
     /// </summary>
-    public IReadOnlySet<int> KnownOf(PlayerFaction faction)
+    public IReadOnlySet<int> KnownOf(PlayerFaction faction, int dissolved)
     {
         var met = faction.KnownFactions;
-        int dissolved = DissolvedCount();
         if (_known.TryGetValue(faction.Index, out var made) && ReferenceEquals(made.Met, met) && made.Dissolved == dissolved)
             return made.Known;
 
@@ -319,18 +426,128 @@ internal sealed class FactionViewCache(World world)
         return known;
     }
 
+    #endregion
+
+    #region Squads and seat selections
+
     /// <summary>
-    /// How many of the roster's factions are dissolved clans.
+    /// Last published led squad views per faction index so unchanged squads keep the same array reference across sends.
     /// </summary>
-    int DissolvedCount()
+    readonly ConcurrentDictionary<int, SquadView[]> _ledSquads = [];
+
+    /// <summary>
+    /// Last published seat selection views per faction index so unchanged selections keep the same list reference across sends.
+    /// </summary>
+    readonly ConcurrentDictionary<int, IReadOnlyList<SeatSelection>> _seatSelections = [];
+
+    /// <summary>
+    /// Reuses <paramref name="faction"/>'s previous led squad array when <paramref name="fresh"/> holds identical squad entries, avoiding
+    /// redundant faction overlay re-encoding on every send.
+    /// </summary>
+    public SquadView[] KeepLedSquads(int faction, SquadView[] fresh)
     {
-        int count = 0;
-        foreach (var faction in world.Players.Factions)
+        if (fresh.Length == 0)
         {
-            if (faction.Dissolved) count++;
+            _ledSquads[faction] = [];
+            return [];
         }
 
-        return count;
+        if (_ledSquads.TryGetValue(faction, out var kept) && SameSquads(kept, fresh)) return kept;
+
+        _ledSquads[faction] = fresh;
+        return fresh;
+    }
+
+    /// <summary>
+    /// Reuses <paramref name="faction"/>'s previous seat selection list when <paramref name="fresh"/> holds identical entries.
+    /// </summary>
+    public IReadOnlyList<SeatSelection> KeepSeatSelections(int faction, IReadOnlyList<SeatSelection> fresh)
+    {
+        if (fresh.Count == 0)
+        {
+            _seatSelections[faction] = [];
+            return [];
+        }
+
+        if (_seatSelections.TryGetValue(faction, out var kept) && SameSelections(kept, fresh)) return kept;
+
+        _seatSelections[faction] = fresh;
+        return fresh;
+    }
+
+    /// <summary>
+    /// Whether two squad view arrays carry identical squad fields and member/controller arrays.
+    /// </summary>
+    static bool SameSquads(SquadView[] a, SquadView[] b)
+    {
+        if (a.Length != b.Length) return false;
+
+        for (int i = 0; i < a.Length; i++)
+        {
+            var x = a[i];
+            var y = b[i];
+            if (x.Id != y.Id || x.Shape != y.Shape || x.LeaderAhead != y.LeaderAhead || x.Leader != y.Leader
+                || x.OfflineControllers != y.OfflineControllers
+                || !string.Equals(x.Name, y.Name, StringComparison.Ordinal)
+                || !string.Equals(x.TemplateId, y.TemplateId, StringComparison.Ordinal)
+                || !SameIds(x.Members, y.Members)
+                || !SameInts(x.Controllers, y.Controllers)
+                || !SameInts(x.JoinedWithSeats, y.JoinedWithSeats))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Whether two seat selection lists hold identical seats, names and selected ids.
+    /// </summary>
+    static bool SameSelections(IReadOnlyList<SeatSelection> a, IReadOnlyList<SeatSelection> b)
+    {
+        if (a.Count != b.Count) return false;
+
+        for (int i = 0; i < a.Count; i++)
+        {
+            var x = a[i];
+            var y = b[i];
+            if (x.Seat != y.Seat || !string.Equals(x.PlayerName, y.PlayerName, StringComparison.Ordinal) || !SameIds(x.Selected, y.Selected))
+                return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Whether two character id lists match element for element.
+    /// </summary>
+    static bool SameIds(IReadOnlyList<CharacterId> a, IReadOnlyList<CharacterId> b)
+    {
+        if (a.Count != b.Count) return false;
+
+        for (int i = 0; i < a.Count; i++)
+        {
+            if (a[i] != b[i]) return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Whether two nullable integer lists match element for element.
+    /// </summary>
+    static bool SameInts(IReadOnlyList<int>? a, IReadOnlyList<int>? b)
+    {
+        if (ReferenceEquals(a, b)) return true;
+        if (a is null || b is null || a.Count != b.Count) return false;
+
+        for (int i = 0; i < a.Count; i++)
+        {
+            if (a[i] != b[i]) return false;
+        }
+
+        return true;
     }
 
     #endregion

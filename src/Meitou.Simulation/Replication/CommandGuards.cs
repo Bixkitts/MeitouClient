@@ -68,7 +68,10 @@ internal static class CommandGuards
         TakeOffShacklesOrder c => Own(world, seat, c.Wearer) ? c : null,
         ReadMapItem c => Own(world, seat, c.Character) ? c : null,
         ArrangeInventory c => Own(world, seat, c.Character) ? c : null,
+        SetItemDye c => Own(world, seat, c.Character) && c.Section is { Length: <= MaxKey } && c.Record is { Length: <= MaxKey } ? c : null,
         SetSlotHidden c => Own(world, seat, c.Character) && c.Section is { Length: <= MaxKey } ? c : null,
+        SetHeadgearHair c => Own(world, seat, c.Character) && Enum.IsDefined(c.Mode) ? c : null,
+        RotateHeld or RotateItem when !world.RotateItems => null,
         RotateItem c => Own(world, seat, c.Character) ? c : null,
         QuickMoveItem c => Own(world, seat, c.Character) && OwnOrNone(world, seat, c.Into) ? c : null,
         PutInMachine c => Own(world, seat, c.Character) ? c : null,
@@ -88,10 +91,12 @@ internal static class CommandGuards
         Factions.ClanAcceptCommand c => OwnBounded(world, seat, c.Characters) is { } own ? c with { Characters = own } : null,
         Factions.ClanInviteCommand c => (c.InviteePlayer?.Length ?? 0) <= MaxName ? c : null,
         Trading.ExchangeCommand c => c.Site is { Length: <= MaxKey } ? c : null,
+        Construction.DismantleStashCommand c => c.Record is { Length: <= MaxKey } && OwnOrNone(world, seat, c.Target) ? c : null,
         PropertyOfferCommand c => c.Property.Building.Length <= MaxKey ? c : null,
         PropertyAcceptCommand c => c.Property.Building.Length <= MaxKey ? c : null,
         PropertyClaimCommand c => c.Property.Building.Length <= MaxKey ? c : null,
         ListHouseForSaleCommand c => c.Building.Length <= MaxKey ? c : null,
+        ReturnHouseCommand c => c.Building.Length is > 0 and <= MaxKey && c.Expected is { Price: >= 0, Recipient: >= 0, Town: >= 0 } ? c : null,
         BuyListedHouseCommand c => c.Building.Length <= MaxKey ? c : null,
         HouseReclaimCommand c => c.Building.Length <= MaxKey && c.Cost >= 0 ? c : null,
         HouseReclaimCancelCommand c => c.Building.Length <= MaxKey ? c : null,
@@ -102,6 +107,7 @@ internal static class CommandGuards
         LinkInnChestCommand c => c.Chest.Length <= MaxKey && (c.Bed?.Length ?? 0) <= MaxKey ? c : null,
         RentInnUnitCommand c => c.Site.Length <= MaxKey && c.ExpectedRent is > 0 and <= HouseMarket.MaxPrice ? c : null,
         EndInnLeaseCommand c => c.Site.Length <= MaxKey ? c : null,
+        SparCommand c => c.MaySend(Own(world, seat, c.From), Own(world, seat, c.Target)) ? c : null,
         OfferPickUpCommand c => OwnList(world, seat, c.Carriers) is { } own ? c with { Carriers = own } : null,
         AcceptPickUpOfferCommand c => Own(world, seat, c.Target) ? c : null,
         DeclinePickUpOfferCommand c => Own(world, seat, c.Target) || Own(world, seat, c.Carrier) ? c : null,
@@ -117,15 +123,18 @@ internal static class CommandGuards
         PauseSite c => OwnSite(world, seat, c.Site) ? c : null,
         RenameSite c => c.Site.Length <= MaxKey && (c.Name is null || c.Name.Length <= RenameSite.MaxLength * 4) ? c : null,
         Trading.SetShopSign c => OwnSite(world, seat, c.Counter) && (c.Sign is null || c.Sign.Length <= MaxKey) ? c : null,
-        QueueCraft c => UsableSite(world, seat, c.Site) ? c : null,
-        CancelCraft c => UsableSite(world, seat, c.Site) ? c : null,
-        MoveCraft c => UsableSite(world, seat, c.Site) && c.Expected is not null ? c : null,
-        RepeatCrafts c => UsableSite(world, seat, c.Site) ? c : null,
+        QueueCraft c => CraftSite(world, seat, c.Site) ? c : null,
+        EditCraftBill c => CraftSite(world, seat, c.Site) ? c : null,
+        AdjustCraftBill c => CraftSite(world, seat, c.Site) ? c : null,
+        CancelCraft c => CraftSite(world, seat, c.Site) ? c : null,
+        MoveCraft c => CraftSite(world, seat, c.Site) && c.Expected is not null ? c : null,
+        RepeatCrafts c => CraftSite(world, seat, c.Site) ? c : null,
         SetMachinePower c => OwnSite(world, seat, c.Site) ? c : null,
         SetStorageShopStock c => OwnSite(world, seat, c.Site) ? c : null,
         ArrangeMachine c => UsableSite(world, seat, c.Site) || c.Site == seat.OpenContainer ? c : null,
         PlaceBuildings c => c.Plans.Count <= MaxPlans && c.Plans.All(SoundPlan) ? c : null,
         MoveBuilding c => Sound(c.Position) && Sound(c.Rotation) ? c : null,
+        DebugMoveBuilding c => Sound(c.Position) && Sound(c.Rotation) ? c : null,
         Factions.NewSquadCommand c => Sound(c.At) ? c : null,
         FocusCommand c => Sound(c.Position) ? c : null,
         ShowContainers c => c.Sites.Count <= MaxContainers ? c : null,
@@ -159,10 +168,16 @@ internal static class CommandGuards
     }
 
     /// <summary>
-    /// <see cref="OwnList"/> of at most <see cref="MaxMovers"/> characters (null for a longer list).
+    /// Clan moves respect the character's original member even when the squad has been delegated since joining.
     /// </summary>
-    static IReadOnlyList<CharacterId>? OwnBounded(World world, PlayerSeat seat, IReadOnlyList<CharacterId> ids) =>
-        ids.Count <= MaxMovers ? OwnList(world, seat, ids) : null;
+    static IReadOnlyList<CharacterId>? OwnBounded(World world, PlayerSeat seat, IReadOnlyList<CharacterId> ids)
+    {
+        if (ids.Count > MaxMovers) return null;
+        if (ids.Count == 0) return ids;
+
+        var own = ids.Where(id => Factions.Clans.CanTake(world.Characters, seat, id)).ToArray();
+        return own.Length == 0 ? null : own;
+    }
 
     /// <summary>
     /// Whether <paramref name="site"/> is a building site of the seat's faction.
@@ -177,6 +192,13 @@ internal static class CommandGuards
         world.Players.InnRentals.TenantOfSite(site) is >= 0 and var tenant
             ? seat.Faction.Index == tenant
             : OwnSite(world, seat, site) || world.Buildings.Find(site) is { } found && world.Players.MayUseSite(seat.Faction.Index, found);
+
+    /// <summary>
+    /// Whether <paramref name="site"/> is a bench <paramref name="seat"/>'s faction may order crafts at, the ones its Craft tab lists
+    /// (<see cref="Production.ProductionSystem.MayCraftAt(World, PlayerFaction, string)"/>).
+    /// </summary>
+    static bool CraftSite(World world, PlayerSeat seat, string site) =>
+        world.SystemOf<Production.ProductionSystem>()?.MayCraftAt(world, seat.Faction, site) ?? UsableSite(world, seat, site);
 
     /// <summary>
     /// Whether a planned building has a numeric position, rotation and size.

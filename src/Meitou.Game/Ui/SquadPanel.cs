@@ -90,20 +90,53 @@ sealed class SquadPanel(PlayerInterface player)
     /// The most characters the viewer's faction may hold, as the squads screens show it
     /// (<see cref="SquadManagement.HeadCap(ServerScaling?, PlayerMode, int, int)"/>): on a server the server's cap from
     /// <see cref="WorldSnapshot.Rules"/> (Co-op's <see cref="ServerScaling.CoopMaxFactionSize"/>, or Clans'
-    /// <see cref="ServerScaling.CharactersPerPlayer"/> per human seat in <paramref name="snapshot"/>), else <c>max faction size</c>.
+    /// <see cref="ServerScaling.CharactersPerPlayer"/> per human member, offline bound members included), else <c>max faction size</c>.
     /// </summary>
-    internal int FactionHeadCap(WorldSnapshot snapshot)
+    internal int FactionHeadCap(WorldSnapshot snapshot) => FactionHeadCap(snapshot, snapshot.Viewer.Faction);
+
+    /// <summary>
+    /// The most characters the human faction <paramref name="factionIndex"/> may hold, with <paramref name="extraMembers"/> added to its member
+    /// count (e.g. +1 when previewing room for a player about to join that faction).
+    /// </summary>
+    internal int FactionHeadCap(WorldSnapshot snapshot, int factionIndex, int extraMembers = 0)
     {
         int maxFactionSize = SquadLimits?.Invoke()?.MaxFactionSize ?? Host.UserConfig.DefaultMaxFactionSize;
         var server = ServerCaps(snapshot);
-        int humanSeats = snapshot.Players.Count(seat => seat.Seat > 0 && seat.Faction == snapshot.Viewer.Faction);
+        int humanMembers = HumanMembersOf(snapshot, factionIndex) + extraMembers;
 
-        return SquadManagement.HeadCap(server, snapshot.Viewer.Mode, humanSeats, maxFactionSize);
+        return SquadManagement.HeadCap(server, snapshot.Viewer.Mode, humanMembers, maxFactionSize);
+    }
+
+    /// <summary>
+    /// Distinct human members of <paramref name="factionIndex"/> from <see cref="WorldSnapshot.HumanFactions"/> (falling back to seated remote
+    /// players when unset).
+    /// </summary>
+    internal static int HumanMembersOf(WorldSnapshot snapshot, int factionIndex)
+    {
+        foreach (var hf in snapshot.HumanFactions)
+        {
+            if (hf.Index == factionIndex && hf.HumanMembers > 0) return hf.HumanMembers;
+        }
+
+        return snapshot.Players.Count(seat => seat.Seat > 0 && seat.Faction == factionIndex);
+    }
+
+    /// <summary>
+    /// The most squads a player faction may create in <paramref name="snapshot"/>.
+    /// </summary>
+    internal int MaxSquadsCap(WorldSnapshot snapshot)
+    {
+        var limits = SquadLimits?.Invoke();
+        int localMax = player.Chat.OnServer
+            ? snapshot.Rules.Body?.MaxSquads ?? limits?.Constants.MaxSquads ?? Host.UserConfig.DefaultMaxSquads
+            : limits?.MaxSquads ?? Host.UserConfig.DefaultMaxSquads;
+
+        return SquadManagement.MaxSquadsCap(ServerCaps(snapshot), snapshot.Viewer.Mode, localMax);
     }
 
     /// <summary>
     /// The most members one player squad may hold, as the squads screens show it
-    /// (<see cref="SquadManagement.SquadSizeCap(ServerScaling?, PlayerMode, int)"/>): on a Co-op server
+    /// (<see cref="SquadManagement.SquadSizeCap(ServerScaling?, PlayerMode, int)"/>): on a server in Clans or Co-op mode
     /// <see cref="ServerScaling.CoopMaxSquadSize"/>, else the world's <c>max squad size</c>.
     /// </summary>
     internal int SquadSizeCap(WorldSnapshot snapshot)
@@ -584,7 +617,8 @@ sealed class SquadPanel(PlayerInterface player)
     }
 
     /// <summary>
-    /// Dismiss: refused for the faction's last character, else asked first ("Dismiss character '{1}'?").
+    /// Dismiss: refused for the faction's last character, else asked first ("Dismiss character '{1}'?"). A player who can leave a shared faction is
+    /// told what a dismissal does and where leaving is (Meitou, #3655).
     /// </summary>
     internal void AskDismiss(CharacterId id)
     {
@@ -596,8 +630,16 @@ sealed class SquadPanel(PlayerInterface player)
 
         var who = player.Session.CurrentSnapshot.Characters.FirstOrDefault(c => c.Id == id);
         string name = who is null ? "" : player.ShownName(who, ShownPlace.Window);
-        player.Confirm("Dismiss character", Loc.Tr("Dismiss character '{1}'?", name),
-            () => player.Say(new DismissCommand(id) { Tick = player.Session.CommandTick }));
+        string question = Loc.Tr("Dismiss character '{1}'?", name);
+        bool shared = ClanLeavePanel.CanLeave(player.Session.CurrentSnapshot);
+        if (shared)
+        {
+            question += "\n\n" + Loc.Tr("The character leaves for good with everything it carries and becomes an NPC. To take your characters "
+                + "out of this faction, use Leave faction on the Clan tab instead.");
+        }
+
+        player.Confirm("Dismiss character", question,
+            () => player.Say(new DismissCommand(id) { Tick = player.Session.CommandTick }), large: shared);
     }
 
     /// <summary>
@@ -672,6 +714,7 @@ sealed class SquadPanel(PlayerInterface player)
     /// </summary>
     static readonly Dictionary<string, Data.Gameplay.Ai.TaskType> JobVerbs = new()
     {
+        ["Attack All"] = Data.Gameplay.Ai.TaskType.AttackEnemies,
         ["Attack Target"] = Data.Gameplay.Ai.TaskType.MeleeAttack,
         ["Attack Unprovoked"] = Data.Gameplay.Ai.TaskType.UnprovokedFocusedMeleeAttack,
         ["First Aid"] = Data.Gameplay.Ai.TaskType.FirstAidOrder,

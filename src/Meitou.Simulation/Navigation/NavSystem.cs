@@ -89,6 +89,11 @@ public sealed class NavSystem : IDisposable
     public NavmeshWalkability Walkability { get; }
 
     /// <summary>
+    /// Enables a dedicated server's gradual rebuilds before its first zone request.
+    /// </summary>
+    internal void EnableBackgroundRebuild() => _service.EnableBackgroundRebuild();
+
+    /// <summary>
     /// How many zones keep their tiles for the next rebuild (<see cref="NavMeshService.TileReuseZones"/>; 0: none, the default): a server turns it on
     /// so that a change to the buildings builds only the tiles it reaches.
     /// </summary>
@@ -132,10 +137,22 @@ public sealed class NavSystem : IDisposable
     internal NavBuildStep BuildStep(ZoneCoordinate zone) => _service.StepOf(zone);
 
     /// <summary>
-    /// Has the builder serve the asked-for zones in the order <paramref name="world"/>'s player characters reach them: those their paths enter,
-    /// nearest along the path first, then the others by distance (<see cref="NavBuildQueue"/>). Call between ticks.
+    /// Whether players are waiting for missing meshes under them or at the edges of their paths.
     /// </summary>
-    public void Favour(World world) => _service.Favour(world);
+    internal bool PlayersWaiting => _service.PlayersWaiting;
+
+    /// <summary>
+    /// Ranks missing meshes under player characters in <paramref name="world"/> first, then rebuilds of live meshes under them, then zones along
+    /// their paths, then the rest by distance (<see cref="NavBuildQueue"/>). Call between ticks, with <see cref="NavmeshWalkability.GameSpeed"/>
+    /// set.
+    /// </summary>
+    public void Favour(World world) => _service.Favour(world, Walkability.GameSpeed);
+
+    /// <summary>
+    /// The zones the player's characters reach soon along the paths they follow (<see cref="NavBuildQueue.Soon"/>), for the host to load, as of the
+    /// last <see cref="Favour"/>.
+    /// </summary>
+    public IReadOnlyCollection<ZoneCoordinate> ReachedSoon => _service.ReachedSoon;
 
     /// <summary>
     /// Asks for a zone and its neighbours within <paramref name="radius"/> (1 = the 3 × 3 ring around the player), nearest first.
@@ -460,9 +477,28 @@ public sealed class NavSystem : IDisposable
         lock (_terrainGate)
             (seen, mapsSeen) = (_terrainSeen, _mapsSeen);
         if (!ReferenceEquals(seen, terrain)) zones.UnionWith(ZonesUnder(terrain.ChangedSince(seen)));
-        if (!ReferenceEquals(mapsSeen, maps)) zones.UnionWith(FoliageMapReach.ChangedSince(maps, mapsSeen));
+        if (!ReferenceEquals(mapsSeen, maps))
+        {
+            zones.UnionWith(FoliageMapReach.ChangedSince(maps, mapsSeen));
+            AddClearZones(zones, maps.Clear, mapsSeen.Clear);
+        }
 
         return zones;
+    }
+
+    /// <summary>
+    /// Adds every zone whose 3 x 3 neighbour ring touches a rectangle where <paramref name="now"/> differs from <paramref name="seen"/>.
+    /// </summary>
+    internal static void AddClearZones(HashSet<ZoneCoordinate> zones, MapPatches now, MapPatches seen)
+    {
+        if (ReferenceEquals(now, seen)) return;
+        foreach (var r in now.ChangedSince(seen))
+        {
+            int x0 = Math.Max(0, r.Column0 - 1), x1 = Math.Min(WorldLayout.ZoneCount - 1, r.Column1);
+            int z0 = Math.Max(0, r.Row0 - 1), z1 = Math.Min(WorldLayout.ZoneCount - 1, r.Row1);
+            for (int z = z0; z <= z1; z++)
+                for (int x = x0; x <= x1; x++) zones.Add(new ZoneCoordinate(x, z));
+        }
     }
 
     /// <summary>
@@ -520,6 +556,11 @@ public sealed class NavSystem : IDisposable
 
         zones.UnionWith(ZonesUnder(current.ChangedSince(seen)));
         zones.UnionWith(FoliageMapReach.ChangedSince(maps, mapsSeen));
+        if (!ReferenceEquals(maps.Clear, mapsSeen.Clear))
+        {
+            AddClearZones(zones, maps.Clear, mapsSeen.Clear);
+            UpdatePlayerRoute();
+        }
         return true;
     }
 
@@ -548,6 +589,17 @@ public sealed class NavSystem : IDisposable
     {
         foreach (var zone in NavRuntimeBuildings.ZonesReached(position))
             RebuildZone(zone);
+    }
+
+    /// <summary>
+    /// The map features of <paramref name="zone"/> changed (the level editor): it and the zones round it, which a feature reaches into, are built
+    /// again.
+    /// </summary>
+    public void FeaturesChanged(ZoneCoordinate zone)
+    {
+        for (int x = zone.X - 1; x <= zone.X + 1; x++)
+            for (int y = zone.Y - 1; y <= zone.Y + 1; y++)
+                if (new ZoneCoordinate(x, y) is { IsInsideGrid: true } near) RebuildZone(near);
     }
 
     /// <summary>
@@ -655,7 +707,8 @@ public sealed class NavSystem : IDisposable
     void LogSlowLabelling(NavGateRegions regions, double seconds)
     {
         Console.WriteLine($"navmesh   gate labelling took {seconds:0.0} s: {regions.Gates.Count} gate(s), {_connections.Searched} of " +
-            $"{_connections.Asked} connection tests searched");
+            $"{_connections.Asked} connection tests searched with A* ({_connections.Capped} hit the limit), " +
+            $"{_connections.PocketAnswers} answered by pockets");
     }
 
     #endregion

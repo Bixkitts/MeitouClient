@@ -108,7 +108,7 @@ internal sealed class GroundViews(World world)
     public long TerrainPatchesRevision => world.Terrain.Revision;
 
     /// <summary>
-    /// The map patches in force, paint then biome then area, each in its own order; made again when the maps change.
+    /// The map patches in force, paint then biome then area then clear, each in its own order; made again when the maps change.
     /// </summary>
     public IReadOnlyList<MapPatch> MapPatches()
     {
@@ -116,13 +116,53 @@ internal sealed class GroundViews(World world)
 
         var maps = world.Maps.Patches;
         _mapsRevision = world.Maps.Revision;
-        return _maps = [.. maps.Paint.All, .. maps.Biome.All, .. maps.Area.All];
+        return _maps = [.. maps.Paint.All, .. maps.Biome.All, .. maps.Area.All, .. maps.Clear.All];
     }
+
+    /// <summary>
+    /// The virtual zone origin offset in force (<see cref="WorldSnapshot.MapOrigin"/>).
+    /// </summary>
+    public (int X, int Z) MapOrigin => (world.Maps.Patches.OriginZoneX, world.Maps.Patches.OriginZoneZ);
+
+    /// <summary>
+    /// Monotonic camera-shift counter (<see cref="WorldSnapshot.MapOriginShiftSeq"/>).
+    /// </summary>
+    public long MapOriginShiftSeq => world.Maps.OriginShiftSeq;
+
+    /// <summary>
+    /// Cumulative camera shift offset (<see cref="WorldSnapshot.MapOriginCameraOffset"/>).
+    /// </summary>
+    public (double X, double Z) MapOriginCameraOffset => world.Maps.OriginCameraOffset;
 
     /// <summary>
     /// How often the map patches changed (<see cref="WorldSnapshot.MapPatchesRevision"/>).
     /// </summary>
     public long MapPatchesRevision => world.Maps.Revision;
+
+    /// <summary>
+    /// The map feature zone overrides in force (<see cref="Ground.WorldMapFeatures.Edits"/>).
+    /// </summary>
+    public IReadOnlyList<MapFeatureZoneEdit> MapFeatureEdits => world.MapFeatures.Edits;
+
+    /// <summary>
+    /// How often the map feature zone overrides changed (<see cref="WorldSnapshot.MapFeatureEditsRevision"/>).
+    /// </summary>
+    public long MapFeatureEditsRevision => world.MapFeatures.Revision;
+
+    /// <summary>
+    /// The fog volume overrides in force (<see cref="Ground.WorldFogVolumes.Edits"/>); empty while unedited.
+    /// </summary>
+    public IReadOnlyList<FogFeature> FogVolumeEdits => world.FogVolumes.Edits ?? [];
+
+    /// <summary>
+    /// Whether <see cref="FogVolumeEdits"/> overrides the install's <c>fogfeatures.dat</c>.
+    /// </summary>
+    public bool FogVolumeEditsActive => world.FogVolumes.Any;
+
+    /// <summary>
+    /// How often the fog volume overrides changed (<see cref="WorldSnapshot.FogVolumeEditsRevision"/>).
+    /// </summary>
+    public long FogVolumeEditsRevision => world.FogVolumes.Revision;
 
     #endregion
 

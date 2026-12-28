@@ -32,12 +32,30 @@ public sealed class PlayerSeat
     /// cooperative player's own spawned squad(s)); null otherwise. Immutable array so <see cref="Publishing.SeatViewCache"/> reuses the same
     /// reference across publishes. Consumed on <see cref="Editing.FinishCreation"/> and never restored from a save.
     /// </summary>
-    internal CharacterId[]? CreationMembers { get; set; }
+    internal CharacterId[]? CreationMembers
+    {
+        get;
+        set
+        {
+            field = value;
+            if (value is null) SpawnTowns = null;
+        }
+    }
+
+    /// <summary>
+    /// The fixed offer for this creation, cleared with the starting squad.
+    /// </summary>
+    internal SpawnTowns? SpawnTowns { get; set; }
 
     /// <summary>
     /// True when this remote seat holds the initial starting squad's creation on a new cooperative server (<see cref="PlayerFaction.InCreation"/>).
     /// </summary>
     internal bool OwnsFactionCreation { get; set; }
+
+    /// <summary>
+    /// True when this remote seat was retired after its player abandoned character creation; ignored by seat counts and dissolution checks.
+    /// </summary>
+    internal bool Retired { get; set; }
 
     /// <summary>
     /// The faction the seat plays.
@@ -67,7 +85,8 @@ public sealed class PlayerSeat
     public static string NameOf(string? playerName, int seat) => playerName ?? Loc.Tr("Player {1}", seat);
 
     /// <summary>
-    /// Admin cheat: hides this seat's player name from overhead nametags and co-selector labels (runtime-only, cleared on admin logout).
+    /// Admin cheat: hides this seat's player name from overhead nametags and co-selector labels, and its clan's name tags from other players
+    /// (runtime-only, cleared on admin logout).
     /// </summary>
     public bool HideName { get; set; }
 
@@ -76,6 +95,18 @@ public sealed class PlayerSeat
     /// logout).
     /// </summary>
     public bool ControlNpcs { get; set; }
+
+    /// <summary>
+    /// Temporary simulation hold while a returning client prepares the world view. Server tick thread only, never saved.
+    /// </summary>
+    internal JoinHold? LoadingView { get; set; }
+
+    /// <summary>
+    /// Whether this seat is waiting for its player to accept the server's join rules (<c>multiplayer/rules.txt</c>): keeps the seat away,
+    /// departed characters out of the world, and any non-departed unattended characters held (<see cref="LoadingView"/>) until accepted. Server
+    /// tick thread only, never saved.
+    /// </summary>
+    internal bool AwaitingRules { get; set; }
 
     /// <summary>
     /// Whether nobody holds the seat: on a server the replication hub sets it while no connection plays the seat (a client left; it is cleared when
@@ -143,7 +174,12 @@ public sealed class PlayerSeat
     /// What names the seat's player in its faction's roles (<see cref="FactionRoles"/>): its player id, else "#" and the seat's number (the host's
     /// seat 0 is "#0" in every game).
     /// </summary>
-    public string MemberKey => PlayerId ?? SeatKeyPrefix + Id.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    public string MemberKey => PlayerId ?? (_numberKey ??= SeatKeyPrefix + Id.ToString(System.Globalization.CultureInfo.InvariantCulture));
+
+    /// <summary>
+    /// The <see cref="MemberKey"/> of a player with no id, made once.
+    /// </summary>
+    string? _numberKey;
 
     #endregion
 
@@ -191,19 +227,19 @@ public sealed class PlayerSeat
     public List<CharacterId> Selection { get; } = [];
 
     /// <summary>
-    /// The key the next Group speed order, or move order that regroups, gives its characters' new speed group
-    /// (<see cref="CharacterCold.SpeedGroup"/>). Runtime only, like the groups: not saved and not hashed.
+    /// The key the next new speed group gets (<see cref="CharacterCold.SpeedGroup"/>), counted on the first seat for every seat's groups
+    /// (<see cref="TakeSpeedGroup"/>). Runtime only, like the groups: not saved and not hashed.
     /// </summary>
     public int NextSpeedGroup { get; set; }
 
     /// <summary>
-    /// A speed group key no other seat's keys equal (a group's members all slow to its slowest, so two seats must not share a key): seat 0's are the
-    /// counter as it always was, another seat's carry its number above the counter's first 24 bits.
+    /// A speed group key no other group has, whichever seat's (a group's members all slow to its slowest, so two groups must not share a key). The
+    /// seats share one counter: a key made from the seat's number went below 0, which means no group, from seat 128 on.
     /// </summary>
     internal int TakeSpeedGroup()
     {
-        int counter = NextSpeedGroup++;
-        return Id == 0 ? counter : Id << 24 | counter;
+        var counting = Faction.Roster?.Seats[0] ?? this;
+        return counting.NextSpeedGroup++;
     }
 
     /// <summary>
@@ -294,6 +330,23 @@ public sealed class PlayerSeat
     public string? InspectedBuilding { get; set; }
 
     /// <summary>
+    /// The panels a server last made of <see cref="InspectedBuilding"/> (<see cref="World.PanelsOf"/>); null before the first. Display only: not
+    /// hashed and not saved.
+    /// </summary>
+    internal Publishing.InspectedPanels? KeptPanels { get; set; }
+
+    /// <summary>
+    /// The tick the seat's last command came in at, one that only tells where the player looks left out: a server's kept views of the seat are made
+    /// anew after it. Not hashed and not saved.
+    /// </summary>
+    internal long CommandedTick { get; set; } = long.MinValue / 2;
+
+    /// <summary>
+    /// Per-seat display-only cache of nearby NPC <see cref="World.CanTalk"/> answers (<see cref="Publishing.TalkViews"/>). Not hashed or saved.
+    /// </summary>
+    internal Publishing.TalkCache? TalkCache { get; set; }
+
+    /// <summary>
     /// The characters the pinned inventory windows show (<see cref="ShowInventoryCommand"/>). Display only: not hashed and not saved.
     /// </summary>
     public List<CharacterId> InventoryShown { get; } = [];
@@ -351,7 +404,7 @@ public sealed class PlayerSeat
     IReadOnlySet<string>? _shownInteriors;
 
     /// <summary>
-    /// <see cref="FormationDrag"/> and <see cref="SquadFormations"/> as bits, read and written atomically.
+    /// <see cref="FormationDrag"/>, <see cref="SquadFormations"/> and <see cref="VoiceMuted"/> as bits, read and written atomically.
     /// </summary>
     int _formationBits;
 
@@ -394,6 +447,16 @@ public sealed class PlayerSeat
     }
 
     /// <summary>
+    /// Whether this seat's player has muted their microphone or disabled proximity voice chat. Sent by a remote client; display only: not hashed
+    /// and not saved.
+    /// </summary>
+    public bool VoiceMuted
+    {
+        get => (Volatile.Read(ref _formationBits) & 4) != 0;
+        set => SetFormationBit(4, value);
+    }
+
+    /// <summary>
     /// Sets or clears <paramref name="bit"/> of <see cref="_formationBits"/> atomically.
     /// </summary>
     void SetFormationBit(int bit, bool on)
@@ -417,7 +480,7 @@ public sealed class PlayerSeat
         // Somebody stays selected (the original keeps one of the player's characters selected): when every selected one is gone or dead, the first
         // living one is.
         if (hadSelection && Faction.Exists && !Selection.Any(c => table.TryResolveKept(c, out int slot) && table.Cold(slot) is { DiedTick: < 0 }))
-            for (int i = 0; i < table.HighWater; i++)
+            foreach (int i in table.Slots(ColdColumn.Player))
                 if (table.Next[i].Alive && table.Cold(i) is { IsPlayer: true, DiedTick: < 0 } c && Faction.Includes(c) && !squads.IsIndependent(c.SquadId))
                 {
                     Selection.Clear();

@@ -1,4 +1,5 @@
 using System.Numerics;
+using Meitou.Localisation;
 
 namespace Meitou.Data.Gameplay.Construction;
 
@@ -79,6 +80,14 @@ public enum PlacementFailure : byte
     /// Engine: a code mod's placement rule refused it (docs/modding.md "Placement rules"); the text shown is the mod's.
     /// </summary>
     RefusedByMod,
+    /// <summary>
+    /// Engine: a house (<see cref="PlacementRules.IsHouse"/>) may not stand on or in another building, so every house is a property of its own (#2547).
+    /// </summary>
+    HouseOnBuilding,
+    /// <summary>
+    /// Engine: the server blocks building near roads (<c>--no-road-building</c>; <see cref="PlacementRules.RoadBlockMargin"/>).
+    /// </summary>
+    TooCloseToRoad,
 }
 
 /// <summary>
@@ -106,6 +115,16 @@ public readonly record struct PlacementTown(TownData Town, Vector2 Position)
     /// Whether a player faction owns it now, whatever its record's faction (an outpost of the player's).
     /// </summary>
     public bool PlayerOwned { get; init; }
+
+    /// <summary>
+    /// Whether an allied outpost permits the placing faction to build inside its radius (multiplayer, <c>OutpostBuildAccess</c>).
+    /// </summary>
+    public bool AllyAllowed { get; init; }
+
+    /// <summary>
+    /// A player-built outpost in Clans mode. A placed town's twin still uses the level town rules.
+    /// </summary>
+    public bool ClanOutpost { get; init; }
 
     /// <summary>
     /// Its radius: <see cref="OwnRadius"/>, else the record's.
@@ -137,6 +156,11 @@ public static class PlacementRules
     public const float OutpostRadiusFactor = 2.5f;
 
     /// <summary>
+    /// The minimum radius after an outpost refit. In Clans its exterior clearance stops growing at this size.
+    /// </summary>
+    public const float OutpostStartRadius = 1250;
+
+    /// <summary>
     /// How deep in the town containing it a ghost must stand for that town to be its own instead of the nearest (<b>Verified</b>,
     /// <c>FUN_1404dba40</c>); <see cref="ContainedLenientFactor"/> when the nearest is ruins or a point of interest.
     /// </summary>
@@ -154,6 +178,25 @@ public static class PlacementRules
     public const float MinimumYield = 0.01f;
 
     /// <summary>
+    /// Clearance beyond each road's half-width kept free of exterior buildings when the server sets <c>--no-road-building</c> (25 m = 250 world
+    /// units; 1 m = 10 world units).
+    /// </summary>
+    public const float RoadBlockMargin = 250;
+
+    /// <summary>
+    /// Whether <paramref name="building"/> is subject to the server's no-road-building rule (<c>--no-road-building</c>): anything placed on open
+    /// ground (<paramref name="inOwnedBuilding"/> false) except temporary non-obstacle camp items (no outpost, wall, gate, interior or obstacle path
+    /// mode).
+    /// </summary>
+    public static bool BlocksRoad(BuildingBuildData building, bool inOwnedBuilding)
+    {
+        ArgumentNullException.ThrowIfNull(building);
+        if (inOwnedBuilding) return false;
+
+        return building.CreatesPlayerTown || building.LinksTogether || building.IsWallGate || building.HasInterior || building.PathMode != 0;
+    }
+
+    /// <summary>
     /// The town block of docs/game/buildings-production.md "Placement" (Towns; <b>Verified</b>, <c>FUN_1404dba40</c>): the ghost's town is the
     /// nearest by centre of every town but nest markers, the player's outposts included (<c>FUN_140927f10</c>, type 10). It blocks a building that
     /// creates a player town within 2.5 x its radius (1 x for ruins and points of interest) or <see cref="OutpostMinimumDistance"/> of its centre;
@@ -162,7 +205,8 @@ public static class PlacementRules
     /// outpost is free whatever town lies a little farther; other buildings are blocked only within 1 x the radius of the ghost's town. Null towns
     /// have radius 0 and block only a building that creates a player town, within 2000. No town blocks interior furniture or a node standing in a
     /// building it may be built in (<paramref name="inOwnedBuilding"/>, <see cref="MayBuildIn"/>). <see cref="PlacementFailure.NotOwnedBuilding"/>
-    /// (the second text of the first row) is the host's: it needs the building under the ghost.
+    /// (the second text of the first row) is the host's: it needs the building under the ghost. Clans also checks the player-built outposts
+    /// independently of the level towns (<see cref="Nearest"/>).
     /// </summary>
     public static PlacementFailure TownBlock(
         BuildingBuildData building, Vector2 at, IReadOnlyList<PlacementTown> towns, string playerFactionId, bool inOwnedBuilding = false)
@@ -170,52 +214,96 @@ public static class PlacementRules
         ArgumentNullException.ThrowIfNull(building);
         ArgumentNullException.ThrowIfNull(towns);
         if (inOwnedBuilding && (building.IsInteriorFurniture || building.IsNode)) return PlacementFailure.None;
-        if (Nearest(towns, at) is not { } nearest) return PlacementFailure.None;
+
+        var (closest, blocked) = Nearest(towns, at, playerFactionId, building.CreatesPlayerTown);
+        if (blocked) return PlacementFailure.TooCloseToTown;
+        if (closest is not { } nearest) return PlacementFailure.None;
 
         bool lenient = nearest.Town.Type is TownType.Ruins or TownType.PointOfInterest;
         bool close = Vector2.DistanceSquared(at, nearest.Position) < Square(OutpostMinimumDistance);
         bool near = close || Within(nearest, at, lenient ? 1 : OutpostRadiusFactor);
 
         float depth = lenient ? ContainedLenientFactor : ContainedFactor;
-        var town = Containing(towns, at, playerFactionId) is { } holder && Within(holder, at, depth) ? holder : nearest;
-        if (!near || IsPlayers(town, playerFactionId)) return PlacementFailure.None;
+        bool insideOwnOutpost = nearest.OwnRadius is not null && MayBuildAt(nearest, at, playerFactionId) && Within(nearest, at, 1);
+        var town = Containing(towns, at, playerFactionId, skipForeignOutposts: insideOwnOutpost) is { } holder && Within(holder, at, depth)
+            ? holder
+            : nearest;
+        if (!near || MayBuildAt(town, at, playerFactionId)) return PlacementFailure.None;
         if (!building.CreatesPlayerTown && !Within(town, at, 1)) return PlacementFailure.None;
 
         return PlacementFailure.TooCloseToTown;
     }
 
     /// <summary>
-    /// The town nearest <paramref name="at"/> by centre, nest markers left out (<c>FUN_140927f10</c>); null when there is none.
+    /// How far another clan's outpost blocks an exterior placement. Town-making buildings keep the starting outpost's clearance from
+    /// the edge even as the town grows. Other buildings stop at the edge itself.
     /// </summary>
-    static PlacementTown? Nearest(IReadOnlyList<PlacementTown> towns, Vector2 at)
+    public static float ClanBlockRadius(float radius, bool createsPlayerTown)
+    {
+        if (!createsPlayerTown) return radius;
+
+        float margin = MathF.Min(radius, OutpostStartRadius) * (OutpostRadiusFactor - 1);
+        return MathF.Max(OutpostMinimumDistance, radius + margin);
+    }
+
+    /// <summary>
+    /// The town nearest by centre for the level check (<c>FUN_140927f10</c>), and the independent Clans decision. Inside overlapping
+    /// outposts the nearest containing centre decides access. Outside them every foreign buffer counts, even behind a nearer town.
+    /// Only a usable clan outpost can stand in for the player's town in the level check.
+    /// </summary>
+    static (PlacementTown? Nearest, bool Blocked) Nearest(
+        IReadOnlyList<PlacementTown> towns, Vector2 at, string playerFactionId, bool createsPlayerTown)
     {
         PlacementTown? best = null;
         float bestDistance = float.MaxValue;
+        float insideDistance = float.MaxValue;
+        bool? deniedInside = null;
+        bool inBuffer = false;
+
         foreach (var town in towns)
         {
             if (town.Town.Type == TownType.NestMarker) continue;
 
             float distance = Vector2.DistanceSquared(at, town.Position);
+            if (town.ClanOutpost)
+            {
+                bool allowed = MayBuildAt(town, at, playerFactionId);
+                if (distance < insideDistance && distance < Square(town.Radius))
+                {
+                    insideDistance = distance;
+                    deniedInside = !allowed;
+                }
+
+                if (!allowed)
+                {
+                    if (distance < Square(ClanBlockRadius(town.Radius, createsPlayerTown))) inBuffer = true;
+                    continue;
+                }
+            }
+
             if (distance >= bestDistance) continue;
 
             best = town;
             bestDistance = distance;
         }
 
-        return best;
+        return (best, deniedInside ?? inBuffer);
     }
 
     /// <summary>
     /// The town whose radius holds <paramref name="at"/> nearest by centre among those no player faction owns, nests and nest markers left out
-    /// (<c>FUN_140928890</c> with its player filter); null when there is none (the original's <c>NO_TOWN</c>, which has no town to give).
+    /// (<c>FUN_140928890</c> with its player filter); null when there is none (the original's <c>NO_TOWN</c>, which has no town to give). When
+    /// <paramref name="skipForeignOutposts"/> is set (multiplayer: <paramref name="at"/> is already strictly inside the player's own nearer outpost),
+    /// another player faction's wider outpost cannot override it, while level towns still block.
     /// </summary>
-    static PlacementTown? Containing(IReadOnlyList<PlacementTown> towns, Vector2 at, string playerFactionId)
+    static PlacementTown? Containing(IReadOnlyList<PlacementTown> towns, Vector2 at, string playerFactionId, bool skipForeignOutposts)
     {
         PlacementTown? best = null;
         float bestDistance = float.MaxValue;
         foreach (var town in towns)
         {
-            if (town.Town.Type is TownType.Nest or TownType.NestMarker || IsPlayers(town, playerFactionId)) continue;
+            if (town.ClanOutpost || town.Town.Type is TownType.Nest or TownType.NestMarker || MayBuildAt(town, at, playerFactionId)) continue;
+            if (skipForeignOutposts && town.OwnRadius is not null) continue;
 
             float distance = Vector2.DistanceSquared(at, town.Position);
             if (distance > Square(town.Radius) || distance >= bestDistance) continue;
@@ -241,9 +329,25 @@ public static class PlacementRules
         town.PlayerOwned || playerFactionId.Length > 0 && town.Town.Faction == playerFactionId;
 
     /// <summary>
+    /// Whether the placing faction may build at <paramref name="at"/> in <paramref name="town"/>: its own town, or an allied outpost permitting
+    /// construction when <paramref name="at"/> lies strictly inside its radius (never extending into the exterior buffer zone).
+    /// </summary>
+    static bool MayBuildAt(PlacementTown town, Vector2 at, string playerFactionId) =>
+        IsPlayers(town, playerFactionId) || town.AllyAllowed && Within(town, at, 1);
+
+    /// <summary>
     /// The square of <paramref name="x"/>.
     /// </summary>
     static float Square(float x) => x * x;
+
+    /// <summary>
+    /// Whether the building is a house: it has an interior and is no piece of a wall line (walls, their towers and gates have interiors too).
+    /// </summary>
+    public static bool IsHouse(BuildingBuildData building)
+    {
+        ArgumentNullException.ThrowIfNull(building);
+        return building.HasInterior && !building.LinksTogether;
+    }
 
     /// <summary>
     /// Whether a ghost may stand in a level building (<b>Verified</b> by decompile, <c>FUN_1404d69c0</c>): one a player faction owns; else, for a
@@ -321,22 +425,24 @@ public static class PlacementRules
     public static string Message(PlacementFailure failure) => failure switch
     {
         PlacementFailure.None => "",
-        PlacementFailure.TooCloseToTown => "Can't build too close to another town.",
-        PlacementFailure.NotOwnedBuilding => "Can't place in a building you don't own.",
-        PlacementFailure.NoResources => "No resources at this location, mining would be pointless.",
-        PlacementFailure.CropWillNotGrow => "This crop will not grow in this environment.",
-        PlacementFailure.InsideIncomplete => "Cannot build inside incomplete buildings.",
-        PlacementFailure.MustBeOutside => "Must be placed outside or on a roof.",
-        PlacementFailure.MustBeInside => "Must be placed inside a building.",
-        PlacementFailure.NeedsSnapNode => "Can only be placed on certain locations (marked by blue nodes).",
-        PlacementFailure.TooCloseToBuilding => "Too close to another building.",
-        PlacementFailure.NoValidUsageNodes => "No valid usage nodes.",
-        PlacementFailure.CharactersInTheWay => "There are characters in the way.",
-        PlacementFailure.BlocksUseNodes => "The building blocks another building use nodes.",
-        PlacementFailure.InvalidGround => "The building has one or more parts on invalid ground.",
-        PlacementFailure.InvalidFloor => "Invalid placing floor number.",
-        PlacementFailure.NotLevel => "Ground needs to be more level.",
-        PlacementFailure.NotAvailable => "That building is not available yet.",
+        PlacementFailure.TooCloseToTown => Loc.Tr("Can't build too close to another town."),
+        PlacementFailure.NotOwnedBuilding => Loc.Tr("Can't place in a building you don't own."),
+        PlacementFailure.NoResources => Loc.Tr("No resources at this location, mining would be pointless."),
+        PlacementFailure.CropWillNotGrow => Loc.Tr("This crop will not grow in this environment."),
+        PlacementFailure.InsideIncomplete => Loc.Tr("Cannot build inside incomplete buildings."),
+        PlacementFailure.MustBeOutside => Loc.Tr("Must be placed outside or on a roof."),
+        PlacementFailure.MustBeInside => Loc.Tr("Must be placed inside a building."),
+        PlacementFailure.NeedsSnapNode => Loc.Tr("Can only be placed on certain locations (marked by blue nodes)."),
+        PlacementFailure.TooCloseToBuilding => Loc.Tr("Too close to another building."),
+        PlacementFailure.NoValidUsageNodes => Loc.Tr("No valid usage nodes."),
+        PlacementFailure.CharactersInTheWay => Loc.Tr("There are characters in the way."),
+        PlacementFailure.BlocksUseNodes => Loc.Tr("The building blocks another building use nodes."),
+        PlacementFailure.InvalidGround => Loc.Tr("The building has one or more parts on invalid ground."),
+        PlacementFailure.InvalidFloor => Loc.Tr("Invalid placing floor number."),
+        PlacementFailure.NotLevel => Loc.Tr("Ground needs to be more level."),
+        PlacementFailure.NotAvailable => Loc.Tr("That building is not available yet."),
+        PlacementFailure.HouseOnBuilding => Loc.Tr("Can't build a house on another building."),
+        PlacementFailure.TooCloseToRoad => Loc.Tr("Can't build too close to a road."),
         _ => "",
     };
 }

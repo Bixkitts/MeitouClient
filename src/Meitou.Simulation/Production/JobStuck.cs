@@ -68,10 +68,14 @@ public enum JobStuckKind : byte
     /// A follow job's character has left the world; one only down, or a loaded one not found yet, is no cause.
     /// </summary>
     NoOneToFollow,
+    /// <summary>
+    /// The clan that owns or rents the job's building (<see cref="JobStuck.Item"/>: its name) is offline, on a server that freezes its base.
+    /// </summary>
+    OwnerOffline,
 }
 
 /// <summary>
-/// A job's stuck cause (<see cref="JobStuckKind"/>) and the shown name of the item it names (null: none), set where the job pass decides the job
+/// A job's stuck cause (<see cref="JobStuckKind"/>) and the shown name of the item or clan it names (null: none), set where the job pass decides the job
 /// cannot run (<see cref="Ai.DecisionCheck"/>); its text is made only when shown (<see cref="Text"/>).
 /// </summary>
 public readonly record struct JobStuck(JobStuckKind Kind, string? Item = null)
@@ -101,13 +105,14 @@ public readonly record struct JobStuck(JobStuckKind Kind, string? Item = null)
         JobStuckKind.StorageFull => Loc.Tr("{1} storage is full.", Item),
         JobStuckKind.Leftovers => Loc.Tr("Leftovers block an input."),
         JobStuckKind.NoOneToFollow => Loc.Tr("There is no one to follow."),
+        JobStuckKind.OwnerOffline => Loc.Tr("{1} is offline.", Item),
         _ => "",
     };
 
     /// <summary>
     /// The failure line of <paramref name="state"/> (<see cref="StateFailureLines"/>) in the player's language.
     /// </summary>
-    static string StateLine(StateType state) => StateFailureLines.Of(state) is { } line ? Loc.Tr(line) : "";
+    internal static string StateLine(StateType state) => StateFailureLines.Of(state) is { } line ? Loc.Tr(line) : "";
 }
 
 /// <summary>

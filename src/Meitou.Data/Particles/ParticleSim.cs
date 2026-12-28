@@ -44,15 +44,45 @@ public struct ParticleInstance
 }
 
 /// <summary>
-/// What a simulation reads from outside, per update: the wind (units per second in x and z) and a multiplier on every emission rate.
+/// What a simulation reads from outside, per update: the wind velocity and its unit direction (x and z), whether this update pushes the wind onto
+/// the system, and a multiplier on every emission rate.
 /// </summary>
 public readonly record struct ParticleEnvironment(
-    Vector2 Wind, float WindSpeedMultiplier, float EmissionScale, bool WindAffected, bool WindDirectionEmission)
+    Vector2 Wind, Vector2 WindDirection, float WindSpeedMultiplier, float EmissionScale, bool WindAffected, bool WindDirectionEmission,
+    bool ApplyWind)
 {
+    /// <summary>
+    /// The signature before the wind direction and the push flag: the direction is taken from <paramref name="wind"/> when it has a length, and
+    /// the wind is not pushed.
+    /// </summary>
+    public ParticleEnvironment(Vector2 wind, float windSpeedMultiplier, float emissionScale, bool windAffected, bool windDirectionEmission)
+        : this(wind, UnitDirection(wind), windSpeedMultiplier, emissionScale, windAffected, windDirectionEmission, false)
+    {
+    }
+
+    /// <summary>
+    /// The deconstruction before the wind direction and the push flag.
+    /// </summary>
+    public void Deconstruct(out Vector2 wind, out float windSpeedMultiplier, out float emissionScale, out bool windAffected,
+        out bool windDirectionEmission)
+    {
+        wind = Wind;
+        windSpeedMultiplier = WindSpeedMultiplier;
+        emissionScale = EmissionScale;
+        windAffected = WindAffected;
+        windDirectionEmission = WindDirectionEmission;
+    }
+
+    /// <summary>
+    /// The one way to make a wind vector a unit direction: <paramref name="wind"/> normalised, +x when it has no length (the weather's wind state
+    /// keeps a direction at speed 0).
+    /// </summary>
+    public static Vector2 UnitDirection(Vector2 wind) => wind.LengthSquared() > 1e-12f ? Vector2.Normalize(wind) : Vector2.UnitX;
+
     /// <summary>
     /// No wind and every emission at its script rate.
     /// </summary>
-    public static readonly ParticleEnvironment None = new(Vector2.Zero, 1, 1, false, false);
+    public static readonly ParticleEnvironment None = new(Vector2.Zero, Vector2.UnitX, 1, 1, false, false, false);
 }
 
 /// <summary>
@@ -148,6 +178,10 @@ public sealed class ParticleSimulation
     /// </summary>
     public float Time { get; private set; }
     /// <summary>
+    /// Whether <see cref="ApplyWind"/> has run once. The effect registers with the weather when it starts and is pushed the current wind then.
+    /// </summary>
+    bool _windApplied;
+    /// <summary>
     /// How many particles all techniques hold now.
     /// </summary>
     public int ParticleCount => _techniques.Sum(t => t.Count);
@@ -204,6 +238,10 @@ public sealed class ParticleSimulation
         /// Whether at least one particle was emitted in the current <c>duration</c> cycle.
         /// </summary>
         public bool CycleEmitted;
+        /// <summary>
+        /// The unit direction particles leave along, before the cone.
+        /// </summary>
+        public Vector3 EmissionDirection;
     }
 
     /// <summary>
@@ -219,6 +257,11 @@ public sealed class ParticleSimulation
         /// Each emitter's state, in the technique's emitter order.
         /// </summary>
         public readonly EmitterState[] Emitters;
+        /// <summary>
+        /// Each affector's live force, starting at the script <c>force_vector</c>. A wind push replaces the force of a <c>LinearForce</c> whose name
+        /// contains <c>Wind</c>.
+        /// </summary>
+        public readonly Vector3[] Forces;
         /// <summary>
         /// The most particles the pool holds: the technique's visual quota.
         /// </summary>
@@ -267,6 +310,18 @@ public sealed class ParticleSimulation
         /// The technique's step count, mixed into the per-step hashes.
         /// </summary>
         public uint Step;
+        /// <summary>
+        /// Last step's vortex axis and centre (for <see cref="Collect"/> draw-ahead extrapolation on throttled units).
+        /// </summary>
+        public Vector3 VortexAxis, VortexCentre;
+        /// <summary>
+        /// Last step's vortex angular speed in radians per second (0 when no vortex ran).
+        /// </summary>
+        public float VortexOmega;
+        /// <summary>
+        /// Emitter exclusion mask of the last vortex affector (null when none are excluded).
+        /// </summary>
+        public bool[]? VortexExcluded;
 
         /// <summary>
         /// An empty pool for <paramref name="def"/>, sized for its first particles.
@@ -274,7 +329,11 @@ public sealed class ParticleSimulation
         public TechniqueState(PuTechniqueDef def)
         {
             Def = def;
-            Emitters = [.. def.Emitters.Select(_ => new EmitterState())];
+            Emitters = [.. def.Emitters.Select(e => new EmitterState
+            {
+                EmissionDirection = e.Direction.LengthSquared() > 1e-12f ? Vector3.Normalize(e.Direction) : Vector3.UnitY,
+            })];
+            Forces = [.. def.Affectors.Select(a => a.Force)];
             RandomiserClock = new float[def.Affectors.Count];
             HasGravity = def.Affectors.Any(a => a.Type == PuAffectorType.Gravity);
             Capacity = Math.Max(def.VisualQuota, 0);
@@ -372,11 +431,25 @@ public sealed class ParticleSimulation
     }
 
     /// <summary>
+    /// Pushes the wind onto the emitters and the <c>Wind</c> linear forces when the weather asks, and once when the system starts
+    /// (docs/formats/weather.md "Wind on effects").
+    /// </summary>
+    public void PushWind(in ParticleEnvironment env)
+    {
+        if (!env.WindAffected) return;
+        if (_windApplied && !env.ApplyWind) return;
+
+        _windApplied = true;
+        ApplyWind(env);
+    }
+
+    /// <summary>
     /// The system's fast-forward (<c>fast_forward time interval</c>) or <paramref name="seconds"/> when given: steps in the interval's size so a
     /// system starts with its particles in place.
     /// </summary>
     public void Prewarm(float seconds, in ParticleEnvironment environment, float interval = 1f / 30)
     {
+        PushWind(environment);
         for (float t = 0; t < seconds; t += interval) Advance(Math.Min(interval, seconds - t), environment);
     }
 
@@ -400,7 +473,7 @@ public sealed class ParticleSimulation
             if (!EmissionStopped) Emit(t, dt, env);
             Age(t, dt);
             Affect(t, dt, env);
-            Move(t, dt, env);
+            Move(t, dt);
             Observe(t, dt);
         }
     }
@@ -431,7 +504,7 @@ public sealed class ParticleSimulation
             int n = Requested(def, st, rate, unscaled, dt);
             if (Expired(def, st, dt)) continue;
 
-            for (; n > 0 && t.Count < t.Capacity; n--) Spawn(t, e, def, env);
+            for (; n > 0 && t.Count < t.Capacity; n--) Spawn(t, e, def);
         }
     }
 
@@ -529,20 +602,13 @@ public sealed class ParticleSimulation
     /// <summary>
     /// Makes one particle of emitter <paramref name="e"/>: its place, direction, speed, life, size, colour and seed.
     /// </summary>
-    void Spawn(TechniqueState t, int emitterIndex, PuEmitterDef e, in ParticleEnvironment env)
+    void Spawn(TechniqueState t, int emitterIndex, PuEmitterDef e)
     {
         var scale = Scale;
         Vector3 offset = SpawnOffset(e, scale);
         var direction = e.AutoDirection && offset.LengthSquared() > 1e-12f ? Vector3.Normalize(offset)
-            : Cone(e.Direction.LengthSquared() > 1e-12f ? Vector3.Normalize(e.Direction) : Vector3.UnitY, e.Angle.Evaluate(0, _random));
+            : Cone(t.Emitters[emitterIndex].EmissionDirection, e.Angle.Evaluate(0, _random));
         if (!Orientation.IsIdentity && !KeepLocal) direction = Vector3.Transform(direction, Orientation);
-
-        if (env.WindDirectionEmission && env.Wind.LengthSquared() > 1e-6f)
-        {
-            float horizontal = MathF.Sqrt(direction.X * direction.X + direction.Z * direction.Z);
-            var w = Vector2.Normalize(env.Wind) * horizontal;
-            direction = new Vector3(w.X, direction.Y, w.Y);
-        }
 
         // The emitter's attributes are read at the system's age (Verified, the plugin's _initParticleVelocity / TimeToLive / Dimensions).
         float speed = e.Velocity.Evaluate(Time, _random) * ScaleVelocity;
@@ -665,10 +731,8 @@ public sealed class ParticleSimulation
         {
             if (a.Type != PuAffectorType.TextureRotator || !a.Enabled || a.ExcludedEmitters.Contains(e.Name)) continue;
 
-            // Degrees and degrees per second (Observed: the scripts use 0..360 for the start and small numbers for the speed).
-            if (a.Rotation is not null) t.Rotation[i] = a.Rotation.Evaluate(0, _random) * (MathF.PI / 180);
-            if (a.RotationSpeed is not null)
-                t.RotationSpeed[i] = a.RotationSpeed.Evaluate(0, _random) * (MathF.PI / 180);
+            t.Rotation[i] = a.Rotation?.Evaluate(Time, _random) ?? 0;
+            t.RotationSpeed[i] = TextureRotationSpeed(a, 0);
             break;
         }
     }
@@ -710,18 +774,24 @@ public sealed class ParticleSimulation
     }
 
     /// <summary>
+    /// Delegate invoked for a particle index slice <c>[lo, hi)</c> with caller-provided value state to avoid per-frame closure allocations.
+    /// </summary>
+    delegate void RangeBody<TState>(int lo, int hi, in TState state);
+
+    /// <summary>
     /// Runs <paramref name="body"/> over 0..<paramref name="count"/>: at once below <see cref="ParallelThreshold"/>, else in 1024-particle chunks on
     /// the thread pool.
     /// </summary>
-    static void ForRange(int count, Action<int, int> body)
+    static void ForRange<TState>(int count, in TState state, RangeBody<TState> body)
     {
         if (count < ParallelThreshold)
         {
-            body(0, count);
+            body(0, count, in state);
             return;
         }
         const int chunk = 1024;
-        Parallel.For(0, (count + chunk - 1) / chunk, c => body(c * chunk, Math.Min((c + 1) * chunk, count)));
+        var captured = state;
+        Parallel.For(0, (count + chunk - 1) / chunk, c => body(c * chunk, Math.Min((c + 1) * chunk, count), in captured));
     }
 
     /// <summary>
@@ -730,6 +800,8 @@ public sealed class ParticleSimulation
     /// </summary>
     void Affect(TechniqueState t, float dt, in ParticleEnvironment env)
     {
+        t.VortexOmega = 0;
+        t.VortexExcluded = null;
         var affectors = t.Def.Affectors;
         var emitters = t.Def.Emitters;
         for (int k = 0; k < affectors.Count; k++)
@@ -752,10 +824,10 @@ public sealed class ParticleSimulation
                     AffectScale(t, a, excluded, n, dt);
                     break;
                 case PuAffectorType.TextureRotator:
-                    AffectTextureRotator(t, excluded, n, dt);
+                    AffectTextureRotator(t, a, excluded, n, dt);
                     break;
                 case PuAffectorType.LinearForce:
-                    AffectLinearForce(t, a, excluded, n, dt);
+                    AffectLinearForce(t, a, t.Forces[k], excluded, n, dt);
                     break;
                 case PuAffectorType.Vortex:
                     AffectVortex(t, a, excluded, n, dt);
@@ -781,8 +853,11 @@ public sealed class ParticleSimulation
     /// </summary>
     static void AffectColour(TechniqueState t, PuAffectorDef a, bool[]? excluded, int n)
     {
-        ForRange(n, (lo, hi) =>
+        ForRange(n, (t, a, excluded), static (int lo, int hi, in (TechniqueState t, PuAffectorDef a, bool[]? excluded) s) =>
         {
+            var t = s.t;
+            var a = s.a;
+            var excluded = s.excluded;
             for (int i = lo; i < hi; i++)
             {
                 if (excluded?[t.Emitter[i]] == true) continue;
@@ -801,16 +876,21 @@ public sealed class ParticleSimulation
     /// </summary>
     void AffectScale(TechniqueState t, PuAffectorDef a, bool[]? excluded, int n, float dt)
     {
-        ForRange(n, (lo, hi) =>
+        var scaleStep = Scale * (dt * Size);
+        ForRange(n, (t, a, excluded, scaleStep, Time), static (int lo, int hi, in (TechniqueState t, PuAffectorDef a, bool[]? excluded, Vector3 s, float time) st) =>
         {
+            var t = st.t;
+            var a = st.a;
+            var excluded = st.excluded;
+            var s = st.s;
+            float time = st.time;
             for (int i = lo; i < hi; i++)
             {
                 if (excluded?[t.Emitter[i]] == true) continue;
                 // The scale is a rate: units per second, times the system scale, added to the size; xyz_scale alone when it is
                 // given, else x / y / z; read at the life fraction or the system's age. A size that would not stay above 0 is
                 // left as it was (Verified, the plugin's ScaleAffector::_affect and setOwnDimensions).
-                float f = a.SinceStartSystem ? Time : t.Age[i] / t.Life[i];
-                var s = Scale * (dt * Size);
+                float f = a.SinceStartSystem ? time : t.Age[i] / t.Life[i];
                 float rx, ry, rz;
                 if (a.ScaleXyz is not null) rx = ry = rz = a.ScaleXyz.Evaluate(f);
                 else
@@ -824,35 +904,49 @@ public sealed class ParticleSimulation
     }
 
     /// <summary>
-    /// The texture rotator: turns the particle's texture by its own rotation speed.
+    /// The plugin samples angular velocity in radians per second at the particle's life fraction.
     /// </summary>
-    static void AffectTextureRotator(TechniqueState t, bool[]? excluded, int n, float dt)
+    float TextureRotationSpeed(PuAffectorDef a, float fraction) => a.RotationSpeed?.Evaluate(fraction, _random) ?? 10;
+
+    /// <summary>
+    /// Only use_own_rotation keeps the speed sampled on emission. Sample in particle order for the simulation's seeded random stream.
+    /// </summary>
+    void AffectTextureRotator(TechniqueState t, PuAffectorDef a, bool[]? excluded, int n, float dt)
     {
-        ForRange(n, (lo, hi) =>
+        for (int i = 0; i < n; i++)
         {
-            for (int i = lo; i < hi; i++)
-                if (excluded?[t.Emitter[i]] != true) t.Rotation[i] += t.RotationSpeed[i] * dt;
-        });
+            if (excluded?[t.Emitter[i]] == true) continue;
+
+            if (!a.UseOwnRotation) t.RotationSpeed[i] = TextureRotationSpeed(a, t.Age[i] / t.Life[i]);
+
+            t.Rotation[i] += t.RotationSpeed[i] * dt;
+            if (t.Rotation[i] > MathF.Tau) t.Rotation[i] -= MathF.Tau;
+        }
     }
 
     /// <summary>
     /// The linear force: adds the force to the velocity, or with <c>average</c> moves the velocity halfway to it.
     /// </summary>
-    static void AffectLinearForce(TechniqueState t, PuAffectorDef a, bool[]? excluded, int n, float dt)
+    static void AffectLinearForce(TechniqueState t, PuAffectorDef a, Vector3 force, bool[]? excluded, int n, float dt)
     {
-        var f = a.Force * dt;
+        var f = force * dt;
         bool average = a.AverageForce;
-        ForRange(n, (lo, hi) =>
+        ForRange(n, (t, force, f, excluded, average), static (int lo, int hi, in (TechniqueState t, Vector3 force, Vector3 f, bool[]? excluded, bool average) s) =>
         {
+            var t = s.t;
+            var force = s.force;
+            var f = s.f;
+            var excluded = s.excluded;
+            bool average = s.average;
             for (int i = lo; i < hi; i++)
             {
                 if (excluded?[t.Emitter[i]] == true) continue;
                 if (average)
                 {
                     // "average": the velocity moves halfway towards the force vector's direction at its strength
-                    t.Vx[i] = (t.Vx[i] + a.Force.X) * 0.5f;
-                    t.Vy[i] = (t.Vy[i] + a.Force.Y) * 0.5f;
-                    t.Vz[i] = (t.Vz[i] + a.Force.Z) * 0.5f;
+                    t.Vx[i] = (t.Vx[i] + force.X) * 0.5f;
+                    t.Vy[i] = (t.Vy[i] + force.Y) * 0.5f;
+                    t.Vz[i] = (t.Vz[i] + force.Z) * 0.5f;
                 }
                 else
                 {
@@ -865,19 +959,63 @@ public sealed class ParticleSimulation
     }
 
     /// <summary>
+    /// One weather wind push (<c>FUN_1404077c0</c>, <c>FUN_140407610</c>): with <c>wind direction emission</c>, each emitter keeps its script Y and
+    /// takes the unit wind's X and Z, then normalises it (without writing it back as the original, so repeated pushes during a wind change do not
+    /// collapse Y toward 0 and flatten <c>Furnace_smoke</c>, #3159); each <c>LinearForce</c> whose name contains <c>Wind</c> gets the wind
+    /// direction times the speed times <c>wind speed mult</c>.
+    /// </summary>
+    void ApplyWind(in ParticleEnvironment env)
+    {
+        var wind = ParticleEnvironment.UnitDirection(env.WindDirection);
+        var force = new Vector3(wind.X, 0, wind.Y) * (env.Wind.Length() * env.WindSpeedMultiplier);
+        foreach (var t in _techniques)
+        {
+            if (env.WindDirectionEmission)
+            {
+                var emitters = t.Def.Emitters;
+                for (int e = 0; e < t.Emitters.Length; e++)
+                {
+                    var rewritten = new Vector3(wind.X, emitters[e].Direction.Y, wind.Y);
+                    if (rewritten.LengthSquared() > 1e-12f) rewritten = Vector3.Normalize(rewritten);
+                    t.Emitters[e].EmissionDirection = rewritten;
+                }
+            }
+
+            var affectors = t.Def.Affectors;
+            for (int k = 0; k < affectors.Count; k++)
+            {
+                var a = affectors[k];
+                if (a.Type == PuAffectorType.LinearForce && a.Name.Contains("Wind", StringComparison.Ordinal)) t.Forces[k] = force;
+            }
+        }
+    }
+
+    /// <summary>
     /// The vortex: turns the particle's position and velocity about the affector's axis.
     /// </summary>
     void AffectVortex(TechniqueState t, PuAffectorDef a, bool[]? excluded, int n, float dt)
     {
-        var axis = a.Axis.LengthSquared() > 1e-12f ? Vector3.Normalize(a.Axis) : Vector3.UnitY;
+        float axisLen = a.Axis.Length();
+        if (axisLen <= 1e-6f) return;
+        var axis = a.Axis / axisLen;
         var centre = Origin + a.Position * Scale;
         if (Local(t)) centre = a.Position * Scale;
-        // The plugin's VortexAffector::_preProcessParticles (Verified): once per update the angle is the rotation speed (radians a
-        // second) read at the SYSTEM's age (a dyn_random draws anew each update), times the step. _affect then turns every
-        // particle's place about the affector's position, and its velocity, by it.
-        var q = Quaternion.CreateFromAxisAngle(axis, (a.RotationSpeed?.Evaluate(Time, _random) ?? 0) * dt);
-        ForRange(n, (lo, hi) =>
+        // The plugin's VortexAffector::setRotationVector / _preProcessParticles (Verified, Plugin_ParticleUniverse_x64.dll) keeps rotation_axis
+        // unnormalised and passes it to Ogre::Quaternion::FromAngleAxis (OgreMain_x64.dll, also unnormalised), so the effective angular rate scales
+        // by |axis| (Permanent-dust-storm and DesertCloudStorm use rotation_axis 0 0.004 0 with rotation_speed up to 2.99 -> ~0.012 rad/s).
+        // Multiplying omega by |axis| on the unit axis matches that rate while keeping rigid unit-quaternion steps during catch-up.
+        float omega = (a.RotationSpeed?.Evaluate(Time, _random) ?? 0) * axisLen;
+        t.VortexAxis = axis;
+        t.VortexCentre = centre;
+        t.VortexOmega = omega;
+        t.VortexExcluded = excluded;
+        var q = Quaternion.CreateFromAxisAngle(axis, omega * dt);
+        ForRange(n, (t, excluded, centre, q), static (int lo, int hi, in (TechniqueState t, bool[]? excluded, Vector3 centre, Quaternion q) s) =>
         {
+            var t = s.t;
+            var excluded = s.excluded;
+            var centre = s.centre;
+            var q = s.q;
             for (int i = lo; i < hi; i++)
             {
                 if (excluded?[t.Emitter[i]] == true) continue;
@@ -905,8 +1043,12 @@ public sealed class ParticleSimulation
         var centre = (Local(t) ? Vector3.Zero : Origin) + a.Position * Scale;
         float g = a.Strength?.Evaluate(0) ?? 0;
         float pull = ScaleVelocity * ScaleVelocity * g * a.MassAffector * dt;
-        ForRange(n, (lo, hi) =>
+        ForRange(n, (t, excluded, centre, pull), static (int lo, int hi, in (TechniqueState t, bool[]? excluded, Vector3 centre, float pull) s) =>
         {
+            var t = s.t;
+            var excluded = s.excluded;
+            var centre = s.centre;
+            float pull = s.pull;
             for (int i = lo; i < hi; i++)
             {
                 if (excluded?[t.Emitter[i]] == true) continue;
@@ -929,15 +1071,18 @@ public sealed class ParticleSimulation
     static void AffectJet(TechniqueState t, PuAffectorDef a, bool[]? excluded, int n, float dt)
     {
         float acc = a.Strength?.Evaluate(0) ?? 0;
-        ForRange(n, (lo, hi) =>
+        ForRange(n, (t, excluded, acc * dt), static (int lo, int hi, in (TechniqueState t, bool[]? excluded, float step) s) =>
         {
+            var t = s.t;
+            var excluded = s.excluded;
+            float step = s.step;
             for (int i = lo; i < hi; i++)
             {
                 if (excluded?[t.Emitter[i]] == true) continue;
                 var v = new Vector3(t.Vx[i], t.Vy[i], t.Vz[i]);
                 float len = v.Length();
                 if (len < 1e-4f) continue;
-                v += v / len * acc * dt;
+                v += v / len * step;
                 t.Vx[i] = v.X;
                 t.Vy[i] = v.Y;
                 t.Vz[i] = v.Z;
@@ -952,8 +1097,13 @@ public sealed class ParticleSimulation
     {
         // force_vector · sin(2π f t) with f between min and max frequency by the particle's own seed (Unknown: the exact form).
         float tt = Time;
-        ForRange(n, (lo, hi) =>
+        ForRange(n, (t, a, excluded, tt, dt), static (int lo, int hi, in (TechniqueState t, PuAffectorDef a, bool[]? excluded, float tt, float dt) s) =>
         {
+            var t = s.t;
+            var a = s.a;
+            var excluded = s.excluded;
+            float tt = s.tt;
+            float dt = s.dt;
             for (int i = lo; i < hi; i++)
             {
                 if (excluded?[t.Emitter[i]] == true) continue;
@@ -995,8 +1145,14 @@ public sealed class ParticleSimulation
         bool kick = a.RandomDirection;
         var dev = a.MaxDeviation * (kick ? ScaleVelocity * rate : rate);
         var place = kick ? Vector3.One : Scale;
-        ForRange(n, (lo, hi) =>
+        ForRange(n, (t, excluded, step, kick, dev, place), static (int lo, int hi, in (TechniqueState t, bool[]? excluded, uint step, bool kick, Vector3 dev, Vector3 place) st) =>
         {
+            var t = st.t;
+            var excluded = st.excluded;
+            uint step = st.step;
+            bool kick = st.kick;
+            var dev = st.dev;
+            var place = st.place;
             for (int i = lo; i < hi; i++)
             {
                 if (excluded?[t.Emitter[i]] == true) continue;
@@ -1037,18 +1193,20 @@ public sealed class ParticleSimulation
     }
 
     /// <summary>
-    /// Moves every particle by its velocity for <paramref name="dt"/>, plus the wind when the environment says the system is wind-affected.
+    /// Moves every particle by its velocity for <paramref name="dt"/>. Wind reaches a wind-affected system through its emitters and its
+    /// <c>Wind</c> linear forces, not by sliding live particles.
     /// </summary>
-    static void Move(TechniqueState t, float dt, in ParticleEnvironment env)
+    static void Move(TechniqueState t, float dt)
     {
-        var wind = env.WindAffected ? env.Wind * env.WindSpeedMultiplier * dt : Vector2.Zero;
-        ForRange(t.Count, (lo, hi) =>
+        ForRange(t.Count, (t, dt), static (int lo, int hi, in (TechniqueState t, float dt) s) =>
         {
+            var t = s.t;
+            float dt = s.dt;
             for (int i = lo; i < hi; i++)
             {
-                t.X[i] += t.Vx[i] * dt + wind.X;
+                t.X[i] += t.Vx[i] * dt;
                 t.Y[i] += t.Vy[i] * dt;
-                t.Z[i] += t.Vz[i] * dt + wind.Y;
+                t.Z[i] += t.Vz[i] * dt;
             }
         });
     }
@@ -1203,23 +1361,34 @@ public sealed class ParticleSimulation
     /// <paramref name="worldOffset"/> is added to every position (the sim keeps small numbers near its own origin; the caller adds where that origin
     /// is).
     /// </summary>
-    /// <param name="ahead">Seconds the particles are drawn ahead along their velocity (time queued but not yet simulated, so a unit stepped at a
-    /// lower rate still moves every frame).</param>
+    /// <param name="ahead">Seconds the particles are drawn ahead along their velocity, vortex orbit and texture rotation (time queued but not
+    /// yet simulated, so a unit stepped at a lower rate still moves smoothly every frame).</param>
     public int Collect(int index, Span<ParticleInstance> destination, Vector3 tint, float alpha, Vector3 worldOffset = default, float ahead = 0)
     {
         var t = _techniques[index];
         int n = Math.Min(t.Count, destination.Length);
         var offset = (Local(t) ? Origin : Vector3.Zero) + worldOffset;
         var turn = KeepLocal ? Orientation : Quaternion.Identity;
+        bool hasAhead = ahead > 1e-6f;
+        bool hasVortex = hasAhead && MathF.Abs(t.VortexOmega) > 1e-6f;
+        var vortexQ = hasVortex ? Quaternion.CreateFromAxisAngle(t.VortexAxis, t.VortexOmega * ahead) : Quaternion.Identity;
         for (int i = 0; i < n; i++)
         {
-            var v = Turned(new Vector3(t.Vx[i], t.Vy[i], t.Vz[i]), turn);
-            float len = v.Length();
+            var p = new Vector3(t.X[i], t.Y[i], t.Z[i]);
+            var v = new Vector3(t.Vx[i], t.Vy[i], t.Vz[i]);
+            if (hasVortex && t.VortexExcluded?[t.Emitter[i]] != true)
+            {
+                p = Vector3.Transform(p - t.VortexCentre, vortexQ) + t.VortexCentre;
+                v = Vector3.Transform(v, vortexQ);
+            }
+            if (hasAhead) p += v * ahead;
+            var turnedV = Turned(v, turn);
+            float len = turnedV.Length();
             destination[i] = new ParticleInstance
             {
-                Position = Turned(new Vector3(t.X[i], t.Y[i], t.Z[i]), turn) + offset + v * ahead,
-                Rotation = t.Rotation[i],
-                Direction = len > 1e-4f ? v / len : Vector3.Zero,
+                Position = Turned(p, turn) + offset,
+                Rotation = t.Rotation[i] + t.RotationSpeed[i] * ahead,
+                Direction = len > 1e-4f ? turnedV / len : Vector3.Zero,
                 Width = t.Width[i],
                 Height = t.Height[i],
                 Depth = t.Depth[i],

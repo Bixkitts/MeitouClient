@@ -32,10 +32,10 @@ public enum EditKind : byte
 /// <summary>
 /// The character editor's result for one character: its new look (a CHARACTER_APPEARANCE, normally a <see cref="CharacterDraft"/> of its current one)
 /// and name. Validated when applied (<see cref="CharacterEditing.Apply"/>): a player character (any with <see cref="AnyCharacter"/>); at creation
-/// only for the local start, a cooperative server's creating seat, or the seat's first clan character, in surgery only beside the <see cref="Surgeon"/> and with the
-/// race and gender unchanged. A null look renames only: an animal's page in the editor offers its name and nothing else (docs/characters.md
-/// "Character editor"). Allowed in every kind: a bought animal is named through the in-play (Recruit) editor; only a creation rename needs the
-/// creation to be open.
+/// only for the local start, a cooperative server's creating seat, or the seat's first clan character, in surgery only with the race and gender
+/// unchanged and, unless it is <see cref="Paid"/>, beside the <see cref="Surgeon"/>. A null look renames only: an animal's page in the editor
+/// offers its name and nothing else (docs/characters.md "Character editor"). Allowed in every kind: a bought animal is named through the in-play
+/// (Recruit) editor; only a creation rename needs the creation to be open.
 /// </summary>
 public sealed record EditCharacter(CharacterId Character, FcsRecord? Appearance, string Name, EditKind Kind) : SimCommand
 {
@@ -50,7 +50,7 @@ public sealed record EditCharacter(CharacterId Character, FcsRecord? Appearance,
     public bool Paid { get; init; }
 
     /// <summary>
-    /// The debug menu's Edit characters window's edit (Meitou only): any character, not only the player's.
+    /// The debug menu's Edit characters window's edit (Meitou only): any character, not only the player's; allows changing race and gender.
     /// </summary>
     public bool AnyCharacter { get; init; }
 }
@@ -58,7 +58,13 @@ public sealed record EditCharacter(CharacterId Character, FcsRecord? Appearance,
 /// <summary>
 /// Ends the new game's character creation: the start's characters cannot be remade any more.
 /// </summary>
-public sealed record FinishCreation : SimCommand;
+public sealed record FinishCreation : SimCommand
+{
+    /// <summary>
+    /// Index in the server's offer for this seat. Zero keeps the original start.
+    /// </summary>
+    public int SpawnTown { get; init; }
+}
 
 /// <summary>
 /// The in-play editor (a surgeon, a recruit's edit, bought animals: the original's mode 1) opened on these characters: their hair grows back.
@@ -134,7 +140,7 @@ public static class CharacterEditing
 
         if (!Admit(world, seat.Faction, data, edit, appearance, slot, look, proposedRace)) return;
 
-        Remake(world, data, edit.Character, slot, cold, appearance, proposedRace);
+        Remake(world, data, edit.Character, slot, cold, appearance, proposedRace, edit.AnyCharacter);
         FinishEdit(world, data, seat, cold, slot, edit);
     }
 
@@ -181,8 +187,10 @@ public static class CharacterEditing
         appearance.References.TryGetValue("race", out var refs) && refs.Count > 0 ? data.Db.Find(refs[0].TargetStringId) : null;
 
     /// <summary>
-    /// Whether the edit of <paramref name="faction"/> may be made: at creation only while the editor is open and to a playable race; a recruit and a
-    /// surgeon keep race and gender; a surgeon must stand by and be paid by the faction (taken here when the dialogue has not taken it).
+    /// Whether the edit of <paramref name="faction"/> may be made: at creation only while the editor is open and to a playable race; the debug
+    /// menu's Edit characters window may change gender and switch to any playable race; a recruit and a surgeon keep race and gender. An unpaid
+    /// surgeon must stand by and is paid here. Surgery the dialogue took the money for is not refused for where the surgeon is now: the original's
+    /// CONFIRM looks at neither the surgeon nor the money (<c>FUN_1405e9f40</c>).
     /// </summary>
     static bool Admit(World world, PlayerFaction faction, PopulationData data, EditCharacter edit, FcsRecord appearance, int slot,
         CharacterAppearance look, GameRecord proposedRace)
@@ -190,21 +198,12 @@ public static class CharacterEditing
         var table = world.Characters;
         bool sameRace = proposedRace.StringId == look.Race.StringId;
         bool sameSex = (appearance.Bools.TryGetValue("sex female", out var f) && f) == look.Female;
-        if (edit.Kind == EditKind.Creation)
-        {
-            bool playable = PlayableRaces.Of(data.Db, faction.CreationRaces)
-                .Any(g => g.Races.Any(r => r.StringId == proposedRace.StringId));
-            if (!playable && !sameRace)
-            {
-                world.Post(faction, $"{proposedRace.ShownName()} is not a playable race.");
-                return false;
-            }
-
-            return true;
-        }
+        if (edit.Kind == EditKind.Creation) return AdmitRaceChange(world, faction, data, proposedRace, sameRace, faction.CreationRaces);
 
         if (edit.Kind == EditKind.Recruit)
         {
+            if (edit.AnyCharacter) return AdmitRaceChange(world, faction, data, proposedRace, sameRace, []);
+
             if (!sameRace || !sameSex)
             {
                 world.Post(faction, "A recruit's race and gender cannot be changed.");
@@ -214,6 +213,15 @@ public static class CharacterEditing
             return true;
         }
 
+        if (!sameRace || !sameSex)
+        {
+            world.Post(faction, "A surgeon cannot change race or gender.");
+            return false;
+        }
+
+        // Paid for before the editor opened: a world that runs on meanwhile (a server's) may have parted the two or killed the surgeon.
+        if (edit.Paid) return true;
+
         if (!table.TryResolveNext(edit.Surgeon, out int surgeon) || !table.IsAlive(edit.Surgeon)
             || System.Numerics.Vector3.Distance(table.Next[surgeon].Position, table.Next[slot].Position) > SurgeonReach)
         {
@@ -221,8 +229,7 @@ public static class CharacterEditing
             return false;
         }
 
-        int? known = edit.Paid ? 0 : SurgeryCost(world, data.Surgeons, edit.Surgeon, table.Cold(surgeon)!);
-        if (known is not { } cost)
+        if (SurgeryCost(world, data.Surgeons, edit.Surgeon, table.Cold(surgeon)!) is not { } cost)
         {
             world.Post(faction, "That is not a surgeon.");
             return false;
@@ -235,93 +242,153 @@ public static class CharacterEditing
             return false;
         }
 
-        if (!sameRace || !sameSex)
-        {
-            world.Post(faction, "A surgeon cannot change race or gender.");
-            return false;
-        }
-
         faction.Money -= cost;
+        if (cost > 0)
+            world.Economy?.Record(world, Trading.EconomyEvent.Cash(world.Tick, Trading.EconomyFlowKind.Outflow,
+                Trading.EconomySource.Surgery, cost, faction.Index, -1));
         return true;
     }
 
     /// <summary>
-    /// The character takes the edited look: a new race's body first (creation), then the look wearing what it wears now.
+    /// Admits a race change when <paramref name="sameRace"/> is true or <paramref name="proposedRace"/> is a playable race allowed by
+    /// <paramref name="only"/> (empty: all playable races).
     /// </summary>
-    static void Remake(World world, PopulationData data, CharacterId id, int slot, CharacterCold cold, FcsRecord appearance, GameRecord proposedRace)
+    static bool AdmitRaceChange(World world, PlayerFaction faction, PopulationData data, GameRecord proposedRace, bool sameRace,
+        IReadOnlyCollection<string> only)
     {
-        var look = cold.Appearance!;
-        var record = data.Appearances?.Sanitize(appearance, proposedRace) ?? CharacterDraft.Copy(appearance);
+        if (sameRace) return true;
 
-        // A new race at creation: a body of that race (fresh parts with the old body's limbs kept on them), its walk and footprint. The stats are kept,
-        // not rolled again nor given the new race's multipliers, as the original's setRace leaves them (a custom start's levels too: #2969).
-        if (proposedRace.StringId != look.Race.StringId)
+        bool playable = PlayableRaces.Of(data.Db, only).Any(g => g.Races.Any(r => r.StringId == proposedRace.StringId));
+        if (!playable)
         {
-            var (raceData, rolled, _) = data.Bodies.Create(proposedRace, data.Db.Find(cold.RecordId), world.Seed, Rng.Key(id));
-            var stats = cold.Stats ?? rolled;
-            var medical = MedicalState.Create(raceData, stats.Strength);
-            if (!raceData.IsRobot && cold.Medical is { } previous) medical.Hunger = previous.Hunger;
-
-            CarryLimbs(cold.Medical, medical);
-            cold.Race = raceData;
-            cold.Stats = stats;
-            cold.Medical = medical;
-            cold.FootprintRadius = raceData.PathfindFootprintRadius;
-            // The top speed follows through the periodic updates, as after the original's setRace (TopSpeedDelay).
-            world.Characters.Next[slot].WalkSpeed = raceData.WalkSpeed;
+            world.Post(faction, $"{proposedRace.ShownName()} is not a playable race.");
+            return false;
         }
 
-        // The look: the new record wearing what the character wears now.
-        var worn = cold.Inventory is { } inventory ? SavedKit.FromInventory(inventory) : [];
-        int seed = look.Loadout?.Seed ?? 0;
-        var kit = SavedKit.LoadoutOf(record, worn, data.Db, seed, null, null);
+        return true;
+    }
 
-        // Stumps and prosthetics stay on the edited look.
-        if (kit is not null) SavedKit.SetLimbs(kit, cold.Medical, data.Db, null);
-        if (kit is not null && data.Appearances?.Create(cold.RecordId, kit, cold.Shaved) is { } updated)
-        {
-            cold.Appearance = updated;
-            cold.LookEdited = true;
-
-            if (cold.HiddenSlots is { Count: > 0 } hidden
-                && SavedKit.LoadoutOf(record, worn, data.Db, seed, null, hidden) is { } ownKit)
-            {
-                SavedKit.SetLimbs(ownKit, cold.Medical, data.Db, hidden);
-                cold.OwnAppearance = data.Appearances.Create(cold.RecordId, ownKit, cold.Shaved);
-            }
-            else
-            {
-                cold.OwnAppearance = null;
-            }
-        }
-        else
+    /// <summary>
+    /// The character takes the edited look: a new race's body first (creation resets medical parts; the cheat editor preserves blood, hunger,
+    /// knockout, stumps and prosthetics, then drops any equipped items the new race cannot use on the ground and refreshes fighter and look).
+    /// </summary>
+    static void Remake(World world, PopulationData data, CharacterId id, int slot, CharacterCold cold, FcsRecord appearance,
+        GameRecord proposedRace, bool cheatEdit)
+    {
+        bool raceChanged = cold.Appearance is { } before && proposedRace.StringId != before.Race.StringId;
+        if (!ApplyAppearance(world, data, id, slot, cold, appearance, proposedRace, keepMedical: cheatEdit))
         {
             world.PostAbout(cold, "The edited look could not be made.");
+            return;
+        }
+
+        if (!cheatEdit || !raceChanged) return;
+
+        DropUnavailableEquipment(world, slot, cold);
+        new CharacterAssembly(data).RefreshEquipment(cold);
+    }
+
+    /// <summary>
+    /// Unequips and drops on the ground in front of <paramref name="cold"/> every equipped item (prosthetics first, then worn gear and weapons)
+    /// that its new race cannot use: any item in a closed section (<see cref="Items.InventoryCommands.SectionClosedFor"/>) or refused by
+    /// <see cref="Items.InventoryCommands.WearableBy"/>.
+    /// </summary>
+    static void DropUnavailableEquipment(World world, int slot, CharacterCold cold)
+    {
+        if (cold.Inventory is not { } inventory) return;
+
+        // Check prosthetics before equipment so legs turning back into stumps are reflected when checking boots.
+        var toDrop = new List<Items.ItemInstance>();
+        foreach (var item in inventory.Items)
+        {
+            if (Items.InventoryCommands.IsLimbSection(item.Section) && !Items.InventoryCommands.WearableBy(item, cold, item.Section))
+                toDrop.Add(item);
+        }
+
+        foreach (var limb in toDrop)
+        {
+            int limbSlot = Items.InventoryCommands.LimbSlotOf(limb.Section);
+            if (cold.Medical?.LimbPart(limbSlot) is { Limb: LimbState.Replaced } part && part.ReplacementItem == limb)
+            {
+                cold.Medical.RemoveReplacement(limbSlot);
+                world.Characters.LimbsChanged.Enqueue((slot, limbSlot, false));
+            }
+
+            inventory.Items.Remove(limb);
+            HeldItems.DropAhead(world, slot, limb);
+        }
+
+        toDrop.Clear();
+        foreach (var item in inventory.Items)
+        {
+            if (!Items.InventoryCommands.IsEquipmentSection(item.Section)) continue;
+            if (Items.InventoryCommands.SectionClosedFor(cold, item.Section, item)
+                || !Items.InventoryCommands.WearableBy(item, cold, item.Section))
+            {
+                toDrop.Add(item);
+            }
+        }
+
+        foreach (var item in toDrop)
+        {
+            inventory.Items.Remove(item);
+            HeldItems.DropAhead(world, slot, item);
         }
     }
 
     /// <summary>
-    /// Puts the old body's limbs on the body a race switched in the creator gives it, as the original's <c>setRace</c> keeps its limb table over the
-    /// rebuilt parts (<c>FUN_14064dd10</c>): a stump or crushed limb stays so and a prosthetic is fitted again; <c>starting health</c> is not applied
-    /// again (re-applied to the new race's parts, Rock Bottom's left-arm stump came back as a healing arm on a skeleton: #1491). Without this the new
-    /// body has natural limbs while the prosthetics' items still sit in the limb sections (#360).
+    /// Sanitizes <paramref name="appearance"/> against <paramref name="proposedRace"/>, builds the new look first (leaving the character untouched
+    /// if the look cannot be built or the character is an animal), and switches the character's race when it differs (keeping trained stats,
+    /// matching original <c>setRace</c>; keeping existing medical state when <paramref name="keepMedical"/> is true).
     /// </summary>
-    static void CarryLimbs(MedicalState? previous, MedicalState medical)
+    internal static bool ApplyAppearance(World world, PopulationData data, CharacterId id, int slot, CharacterCold cold,
+        FcsRecord appearance, GameRecord proposedRace, bool keepMedical)
     {
-        for (int k = 0; k < 4; k++)
-        {
-            if (previous?.LimbPart(k) is not { } old || medical.LimbPart(k) is not { } part) continue;
+        if (cold.Appearance is not { Animal: null } look || cold.Animal is not null) return false;
 
-            if (old is { Limb: LimbState.Replaced, Replacement: { } limb }) medical.FitReplacement(limb, old.ReplacementItem);
-            else if (old.Limb is LimbState.Stump or LimbState.Crushed) part.Limb = old.Limb;
-            part.WasDown = part.IsDown;
+        var record = data.Appearances?.Sanitize(appearance, proposedRace) ?? CharacterDraft.Copy(appearance);
+        bool raceChanged = proposedRace.StringId != look.Race.StringId;
+
+        // Build the new look before mutating race/medical/walk speed so a failed build leaves the character untouched.
+        if (!CharacterAssembly.ApplyLook(data, cold, record)) return false;
+
+        if (raceChanged)
+            SwitchRace(world, data, id, slot, cold, proposedRace, keepMedical);
+
+        return true;
+    }
+
+    /// <summary>
+    /// Replaces <paramref name="cold"/>'s race and medical parts with those of <paramref name="proposedRace"/>, keeping trained stats (#2969) and
+    /// carrying stumps and fitted prosthetics onto the new parts; keeps the existing <see cref="MedicalState"/> (blood, hunger, knockout) when
+    /// <paramref name="keepMedical"/> is true.
+    /// </summary>
+    static void SwitchRace(World world, PopulationData data, CharacterId id, int slot, CharacterCold cold, GameRecord proposedRace, bool keepMedical)
+    {
+        var (raceData, rolled, _) = data.Bodies.Create(proposedRace, data.Db.Find(cold.RecordId), world.Seed, Rng.Key(id));
+        cold.Race = raceData;
+        cold.Stats ??= rolled;
+        if (keepMedical && cold.Medical is { } existingMedical)
+        {
+            existingMedical.SetRaceParts(raceData);
         }
+        else
+        {
+            var medical = MedicalState.Create(raceData, cold.Stats.Strength);
+            if (!raceData.IsRobot && cold.Medical is { } previous) medical.Hunger = previous.Hunger;
+            if (cold.Medical is { } prev) MedicalState.CarryLimbs(prev.PartSpan, medical);
+            cold.Medical = medical;
+        }
+
+        cold.FootprintRadius = raceData.PathfindFootprintRadius;
+        // The top speed follows through the periodic updates, as after the original's setRace (TopSpeedDelay).
+        world.Characters.Next[slot].WalkSpeed = raceData.WalkSpeed;
     }
 
     /// <summary>
     /// The typed name, trimmed and cut to <see cref="MaxNameLength"/>; an empty one leaves the name.
     /// </summary>
-    static void Rename(CharacterCold cold, string typed)
+    internal static void Rename(CharacterCold cold, string typed)
     {
         string name = typed.Trim();
         if (name.Length > MaxNameLength) name = name[..MaxNameLength];

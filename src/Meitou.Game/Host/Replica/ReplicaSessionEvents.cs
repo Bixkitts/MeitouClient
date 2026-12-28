@@ -20,6 +20,11 @@ public sealed class ReplicaSessionEvents(Func<long> shownTick) : ISessionEvents
     const int MaxHandles = 4096;
 
     /// <summary>
+    /// Allow a minute at 30 ticks per second for playback lag without letting a distant tick block a stream.
+    /// </summary>
+    const int MaxLead = 60 * (int)ReplicaTimeline.TicksPerSecond;
+
+    /// <summary>
     /// Guards the queues and the handles (the feed is another thread's).
     /// </summary>
     readonly Lock _gate = new();
@@ -27,7 +32,7 @@ public sealed class ReplicaSessionEvents(Func<long> shownTick) : ISessionEvents
     /// <summary>
     /// Each stream's events in the order they came, which is the order of their ticks.
     /// </summary>
-    readonly Queue<WorldEvent> _sounds = new(), _blood = new(), _sparks = new(), _floaters = new(), _hits = new(), _messages = new(),
+    readonly PendingEvents _sounds = new(), _blood = new(), _sparks = new(), _floaters = new(), _hits = new(), _messages = new(),
         _said = new(), _knockouts = new(), _faults = new();
 
     /// <summary>
@@ -60,7 +65,7 @@ public sealed class ReplicaSessionEvents(Func<long> shownTick) : ISessionEvents
     public event Action<EventStreams>? WantedChanged;
 
     /// <summary>
-    /// Whether the session makes the combat sounds, sparks and blood itself (<see cref="ReplicaDerivedEvents"/>), which it tells the server by
+    /// Whether the session makes some sounds and blood marks itself (<see cref="ReplicaDerivedEvents"/>), which it tells the server by
     /// <see cref="EventStreams.Derived"/>. Off for a session that reads the full stream (a listen server's own seat).
     /// </summary>
     public bool Derives { get; set; }
@@ -74,17 +79,14 @@ public sealed class ReplicaSessionEvents(Func<long> shownTick) : ISessionEvents
     /// <summary>
     /// The streams the server is told to send: what the consumers want and always the notices (the faction's messages, dialogue lines, knock-outs and
     /// fault notices, which <see cref="Feed"/> takes whether a consumer asked or not), except that a session that derives its effects asks for the
-    /// sounds without the derived kinds and for the blood's bursts alone, and for no sparks (<see cref="EventStreams.Derived"/>).
+    /// sounds without the derived kinds and for the blood's bursts alone (<see cref="EventStreams.Derived"/>).
     /// </summary>
     public EventStreams ServerWanted
     {
         get
         {
             var wanted = Wanted | EventStreams.Notices;
-            if (!Derives || Comparing) return wanted;
-
-            var bursts = (wanted & EventStreams.Blood) != 0 ? EventStreams.Bursts : EventStreams.None;
-            return wanted & ~(EventStreams.Blood | EventStreams.Sparks) | bursts | EventStreams.Derived;
+            return Derives && !Comparing ? (wanted | EventStreams.Derived).Collected() : wanted;
         }
     }
 
@@ -111,8 +113,11 @@ public sealed class ReplicaSessionEvents(Func<long> shownTick) : ISessionEvents
     {
         lock (_gate)
         {
+            long shown = shownTick();
             foreach (var e in events)
             {
+                if (e.Tick > shown && unchecked((ulong)(e.Tick - shown)) > MaxLead) continue;
+
                 Stats.Received(e);
                 if ((_wanted & e.Stream) != 0 || e.Stream == EventStreams.Notices) QueueOf(e.Kind).Enqueue(e);
             }
@@ -122,7 +127,7 @@ public sealed class ReplicaSessionEvents(Func<long> shownTick) : ISessionEvents
     /// <summary>
     /// The queue the events of <paramref name="kind"/> wait in.
     /// </summary>
-    Queue<WorldEvent> QueueOf(WorldEventKind kind) => kind switch
+    PendingEvents QueueOf(WorldEventKind kind) => kind switch
     {
         WorldEventKind.Sound or WorldEventKind.SoundStop => _sounds,
         WorldEventKind.Blood => _blood,
@@ -185,13 +190,11 @@ public sealed class ReplicaSessionEvents(Func<long> shownTick) : ISessionEvents
     /// <summary>
     /// The next event of <paramref name="queue"/> whose tick the session shows by now; null when there is none yet.
     /// </summary>
-    WorldEvent? Release(Queue<WorldEvent> queue)
+    WorldEvent? Release(PendingEvents queue)
     {
         lock (_gate)
         {
-            if (!queue.TryPeek(out var head) || head.Tick > shownTick()) return null;
-
-            return queue.Dequeue();
+            return queue.Release(shownTick());
         }
     }
 
@@ -323,7 +326,7 @@ public sealed class ReplicaSessionEvents(Func<long> shownTick) : ISessionEvents
     /// <summary>
     /// Everything <paramref name="queue"/> releases now, <paramref name="select"/>ed.
     /// </summary>
-    IReadOnlyList<T> TakeAll<TEvent, T>(Queue<WorldEvent> queue, Func<TEvent, T> select)
+    IReadOnlyList<T> TakeAll<TEvent, T>(PendingEvents queue, Func<TEvent, T> select)
         where TEvent : WorldEvent
     {
         List<T>? taken = null;

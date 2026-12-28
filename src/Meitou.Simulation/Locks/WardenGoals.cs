@@ -11,9 +11,10 @@ namespace Meitou.Simulation.Locks;
 /// <c>[1, 110, 211]</c>), 155 Shop Lock all the doors (<c>[163, 162, 155]</c>, 82 and 73 when the door stands open), 197 Lock all the doors - stay
 /// outside (<c>[199, 198, 197]</c>), 86 Shop open up doors (<c>[82, 78, 72, 86]</c>) and 195 Lock all my cages (<c>[82, 77, 195]</c>). Each finder names
 /// one target (a prisoner, a door, a cage); a serial look keeps each member's pick for the think; a chosen goal's act-out walks to its target and
-/// works it (a <see cref="Round"/> of one target) and is done once it has, so the chooser takes the next target at its next think.
+/// works it (a <see cref="Round"/> of one target) and is done once it has, so the chooser takes the next target at its next think. A server's look
+/// is a look round (docs/simulation.md "Look rounds").
 /// </summary>
-internal sealed class WardenGoals(LockSystem locks)
+internal sealed class WardenGoals(LockSystem locks) : IRoundLook<WardenGoals.WardenLook>
 {
     /// <summary>
     /// The lock system the goals work for (its house flags, crimes and rounds).
@@ -29,26 +30,27 @@ internal sealed class WardenGoals(LockSystem locks)
     internal const int LookEveryTicks = 15;
 
     /// <summary>
-    /// What a member's finder found at its last look: who looked and the target.
-    /// </summary>
-    readonly record struct Pick(CharacterId Id, PlanTarget Target);
-
-    /// <summary>
     /// The prisoner each member weighing 211 found (<c>FUN_1408cf3c0</c>), by slot (hashed).
     /// </summary>
-    readonly SortedDictionary<int, Pick> _prisoners = [];
+    readonly SortedDictionary<int, TargetPick> _prisoners = [];
     /// <summary>
     /// The door each member weighing 155, 197 or 239 found (155 and 197's shared finder <c>FUN_1408cb1c0</c>; 239 plans through 155), by slot (hashed).
     /// </summary>
-    readonly SortedDictionary<int, Pick> _toLock = [];
+    readonly SortedDictionary<int, TargetPick> _toLock = [];
     /// <summary>
     /// The door each member weighing 86 found (<c>FUN_1408cb360</c>), by slot (hashed).
     /// </summary>
-    readonly SortedDictionary<int, Pick> _toOpen = [];
+    readonly SortedDictionary<int, TargetPick> _toOpen = [];
     /// <summary>
     /// The cage each member weighing 195 found (<c>FUN_1408cc2a0</c>), by slot (hashed).
     /// </summary>
-    readonly SortedDictionary<int, Pick> _cages = [];
+    readonly SortedDictionary<int, TargetPick> _cages = [];
+
+    /// <summary>
+    /// What one look of a member found (none: no pick): 211's prisoner, the lock-up door, 86's door and 195's cage, and the home whose house flag
+    /// 86's finder clears (null: none).
+    /// </summary>
+    internal readonly record struct WardenLook(PlanTarget Prisoner, PlanTarget ToLock, PlanTarget ToOpen, PlanTarget Cage, string? Unlock);
 
     /// <summary>
     /// The finders' look (serial, the lock step), for each character on its slot's turn every <see cref="LookEveryTicks"/>: a member with a mind of
@@ -57,14 +59,29 @@ internal sealed class WardenGoals(LockSystem locks)
     /// </summary>
     internal void Look(World world)
     {
-        var table = world.Characters;
-        for (int s = 0; s < table.HighWater; s++)
-            if (world.Turn(s, LookEveryTicks)) LookAt(world, s);
+        bool round = _round.Applies(world);
+        Sweep(world, round);
+        if (round) RunRound(world);
 
-        Prune(table, _prisoners);
-        Prune(table, _toLock);
-        Prune(table, _toOpen);
-        Prune(table, _cages);
+        var table = world.Characters;
+        GoalPicks.Prune(table, _prisoners, static p => p.Id);
+        GoalPicks.Prune(table, _toLock, static p => p.Id);
+        GoalPicks.Prune(table, _toOpen, static p => p.Id);
+        GoalPicks.Prune(table, _cages, static p => p.Id);
+    }
+
+    /// <summary>
+    /// Every slot on its turn: one the look does not serve keeps no picks; any other looks now, or, in a <paramref name="round"/>, takes a turn in it.
+    /// </summary>
+    void Sweep(World world, bool round)
+    {
+        if (round) _round.Begin();
+
+        foreach (int s in world.SlowTurns(LookEveryTicks))
+        {
+            if (round && Minded(world, s) is not null) _round.Take(s);
+            else LookAt(world, s);
+        }
     }
 
     /// <summary>
@@ -72,47 +89,66 @@ internal sealed class WardenGoals(LockSystem locks)
     /// </summary>
     void LookAt(World world, int s)
     {
-        var table = world.Characters;
-        var cold = table.Next[s].Alive ? table.Cold(s) : null;
-        if (cold is not { IsPlayer: false, IsImprisoned: false, Ai: { Player: false, Squad.Ai: { } board } })
+        if (Minded(world, s) is not { } cold)
         {
-            _prisoners.Remove(s);
-            _toLock.Remove(s);
-            _toOpen.Remove(s);
-            _cages.Remove(s);
+            Forget(s);
             return;
         }
 
-        var id = table.IdOf(s);
+        Keep(world, s, Find(world, s, cold));
+    }
+
+    /// <summary>
+    /// The character at <paramref name="s"/> when the look serves it (an NPC alive and free, with a mind and a squad blackboard), else null.
+    /// </summary>
+    static CharacterCold? Minded(World world, int s)
+    {
+        var table = world.Characters;
+        var cold = table.Next[s].Alive ? table.Cold(s) : null;
+        return cold is { IsPlayer: false, IsImprisoned: false, Ai: { Player: false, Squad.Ai: not null } } ? cold : null;
+    }
+
+    /// <summary>
+    /// Drops every pick of the slot.
+    /// </summary>
+    void Forget(int s)
+    {
+        _prisoners.Remove(s);
+        _toLock.Remove(s);
+        _toOpen.Remove(s);
+        _cages.Remove(s);
+    }
+
+    /// <summary>
+    /// What the finders of the goals the member at <paramref name="s"/> weighs find; writes nothing (86's house flag is cleared by
+    /// <see cref="Keep(World, int, in WardenLook)"/>).
+    /// </summary>
+    WardenLook Find(World world, int s, CharacterCold cold)
+    {
+        var board = cold.Ai!.Squad.Ai!;
         bool locking = AiSystem.WeighsGoal(world, s, TaskType.LockAllMyDoors) || AiSystem.WeighsGoal(world, s, TaskType.LockAllMyDoorsFromOutside)
             || AiSystem.WeighsGoal(world, s, TaskType.GoHomeAndGoToBedSecure);
-        Keep(_prisoners, s, id, AiSystem.WeighsGoal(world, s, TaskType.PoliceFreePrisonersWhenDone) ? PrisonerToFree(world, s, cold) : default);
-        Keep(_toLock, s, id, locking ? DoorToLock(world, s, cold, board) : default);
-        Keep(_toOpen, s, id, AiSystem.WeighsGoal(world, s, TaskType.OpenUpShopDoors) ? DoorToOpen(world, s, cold, board) : default);
-        Keep(_cages, s, id, AiSystem.WeighsGoal(world, s, TaskType.LockAllTheCages) ? CageToLock(world, s) : default);
+        var prisoner = AiSystem.WeighsGoal(world, s, TaskType.PoliceFreePrisonersWhenDone) ? PrisonerToFree(world, s, cold) : default;
+        var toLock = locking ? DoorToLock(world, s, cold, board) : default;
+        string? unlock = null;
+        var toOpen = AiSystem.WeighsGoal(world, s, TaskType.OpenUpShopDoors) ? DoorToOpen(world, s, cold, board, out unlock) : default;
+        var cage = AiSystem.WeighsGoal(world, s, TaskType.LockAllTheCages) ? CageToLock(world, s) : default;
+
+        return new WardenLook(prisoner, toLock, toOpen, cage, unlock);
     }
 
     /// <summary>
-    /// Keeps <paramref name="target"/> as the pick of <paramref name="slot"/>, or drops its pick for none.
+    /// Keeps the look's picks for the member at <paramref name="s"/> (none drops the old one), and clears the house flag 86's finder found no door
+    /// to open for.
     /// </summary>
-    static void Keep(SortedDictionary<int, Pick> picks, int slot, CharacterId id, PlanTarget target)
+    void Keep(World world, int s, in WardenLook look)
     {
-        if (target.IsNone) picks.Remove(slot);
-        else picks[slot] = new Pick(id, target);
-    }
-
-    /// <summary>
-    /// Drops the picks of slots that no longer hold the character that looked.
-    /// </summary>
-    static void Prune(CharacterTable table, SortedDictionary<int, Pick> picks)
-    {
-        if (picks.Count == 0) return;
-
-        List<int>? stale = null;
-        foreach (var (slot, pick) in picks)
-            if (!table.TryResolveNext(pick.Id, out int at) || at != slot) (stale ??= []).Add(slot);
-
-        if (stale is not null) foreach (int slot in stale) picks.Remove(slot);
+        var id = world.Characters.IdOf(s);
+        GoalPicks.Keep(_prisoners, s, id, look.Prisoner);
+        GoalPicks.Keep(_toLock, s, id, look.ToLock);
+        GoalPicks.Keep(_toOpen, s, id, look.ToOpen);
+        GoalPicks.Keep(_cages, s, id, look.Cage);
+        if (look.Unlock is not null) _locks.ClearHouseLocked(look.Unlock);
     }
 
     /// <summary>
@@ -125,7 +161,9 @@ internal sealed class WardenGoals(LockSystem locks)
         var table = world.Characters;
         var at = table.Next[jailer].Position;
         int town = jc.Ai?.Squad.Ai?.Town ?? -1;
-        foreach (var f in world.Fixtures.Cages)
+        var cages = world.Fixtures.Cages;
+        var candidates = town >= 0 && ReferenceEquals(cages, _indexedCages) ? _townCages![town] : cages;
+        foreach (var f in candidates)
         {
             if (f.Owner != jc.Faction || town >= 0 && f.Site != town || FixtureRegistry.IsFree(table, f)) continue;
             if (!Data.World.WorldLayout.WithinOneZone(at.X, at.Z, f.Position.X, f.Position.Z) || f.Occupant == table.IdOf(jailer)) continue;
@@ -170,15 +208,16 @@ internal sealed class WardenGoals(LockSystem locks)
         DoorsOf(world, s, c, board) is { } building && FirstDoor(world, building, NeedsLock) is { } door ? PlanTarget.OfFixture(door.Id, door.Position) : default;
 
     /// <summary>
-    /// 86's finder <c>FUN_1408cb360</c> (<b>Verified</b>): in the building as for 155, the first door in index order neither broken nor open; with none
-    /// in its home, the squad's house flag is cleared.
+    /// 86's finder <c>FUN_1408cb360</c> (<b>Verified</b>): as for 155, the first door in index order neither broken, open nor opening; with none
+    /// in its home, the squad's house flag is cleared (<paramref name="unlock"/>: that home, for the look's keep to clear).
     /// </summary>
-    PlanTarget DoorToOpen(World world, int s, CharacterCold c, Blackboard board)
+    static PlanTarget DoorToOpen(World world, int s, CharacterCold c, Blackboard board, out string? unlock)
     {
+        unlock = null;
         if (DoorsOf(world, s, c, board) is not { } building) return default;
         if (FirstDoor(world, building, NeedsOpening) is { } door) return PlanTarget.OfFixture(door.Id, door.Position);
 
-        if (building == board.OwnHome?.Key) _locks.ClearHouseLocked(building);
+        if (building == board.OwnHome?.Key) unlock = building;
         return default;
     }
 
@@ -225,9 +264,9 @@ internal sealed class WardenGoals(LockSystem locks)
     static bool NeedsLock(Fixture door) => door.Lock is not { EffectivelyLocked: true } || door.DoorBroken || door.Motion == DoorMotion.Open;
 
     /// <summary>
-    /// A door the opening-up finder takes: neither broken nor open.
+    /// A door the opening-up finder takes: neither broken, open nor opening.
     /// </summary>
-    static bool NeedsOpening(Fixture door) => !door.DoorBroken && door.Motion != DoorMotion.Open;
+    static bool NeedsOpening(Fixture door) => !door.OpenForEntry;
 
     /// <summary>
     /// A cage the warden's finder takes: someone is held in it and its lock is not effectively locked. A pure read of the occupant's cold state, which
@@ -236,6 +275,50 @@ internal sealed class WardenGoals(LockSystem locks)
     static bool NeedsLocking(World world, Fixture cage) =>
         cage.Lock is not { EffectivelyLocked: true } && world.Characters.IsAlive(cage.Occupant)
         && world.Characters.Cold(cage.Occupant.Slot) is { InSomething: not HeldState.None } held && held.InWhat == cage.Id;
+
+    #endregion
+
+    #region Look round
+
+    /// <summary>
+    /// A server's look (docs/simulation.md "Look rounds").
+    /// </summary>
+    readonly LookRound<WardenLook> _round = new(slotsPerJob: 2);
+
+    /// <summary>
+    /// Registry list used for the last town index. A change to cage membership replaces the list.
+    /// </summary>
+    IReadOnlyList<Fixture>? _indexedCages;
+
+    /// <summary>
+    /// Cages in registry order grouped by immutable town site. Ownership and occupancy are read live.
+    /// </summary>
+    ILookup<int, Fixture>? _townCages;
+
+    /// <summary>
+    /// The round of the turns taken: the cage list made on the tick thread, the proposals on the workers, the grants in slot order.
+    /// </summary>
+    void RunRound(World world)
+    {
+        var cages = world.Fixtures.Cages;
+        if (!ReferenceEquals(cages, _indexedCages))
+        {
+            _townCages = cages.ToLookup(static f => f.Site);
+            _indexedCages = cages;
+        }
+
+        _round.Run(world, this);
+    }
+
+    /// <summary>
+    /// A server's proposal for <paramref name="slot"/>: its finders' picks (<see cref="Find"/>).
+    /// </summary>
+    void IRoundLook<WardenLook>.Propose(World world, int slot, ref WardenLook look) => look = Find(world, slot, world.Characters.Cold(slot)!);
+
+    /// <summary>
+    /// Keeps <paramref name="slot"/>'s proposed picks: the finders read no pick or house flag, so none is dropped.
+    /// </summary>
+    void IRoundLook<WardenLook>.Grant(World world, int slot, ref WardenLook look) => Keep(world, slot, look);
 
     #endregion
 
@@ -410,7 +493,7 @@ internal sealed class WardenGoals(LockSystem locks)
     /// The target the finder of <paramref name="picks"/> gives the asker: its act-out's while the goal holds it, else its pick while the target still
     /// wants the work (read live: doors and cages change only in serial steps); factor 1.0 with one (<c>DAT_14167c308</c>), else 0.
     /// </summary>
-    float Find(World world, SortedDictionary<int, Pick> picks, in DutyAsk ask, out PlanTarget target)
+    float Find(World world, SortedDictionary<int, TargetPick> picks, in DutyAsk ask, out PlanTarget target)
     {
         if (_acting.TryGetValue(ask.Slot, out var act) && act.Id == ask.Id && act.Goal == ask.Type) target = act.Target;
         else if (picks.TryGetValue(ask.Slot, out var pick) && pick.Id == ask.Id && StillWanted(world, ask.Type, pick.Target)) target = pick.Target;
@@ -731,7 +814,7 @@ internal sealed class WardenGoals(LockSystem locks)
     /// <summary>
     /// Adds one pick list to the state hash.
     /// </summary>
-    static void HashPicks(ref StateHasher hasher, SortedDictionary<int, Pick> picks)
+    static void HashPicks(ref StateHasher hasher, SortedDictionary<int, TargetPick> picks)
     {
         hasher.Add(picks.Count);
         foreach (var (slot, pick) in picks)

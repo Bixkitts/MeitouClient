@@ -16,7 +16,13 @@ static class Relaunch
     /// The options a relaunch replaces, each followed by its value (an invite link, which has none, is replaced too).
     /// </summary>
     static readonly string[] Replaced =
-        ["--mods-cfg", "--connect", "--transport", JoinParser.ConnectSwitch, JoinParser.ConnectLobbySwitch, "--player-id"];
+        ["--mods-cfg", "--connect", "--transport", JoinParser.ConnectSwitch, JoinParser.ConnectLobbySwitch, "--player-id", "--title-notice"];
+
+    /// <summary>
+    /// The environment variable that carries the server password the player typed over the restart of a mod switch (not a command line argument, which
+    /// <c>log.txt</c> records and other processes can read).
+    /// </summary>
+    internal const string JoinPasswordVariable = "MEITOU_JOIN_PASSWORD";
 
     /// <summary>
     /// This process's command-line arguments.
@@ -27,6 +33,44 @@ static class Relaunch
     /// The arguments of the process to start after this one ends; null for none.
     /// </summary>
     static string[]? s_pending;
+
+    /// <summary>
+    /// The runtime settings of a server and their values. The client disables tiering for frame pacing, where a server can specialize hot
+    /// simulation code after warmup, and collects at 16 MB a heap for short pauses, where a server gains more from half the collections (32 MB,
+    /// hexadecimal; docs/engine.md "GC").
+    /// </summary>
+    static readonly (string Name, string Value)[] ServerSettings =
+        [("TieredCompilation", "1"), ("TieredPGO", "1"), ("GCgen0MaxBudget", "0x2000000")];
+
+    /// <summary>
+    /// Supplies server defaults before the runtime starts, respecting explicit settings in either runtime variable convention.
+    /// </summary>
+    public static void ServerDefaults(Action<string, string> set)
+    {
+        foreach (var (key, value) in ServerSettings)
+        {
+            string name = "DOTNET_" + key;
+            if (Environment.GetEnvironmentVariable(name) is not null) continue;
+            if (Environment.GetEnvironmentVariable("COMPlus_" + key) is not null) continue;
+
+            set(name, value);
+        }
+    }
+
+    /// <summary>
+    /// The CLR reads tiering settings before Main. A direct server launch therefore needs one restart unless the host already supplied them.
+    /// </summary>
+    public static int? StartServer(string[] args)
+    {
+        bool changed = false;
+        ServerDefaults((name, value) =>
+        {
+            Environment.SetEnvironmentVariable(name, value);
+            changed = true;
+        });
+
+        return changed ? Restart(args) : null;
+    }
 
     /// <summary>
     /// Keeps the command line this process was started with.
@@ -53,6 +97,23 @@ static class Relaunch
         [.. WithoutReplaced(s_arguments), "--mods-cfg", modsCfg, .. join, "--player-id", playerId];
 
     /// <summary>
+    /// Leaves <paramref name="password"/>, the password typed for the server the next process joins, to that process; null for none.
+    /// </summary>
+    public static void LeaveJoinPassword(string? password) => Environment.SetEnvironmentVariable(JoinPasswordVariable, password);
+
+    /// <summary>
+    /// The password the process before this one left for the server this run joins (<see cref="LeaveJoinPassword"/>), taken out of the environment, so
+    /// no process this one starts has it (a run that ends before it joins leaves it out of its title's environment,
+    /// <see cref="Multiplayer.GameRelaunch.StartTitle"/>); null for none.
+    /// </summary>
+    public static string? TakeJoinPassword()
+    {
+        string? password = Environment.GetEnvironmentVariable(JoinPasswordVariable);
+        LeaveJoinPassword(null);
+        return password is { Length: > 0 } ? password : null;
+    }
+
+    /// <summary>
     /// Asks for <paramref name="arguments"/> to be started once this run has ended.
     /// </summary>
     public static void Request(string[] arguments) => s_pending = arguments;
@@ -65,13 +126,21 @@ static class Relaunch
     {
         if (s_pending is not { } arguments) return exitCode;
 
-        string program = Environment.ProcessPath ?? "";
-        string[] full = WorkshopSubscribeProcess.IsRuntimeHost(program) ? [Environment.GetCommandLineArgs()[0], .. arguments] : arguments;
         Console.WriteLine($"mods      starting again: {string.Join(' ', arguments)}");
         GameConsole.CloseLog();
+        return Restart(arguments) ?? exitCode;
+    }
+
+    /// <summary>
+    /// Restarts the apphost or its dotnet host with the current environment and unmodified argument boundaries.
+    /// </summary>
+    static int? Restart(string[] arguments)
+    {
+        string program = Environment.ProcessPath ?? "";
+        string[] full = WorkshopSubscribeProcess.IsRuntimeHost(program) ? [Environment.GetCommandLineArgs()[0], .. arguments] : arguments;
         ProcessExec.Replace(program, [program, .. full]);
 
-        return StartAndWait(program, full) ?? exitCode;
+        return StartAndWait(program, full);
     }
 
     /// <summary>

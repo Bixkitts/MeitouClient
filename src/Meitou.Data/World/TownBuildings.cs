@@ -133,6 +133,12 @@ public readonly record struct TurretPost(Vector3 Position, float Yaw, float UseR
     public Vector3? UseNode { get; init; }
 
     /// <summary>
+    /// The building's whole placed rotation, its lean included (a turret on a Watchtower's roof leans 45 degrees), a unit quaternion; null for one
+    /// standing upright at <see cref="Yaw"/>.
+    /// </summary>
+    public Quaternion? Rotation { get; init; }
+
+    /// <summary>
     /// The yaw of its usage node's back (its -Z), the side of the node the original's gunners stand on (docs/game/combat.md "Manning").
     /// </summary>
     public float NodeBackYaw { get; init; }
@@ -259,21 +265,21 @@ public sealed record TownBuilding(string InstanceId, string BuildingId, string N
     /// </summary>
     public bool HasInterior { get; init; }
     /// <summary>
-    /// The level-data state's <c>destroyed</c>: a ruin, which has no doors (docs/game/locks.md "Doors").
+    /// The level-data state's <c>destroyed</c> once the towns are housed: a ruin, which has no doors (docs/game/locks.md "Doors").
     /// </summary>
     public bool Destroyed { get; init; }
     /// <summary>
-    /// A ruin only by its residents (<see cref="ResidentRuins.Apply"/>): its level file has it standing.
+    /// A ruin by its residents (<see cref="ResidentRuins.Apply"/>).
     /// </summary>
     public bool RuinedByResidents { get; init; }
     /// <summary>
-    /// Standing only by its residents (<see cref="ResidentRuins.Apply"/>): its level file has it destroyed.
+    /// Standing though its level file has it destroyed: not the player's, and no residents ruin it (<see cref="ResidentRuins.Apply"/>).
     /// </summary>
     public bool RestoredByResidents { get; init; }
     /// <summary>
-    /// The <c>destroyed</c> of its level file, before any residents were housed in it.
+    /// Whether it is a ruin with nobody housed in it: its level file's <c>destroyed</c>, read only for a building of the player's faction.
     /// </summary>
-    public bool LevelDestroyed => Destroyed ? !RuinedByResidents : RestoredByResidents;
+    public bool LevelDestroyed => Destroyed && !RuinedByResidents;
     /// <summary>
     /// The <c>residents template</c> of its level state (a SQUAD_TEMPLATE id; empty when none): once the boot housed the towns
     /// (<see cref="ResidentRuins.Apply"/>), the template of the residents housed in it. Later changes:
@@ -575,6 +581,13 @@ public static class TownBuildings
     }
 
     /// <summary>
+    /// <paramref name="b"/> laid out again with the layouts it has, whose objects the level editor changed. A building without a level state or
+    /// placement stays as it is.
+    /// </summary>
+    public static TownBuilding LayAgain(GameDatabase db, BuildingLayouts layouts, TownBuilding b) =>
+        b.Resolved is { } resolved && b.LevelState is not null ? LayOut(db, layouts, b, resolved, b.InteriorLayout) : b;
+
+    /// <summary>
     /// <paramref name="b"/>, laid out as a ruin, laid out standing with the layout names it has now (docs/game/factions-squads-towns.md "Town
     /// residents"): housing stands a ruin up again and furnishes it from them. Its level <see cref="TownBuilding.Destroyed"/> stays. A building
     /// laid out standing, or without a level state or placement, stays as it is.
@@ -692,13 +705,7 @@ public static class TownBuildings
     public static GameRecord? FunctionOf(GameDatabase db, GameRecord building, Dictionary<string, GameRecord?> cache)
     {
         if (cache.TryGetValue(building.StringId, out var known)) return known;
-        GameRecord? found = null;
-        foreach (var list in building.ReferenceLists)
-        {
-            foreach (var r in building.GetReferences(list))
-                if (db.Find(r.TargetStringId) is { Type: FcsRecordType.BuildingFunctionality } f) { found = f; break; }
-            if (found is not null) break;
-        }
+        var found = building.FirstLinked(db, FcsRecordType.BuildingFunctionality);
         cache[building.StringId] = found;
         return found;
     }
@@ -745,8 +752,13 @@ public static class TownBuildings
     /// </summary>
     public static float YawOf(Quaternion rotation)
     {
-        var q = rotation.LengthSquared() < 1e-12f ? Quaternion.Identity : Quaternion.Normalize(rotation);
-        var forward = Vector3.Transform(Vector3.UnitZ, q);
+        var forward = Vector3.Transform(Vector3.UnitZ, UnitOf(rotation));
         return StrictMathF.Atan2(forward.X, forward.Z);
     }
+
+    /// <summary>
+    /// A placed rotation at unit length; the identity for a near-zero one.
+    /// </summary>
+    public static Quaternion UnitOf(Quaternion rotation) =>
+        rotation.LengthSquared() < 1e-12f ? Quaternion.Identity : Quaternion.Normalize(rotation);
 }

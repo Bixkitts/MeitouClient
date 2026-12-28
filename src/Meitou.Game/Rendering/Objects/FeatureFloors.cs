@@ -21,9 +21,14 @@ sealed class FeatureFloor
     public required float Reach { get; init; }
 
     /// <summary>
-    /// Makes the surfaces (run on a worker on the first <see cref="Request"/>).
+    /// Collision mesh for the placed feature.
     /// </summary>
-    public required Func<FloorSurfaces> Make { get; init; }
+    public required CollisionMesh Mesh { get; init; }
+
+    /// <summary>
+    /// World placement transform for <see cref="Mesh"/>.
+    /// </summary>
+    public required Matrix4x4 Node { get; init; }
 
     /// <summary>
     /// The job making the surfaces (null: not asked for yet).
@@ -38,7 +43,7 @@ sealed class FeatureFloor
     /// <summary>
     /// Starts making the surfaces on a worker, once.
     /// </summary>
-    public void Request() => _job ??= BackgroundWork.Run(Make);
+    public void Request() => _job ??= BackgroundWork.Run(() => FloorSurfaces.ForFeature(Mesh, Node));
 }
 
 /// <summary>
@@ -78,7 +83,8 @@ sealed class FeatureFloors(WorldObjects objects)
     /// Appends every ready feature collision surface whose horizontal reach overlaps the disc (<paramref name="centre"/>, <paramref name="radius"/>)
     /// into <paramref name="into"/>, requesting the rest lazily.
     /// </summary>
-    public void CollectNear(Vector3 centre, float radius, List<(Vector2 Position, float ReachSq, FloorSurfaces Surfaces)> into)
+    public void CollectNear(
+        Vector3 centre, float radius, List<(Vector2 Position, float ReachSq, FloorSurfaces Surfaces, FloorSurfaces? Visual)> into)
     {
         var at = new Vector2(centre.X, centre.Z);
         var centreZone = WorldLayout.ZoneOf(centre.X, centre.Z);
@@ -95,7 +101,7 @@ sealed class FeatureFloors(WorldObjects objects)
                     float limit = feature.Reach + radius;
                     if (Vector2.DistanceSquared(pos, at) > limit * limit) continue;
 
-                    if (feature.Surfaces is { } surfaces) into.Add((pos, feature.Reach * feature.Reach, surfaces));
+                    if (feature.Surfaces is { } surfaces) into.Add((pos, feature.Reach * feature.Reach, surfaces, null));
                     else feature.Request();
                 }
             }
@@ -115,6 +121,14 @@ sealed class FeatureFloors(WorldObjects objects)
 
         feature.Request();
         return null;
+    }
+
+    /// <summary>
+    /// Drops cached feature floor listings for <paramref name="zones"/> when <c>MapKind.Clear</c> changes.
+    /// </summary>
+    internal void Invalidate(IEnumerable<ZoneCoordinate> zones)
+    {
+        foreach (var zone in zones) _zones.Remove(zone);
     }
 
     /// <summary>

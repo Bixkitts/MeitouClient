@@ -164,6 +164,11 @@ static partial class NativeShaders
             uint groundDiffuseHigh;
             uint groundNormalHigh;
             float groundBlend;
+            uint grassBendMap;
+            vec4 grassBendWindow;
+            vec4 grassBendParams;
+            vec4 groundCliff;
+            vec4 worldOrigin;
         } frame;
 
         """;
@@ -305,6 +310,7 @@ static partial class NativeShaders
         ["uWaterShore"] = "frame.waterShore",
         ["uWetSplash"] = "frame.wetSplash", ["uFoliageNear"] = "frame.foliageNear",
         ["uModLight"] = "frame.modLight",
+        ["uWorldOrigin"] = "frame.worldOrigin",
         ["uModTexture0"] = "textures2D[frame.modTexture0]", ["uModTexture1"] = "textures2D[frame.modTexture1]",
         ["uModTexture2"] = "textures2D[frame.modTexture2]", ["uModTexture3"] = "textures2D[frame.modTexture3]",
         ["uGiParams"] = "frame.giParams", ["uGiGrid"] = "frame.giGrid", ["uGiRoom"] = "frame.giRoom", ["uLightModel"] = "frame.lightModel",
@@ -325,7 +331,9 @@ static partial class NativeShaders
         ["uGroundColourMap"] = "textures2D[frame.groundColourMap]",
         ["uGroundHeightArray"] = "textures2DArray[frame.groundHeightArray]", ["uGroundRelief"] = "textures2D[frame.groundRelief]",
         ["uGroundDisplace"] = "frame.groundDisplace", ["uGroundReliefTune"] = "frame.groundReliefTune",
-        ["uGroundBlend"] = "frame.groundBlend",
+        ["uGroundBlend"] = "frame.groundBlend", ["uGroundCliff"] = "frame.groundCliff",
+        ["uGrassBendMap"] = "textures2D[frame.grassBendMap]",
+        ["uGrassBendWindow"] = "frame.grassBendWindow", ["uGrassBendParams"] = "frame.grassBendParams",
         ["uGiIrradiance"] = "textures2D[frame.giIrradiance]",
         ["uGiDistance"] = "textures2D[frame.giDistance]", ["uGiBase"] = "textures2D[frame.giBase]",
         ["uLightGrid"] = "frame.lightGrid", ["uLightCells"] = "textures2D[frame.lightCells]", ["uLightIndex"] = "textures2D[frame.lightIndex]",
@@ -502,7 +510,7 @@ static partial class NativeShaders
 /// <summary>
 /// The C# side of <see cref="NativeShaders.FrameBlock"/> (std140; offsets checked against the reflection by a test).
 /// </summary>
-[StructLayout(LayoutKind.Explicit, Size = 9872)]
+[StructLayout(LayoutKind.Explicit, Size = 9936)]
 unsafe struct FrameConstants
 {
     /// <summary>
@@ -1030,6 +1038,32 @@ unsafe struct FrameConstants
     [FieldOffset(9864)] public float GroundBlend;
 
     /// <summary>
+    /// The bindless index of <c>uGrassBendMap</c>, the toroidal interactive grass bend field (<see cref="Foliage.FoliageGrassBend"/>).
+    /// </summary>
+    [FieldOffset(9868)] public uint GrassBendMap;
+
+    /// <summary>
+    /// <c>uGrassBendWindow</c>: world centre (xy) and toroidal centre UV (zw) of the interactive grass bend window.
+    /// </summary>
+    [FieldOffset(9872)] public Vector4 GrassBendWindow;
+
+    /// <summary>
+    /// <c>uGrassBendParams</c>: half reach (x; 0 off or idle), reciprocal window span (y), reciprocal edge fade band (z).
+    /// </summary>
+    [FieldOffset(9888)] public Vector4 GrassBendParams;
+
+    /// <summary>
+    /// <c>uGroundCliff</c>: the steep ground's displacement (<see cref="Terrain.GroundRelief"/>): x depth (0 off), y end distance, z slope start, w the
+    /// cliff layer's depth scale.
+    /// </summary>
+    [FieldOffset(9904)] public Vector4 GroundCliff;
+
+    /// <summary>
+    /// <c>uWorldOrigin</c>: xy the virtual zone origin offset in world units (0, 0 in normal play).
+    /// </summary>
+    [FieldOffset(9920)] public Vector4 WorldOrigin;
+
+    /// <summary>
     /// The frame-global uniform each member holds (<see cref="FrameGlobals"/> names, as <c>SkyRenderer</c> publishes them): offset and size.
     /// </summary>
     public static readonly (string Name, int Offset, int Size)[] Uniforms =
@@ -1051,6 +1085,8 @@ unsafe struct FrameConstants
         ("uFineBand", 9712, 4), ("uHasFine", 9716, 4),
         ("uGroundRegion", 9744, 16), ("uGroundCellGrid", 9760, 8),
         ("uGroundDisplace", 9808, 16), ("uGroundReliefTune", 9824, 16), ("uGroundFarLod", 9844, 4), ("uGroundBlend", 9864, 4),
+        ("uGrassBendWindow", 9872, 16), ("uGrassBendParams", 9888, 16), ("uGroundCliff", 9904, 16),
+        ("uWorldOrigin", 9920, 16),
     ];
 
     /// <summary>
@@ -1082,6 +1118,7 @@ unsafe struct FrameConstants
         ("uGroundBlendMap", BindlessKind.Texture2D, 9792), ("uGroundOverlay", BindlessKind.Texture2D, 9796),
         ("uGroundColourMap", BindlessKind.Texture2D, 9800), ("uGroundHeightArray", BindlessKind.Texture2DArray, 9804),
         ("uGroundRelief", BindlessKind.Texture2D, 9840),
+        ("uGrassBendMap", BindlessKind.Texture2D, 9868),
     ];
 }
 

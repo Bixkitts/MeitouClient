@@ -55,7 +55,8 @@ public sealed unsafe class ParticleRenderer : IEffectGroups, IDisposable
         out vec3 vHazeMul, vHazeAdd;                // the haze and the fog volumes in front of the corner: colour * mul + add
         out float vSun;                             // the sun's visibility through the sprite's volume (the same at every corner)
         out float vGlow;                            // the light scattered forward when the sprite is seen towards the sun
-        // x 1: lit as a medium (the dustlight switch, a unit that scatters), y pi x the noon sun's luminance, z the noon environment factor
+        // x 1: lit as a medium (the dustlight switch, a unit that scatters), y pi x the noon sun's luminance, z the noon environment factor,
+        // w 1: a translucent medium (EffectUnit.Translucent), lit through its shadows
         uniform vec4 uDustLight;
         out vec3 vLight;                            // the light on a scattering sprite against the noon's (1: as drawn)
 
@@ -89,11 +90,15 @@ public sealed unsafe class ParticleRenderer : IEffectGroups, IDisposable
         // The light on a scattering sprite (dust, spray) at its centre against the noon's in the open, where the game's additive sprite was made to look
         // right: the sun through its shadows (sun, the volume's visibility), half of it as on a sphere's mean, brighter seen towards it (glow); the sky
         // from above; the lamps from both sides of the plane facing the eye. Both terms take the ambient map as the ground does, the noon's too, so
-        // by day the sprite keeps its colour. At most twice the noon's (a sprite at a lamp's heart).
+        // by day the sprite keeps its colour. At most twice the noon's (a sprite at a lamp's heart). A translucent one (thrown water) keeps most of
+        // the sun in a shadow (the light goes through it; the shadow of the body it is thrown off turned it near black) and takes the light's
+        // brightness, not its hue: tinted by a low or dusty sun it looked like sand beside the water's white foam.
+        const float TRANSLUCENT_SUN = 0.6;
         vec3 dustLight(vec3 centre, vec3 toEye, float sun, float glow)
         {
             const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
             vec4 am = atmoAmbientMapAt(centre);
+            if (uDustLight.w > 0.5) sun = mix(TRANSLUCENT_SUN, 1.0, sun);
             vec3 sky = atmoIrradiance(vec3(0.0, 1.0, 0.0));
             vec3 light = uAtmoSunLight * (am.a * atmoCloudShadow(centre) * sun * glow * ATMO_PI) + sky * am.rgb * uAtmoLight.w;
             if (uLightGrid.w > 0.5)
@@ -104,6 +109,7 @@ public sealed unsafe class ParticleRenderer : IEffectGroups, IDisposable
                 light += 0.5 * (front + back);
             }
             float noon = uDustLight.y * am.a + dot(sky, luma) * dot(am.rgb, luma) * uDustLight.z;
+            if (uDustLight.w > 0.5) light = vec3(dot(light, luma));
             return min(light / max(noon, 1e-4), vec3(2.0));
         }
 
@@ -359,6 +365,10 @@ public sealed unsafe class ParticleRenderer : IEffectGroups, IDisposable
     /// </summary>
     public float? AmbientFactor { get; set; }
     /// <summary>
+    /// The sky's colour, which tints the effects that have a <c>sky colour multiplier</c> (<see cref="EffectRecord.SkyTint"/>).
+    /// </summary>
+    public Vector3 SkyColour { get; set; } = Vector3.One;
+    /// <summary>
     /// Meitou (the <c>fog</c> switch): alpha sprites lit as the scene is, darker where the sun is shadowed (by <see cref="SunShade"/>), brighter seen
     /// towards the sun, and seen through the haze in front of them; additive ones dimmed by the haze. The game's are flat and not fogged, so a dust
     /// cloud had one brightness everywhere, in sun and in shade, near and far (docs/render-post.md "Fog").
@@ -492,6 +502,17 @@ public sealed unsafe class ParticleRenderer : IEffectGroups, IDisposable
     /// thread (<see cref="WeatherGroups.Background"/>).
     /// </summary>
     public bool BackgroundWeather { get => _groups.Weather.Background; set => _groups.Weather.Background = value; }
+
+    /// <summary>
+    /// Cut between independent views without the region dwell or the previous view’s fading weather.
+    /// </summary>
+    internal void UseWeatherCuts()
+    {
+        RegionDwell = 0;
+        _groups.Weather.FadeSeconds = 0;
+        BackgroundWeather = false;
+    }
+
     /// <summary>
     /// Particles drawn in the last frame, for the statistics.
     /// </summary>
@@ -521,8 +542,14 @@ public sealed unsafe class ParticleRenderer : IEffectGroups, IDisposable
     /// The weather's groups (camera and nearby regions, not the map placers').
     /// </summary>
     public IReadOnlyList<EffectGroup> Groups => _groups.WeatherGroups;
+
     /// <summary>
-    /// The map placers' groups.
+    /// Map feature groups eligible to supply local weather damage.
+    /// </summary>
+    IReadOnlyList<EffectGroup> IEffectGroups.MapGroups => _groups.MapGroups;
+
+    /// <summary>
+    /// The map's placers, bursts and building effects.
     /// </summary>
     public IReadOnlyList<EffectGroup> PlacerGroups => _groups.Placers;
     /// <summary>
@@ -598,6 +625,10 @@ public sealed unsafe class ParticleRenderer : IEffectGroups, IDisposable
         /// <see cref="LitDust"/>.
         /// </summary>
         public bool Scatter;
+        /// <summary>
+        /// A <see cref="Scatter"/> draw of a translucent unit (<see cref="EffectUnit.Translucent"/>).
+        /// </summary>
+        public bool Translucent;
         /// <summary>
         /// The <see cref="Tracers"/>' draw: full size, counted in the reactive mask as rain.
         /// </summary>
@@ -813,6 +844,17 @@ public sealed unsafe class ParticleRenderer : IEffectGroups, IDisposable
     }
 
     /// <summary>
+    /// Clears all active one-shot burst particle emitters (blood splashes/sprays, block sparks, explosion mist) without disturbing weather or ambient
+    /// map/building effects.
+    /// </summary>
+    public void ClearBursts()
+    {
+        Sync();
+        _groups.ClearBursts();
+        Tracers.Clear();
+    }
+
+    /// <summary>
     /// The signature before <c>scatters</c>, <c>stretch</c> and <c>keepLocal</c>, kept for code mods built against it
     /// (docs/modding.md "API compatibility").
     /// </summary>
@@ -912,7 +954,7 @@ public sealed unsafe class ParticleRenderer : IEffectGroups, IDisposable
             _lastSeconds = seconds;
             return;
         }
-        var view = new EffectCamera(camera.Eye, camera.Forward);
+        var view = new EffectCamera(camera.Eye, camera.Forward) { Centre = camera.Centre };
 
         // A weather change: the groups made on the side are swapped in once warmed (with the frame's simulation finished, so nothing runs on the old
         // ones).
@@ -959,8 +1001,11 @@ public sealed unsafe class ParticleRenderer : IEffectGroups, IDisposable
                 _activeUnits++;
 
                 // Distant units step at a lower rate (the time queues up until a step is due): 20 Hz beyond 4000 units, 10 Hz beyond 9000
-                // (Observed choice for the cost; a particle moves about a pixel per step at that range).
-                float due = u.DistanceToCamera > 9000 ? 0.1f : u.DistanceToCamera > 4000 ? 0.05f : 0;
+                // (Observed choice for the cost; a particle moves about a pixel per step at that range). Measured to the unit's near edge (as
+                // EffectGroups.Tick and CollectUnits do) so large storms such as The Eye still step every frame while filling the view.
+                float reach = float.IsPositiveInfinity(u.Radius) ? 0 : u.Radius;
+                float edgeDistance = MathF.Max(0, u.DistanceToCamera - reach);
+                float due = edgeDistance > 9000 ? 0.1f : edgeDistance > 4000 ? 0.05f : 0;
                 if (u.Pending > 0 && u.Pending >= due) work.Add(u);
             }
         }
@@ -1147,6 +1192,7 @@ public sealed unsafe class ParticleRenderer : IEffectGroups, IDisposable
             float shown = (RangeFade ? u.RangeFade : 1) * u.Alpha;
             if (shown <= 0) continue;
             _drawnUnits++;
+            var tint = u.Tint * u.Effect.SkyTint(SkyColour);
             for (int t = 0; t < sim.Techniques.Count; t++)
             {
                 int n = sim.TechniqueParticleCount(t);
@@ -1162,7 +1208,7 @@ public sealed unsafe class ParticleRenderer : IEffectGroups, IDisposable
 
                 // A unit stepped at a lower rate (StartSimulation) is drawn ahead by the time it has queued since its last step, so it moves every
                 // frame.
-                int written = sim.Collect(t, _scratch.AsSpan(0, n), material.Blend == ParticleBlend.Add ? u.Tint * shown : u.Tint,
+                int written = sim.Collect(t, _scratch.AsSpan(0, n), material.Blend == ParticleBlend.Add ? tint * shown : tint,
                     EffectOpacity(u.Effect.Name) * shown, offset, Math.Min(u.Pending, MaxDrawAhead));
                 if (written == 0) continue;
                 int close = PartitionByDepth(_scratch.AsSpan(0, written), forward, nearPlane);
@@ -1192,8 +1238,8 @@ public sealed unsafe class ParticleRenderer : IEffectGroups, IDisposable
                     _nextDivisors[(u, t)] = divisor;
                 }
                 _draws.Add(new DrawItem { Instances = instances, Count = written, Close = close, Technique = def, Material = material,
-                    Texture = texture, Divisor = divisor, Fill = fill, Rain = rain, Camera = camera, Fire = fire, Scatter = scatter, Streak = streak,
-                    Late = lateStreak });
+                    Texture = texture, Divisor = divisor, Fill = fill, Rain = rain, Camera = camera, Fire = fire, Scatter = scatter,
+                    Translucent = u.Translucent, Streak = streak, Late = lateStreak });
                 _drawnParticles += written;
             }
         }
@@ -1636,6 +1682,30 @@ public sealed unsafe class ParticleRenderer : IEffectGroups, IDisposable
     }
 
     /// <summary>
+    /// Cached per-draw <see cref="DrawState"/> variants keyed by base state, depth-test flag, blend mode, and colour mask.
+    /// </summary>
+    readonly Dictionary<(DrawState Base, bool DepthTest, BlendState Blend, ColorMask Mask), DrawState> _drawStateCache = [];
+
+    /// <summary>
+    /// Returns a cached <see cref="DrawState"/> matching the particle pass parameters without allocating on every draw.
+    /// </summary>
+    DrawState CachedParticleState(DrawState baseState, bool depthTest, BlendState blend, ColorMask mask)
+    {
+        var key = (baseState, depthTest, blend, mask);
+        if (_drawStateCache.TryGetValue(key, out var cached)) return cached;
+
+        if (_drawStateCache.Count >= 64) _drawStateCache.Clear();
+        return _drawStateCache[key] = baseState with
+        {
+            Cull = CullMode.None,
+            DepthTest = depthTest,
+            DepthWrite = false,
+            ColourMask = mask,
+            Blend = blend,
+        };
+    }
+
+    /// <summary>
     /// Records the prepared draws of <paramref name="divisor"/> for <paramref name="kind"/>: per draw the far particles depth tested, then the ones
     /// nearer than the near plane without the test. The draws keep their order (the blending needs it); each pass records only the state and
     /// uniforms that differ from the previous one's (<see cref="Recorded"/>).
@@ -1667,14 +1737,7 @@ public sealed unsafe class ParticleRenderer : IEffectGroups, IDisposable
                 bool close = pass == 1;
                 int first = close ? 0 : d.Close, count = close ? d.Close : d.Count - d.Close;
                 if (count == 0) continue;
-                var state = baseState with
-                {
-                    Cull = CullMode.None,
-                    DepthTest = hasDepth && m.DepthCheck && !close,
-                    DepthWrite = false,
-                    ColourMask = rgb,
-                    Blend = BlendOf(m, rgb, kind, coverage, hasColour),
-                };
+                var state = CachedParticleState(baseState, hasDepth && m.DepthCheck && !close, BlendOf(m, rgb, kind, coverage, hasColour), rgb);
                 _program.Set(_viewProjection, close ? closeVp : vp);
                 RecordPass(cmd, state, targets, d, first, count, ref recorded);
             }
@@ -1757,7 +1820,7 @@ public sealed unsafe class ParticleRenderer : IEffectGroups, IDisposable
             m.Blend == ParticleBlend.Alpha ? 0 : m.Blend == ParticleBlend.Add ? 1 : 2, 0);
 
         // Every pass of a lit scatterer, the reactive mask's too: what it adds is what it shows.
-        _program.Set(_dustLight, LitDust && d.Scatter ? 1 : 0, DustNoon.X, DustNoon.Y, 0);
+        _program.Set(_dustLight, LitDust && d.Scatter ? 1 : 0, DustNoon.X, DustNoon.Y, d.Translucent ? 1 : 0);
         _program.Bind(_softDepthSlot, softDepth is { } bound ? bound.Texture : _white.Sampled());
     }
 

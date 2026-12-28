@@ -29,6 +29,21 @@ sealed class FrontendScreens(PlayerInterface player)
     int _startIndex;
 
     /// <summary>
+    /// Scroll view id for Faithful UI's new-game start description panel (<see cref="AddStartLines"/>).
+    /// </summary>
+    const string StartDescriptionView = "new-game-desc";
+
+    /// <summary>
+    /// Scrollbar part prefix for Faithful UI's new-game start description panel (<see cref="AddStartLines"/>).
+    /// </summary>
+    const string StartDescriptionBar = "new-game-desc-scroll";
+
+    /// <summary>
+    /// Start index whose description scroll state is currently tracked in <see cref="ScrollBars"/> (-1 when none).
+    /// </summary>
+    int _scrolledStartIndex = -1;
+
+    /// <summary>
     /// The currently selected start index in <see cref="Starts"/>.
     /// </summary>
     internal int StartIndex { get => _startIndex; set => _startIndex = value; }
@@ -172,6 +187,36 @@ sealed class FrontendScreens(PlayerInterface player)
         /// A text-entry prompt in place of the text (<see cref="MessageTextInput"/>).
         /// </summary>
         public MessageTextInput? TextInput { get; init; }
+
+        /// <summary>
+        /// A scrollable list of clickable links in place of plain text (<see cref="MessageLinkList"/>).
+        /// </summary>
+        public MessageLinkList? Links { get; init; }
+
+        /// <summary>
+        /// Optional <see cref="System.Diagnostics.Stopwatch"/> timestamp before which <c>ButtonA</c> cannot be confirmed (0: enabled at once).
+        /// </summary>
+        public long ConfirmUnlockAt { get; init; }
+
+        /// <summary>
+        /// Whole seconds remaining before <c>ButtonA</c> can be confirmed (0 when unlocked).
+        /// </summary>
+        public int RemainingConfirmSeconds()
+        {
+            if (ConfirmUnlockAt <= 0) return 0;
+
+            long remaining = ConfirmUnlockAt - System.Diagnostics.Stopwatch.GetTimestamp();
+            return remaining <= 0 ? 0 : (int)Math.Ceiling(remaining / (double)System.Diagnostics.Stopwatch.Frequency);
+        }
+
+        /// <summary>
+        /// Caption for <c>ButtonA</c>, showing the remaining countdown seconds while locked.
+        /// </summary>
+        public string ConfirmCaption()
+        {
+            int seconds = RemainingConfirmSeconds();
+            return seconds > 0 ? $"{Yes} ({seconds})" : Yes;
+        }
     }
 
     /// <summary>
@@ -238,6 +283,27 @@ sealed class FrontendScreens(PlayerInterface player)
     internal string? StartNotice { get; set; }
 
     /// <summary>
+    /// Whether the startup warning for <c>MEITOU_DIAG_FAULT=1</c> is still waiting to show once no other message box is open.
+    /// </summary>
+    internal bool DiagFaultWarningPending { get; set; }
+
+    /// <summary>
+    /// Once a frame: shows the <c>MEITOU_DIAG_FAULT=1</c> startup warning once the interface is visible and no other message box is open.
+    /// </summary>
+    internal void Poll()
+    {
+        if (!DiagFaultWarningPending || !player.UiVisible || PendingConfirmation is not null) return;
+
+        DiagFaultWarningPending = false;
+        string title = Loc.Mark("MEITOU_DIAG_FAULT is enabled");
+        string text = Loc.Mark("MEITOU_DIAG_FAULT is set to 1.\n\n"
+            + "This option is meant for debugging only and will cause a huge performance decrease in play. "
+            + "Remove MEITOU_DIAG_FAULT from your environment before normal play.");
+        player.MessageBox(title, text, large: true);
+        player.UpdateMenuPause();
+    }
+
+    /// <summary>
     /// Shows <see cref="StartNotice"/> once.
     /// </summary>
     void ShowStartNotice()
@@ -276,7 +342,9 @@ sealed class FrontendScreens(PlayerInterface player)
         player.CharacterEditor.Previews.Clear();
         PendingConfirmation = null;
         _scrolledConfirmation = null;
+        _scrolledStartIndex = -1;
         player.ScrollBars.ForgetView("message");
+        player.ScrollBars.ForgetView(StartDescriptionView);
         player.UpdateMenuPause();
     }
 
@@ -344,7 +412,7 @@ sealed class FrontendScreens(PlayerInterface player)
 
         try
         {
-            var info = SaveCatalog.ReadInfo(slot);
+            var info = SaveCatalog.ReadInfo(slot, Multiplayer.PlayerKeyFile.KnownIdentity);
             _slotReadable = true;
             _slotInfo = info;
 
@@ -494,14 +562,23 @@ sealed class FrontendScreens(PlayerInterface player)
     internal void OfferRestart() => AskRestart("Nobody is left in your faction. Start a new one?");
 
     /// <summary>
-    /// The Restart message box with the question <paramref name="text"/>; Restart sends the command for the faction shown now.
+    /// The Restart message box with the question <paramref name="text"/>; confirming opens a second confirmation with a 5-second countdown before
+    /// sending the command for the faction shown now.
     /// </summary>
     void AskRestart(string text)
     {
         if (!CanRestart) return;
 
         int faction = player.Viewer.Faction;
-        player.Confirm("Restart", text, Restart, "Restart");
+        player.Confirm("Restart", text, AskReallySure, "Restart");
+
+        void AskReallySure()
+        {
+            long unlockAt = System.Diagnostics.Stopwatch.GetTimestamp() + (long)(5.0 * System.Diagnostics.Stopwatch.Frequency);
+            player.Confirm("Are you really sure?",
+                "Are you really sure you want to restart your clan? This cannot be undone.",
+                Restart, "Restart", confirmUnlockAt: unlockAt);
+        }
 
         void Restart()
         {
@@ -638,7 +715,7 @@ sealed class FrontendScreens(PlayerInterface player)
         switch (e.Widget)
         {
             case "ResumeButton": player.FaithfulScreens.Close("menu"); break;
-            case "RestartButton" when !title: ConfirmRestart(); break;
+            case Multiplayer.MultiplayerLayouts.RestartButton when !title: ConfirmRestart(); break;
             case Multiplayer.MultiplayerLayouts.UnstuckButton when !title: RequestUnstuck(); break;
             case "NewGameButton" when title || CanUseLocalSaves():
                 if (!wasOpen)
@@ -660,6 +737,14 @@ sealed class FrontendScreens(PlayerInterface player)
                 break;
             case "OptionsButton": player.RaiseScreenAction(e); break;
             case Multiplayer.MultiplayerLayouts.TitleButton: player.MultiplayerDialog.Open(); break;
+            case "ReplaysButton":
+                player.FaithfulScreens.Close("menu");
+                player.OpenReplays?.Invoke();
+                break;
+            case Multiplayer.TicketWindow.Button:
+                player.FaithfulScreens.Close("menu");
+                player.Tickets.Open();
+                break;
             case Multiplayer.MultiplayerLayouts.MenuButton:
                 player.FaithfulScreens.Close("menu");
                 player.HostMenu.OpenForRole();
@@ -669,7 +754,8 @@ sealed class FrontendScreens(PlayerInterface player)
                 _creditsStart = System.Diagnostics.Stopwatch.GetTimestamp();
                 break;
             case "ContinueButton":
-                if (ContinueSlot is { } last) player.RaiseScreenAction(new("title", "ContinueButton", "load", last.Folder));
+                if (ContinueSlot is { } last)
+                    AskToHost(last, () => player.RaiseScreenAction(new("title", "ContinueButton", "load", last.Folder)));
                 break;
             case "ExitButton":
                 player.Confirm("EXIT", "Are you sure you want to exit?", () => player.RaiseScreenAction(new("menu", "ExitGameButton", "exit")));
@@ -678,7 +764,10 @@ sealed class FrontendScreens(PlayerInterface player)
             case "ExitGameButton":
                 player.Confirm("EXIT", player.HostsServer
                         ? "Return to the main menu or quit the game? The server saves the game and stops, and the other players are disconnected."
-                        : player.Viewer.Exists
+                        : player.CharactersStayOnLeave
+                        ? "Your characters are in combat, near enemies or held captive and will stay in the world if you leave now. "
+                            + "Return to the main menu or quit anyway?"
+                        : player.Viewer.Exists && player.Viewer.SeatId == 0
                         ? "Return to the main menu or quit the game? Unsaved progress will be lost."
                         : "Return to the main menu or quit the game?",
                     () => player.RaiseScreenAction(new("menu", "MainMenuButton", "main-menu")), "MAIN MENU",
@@ -696,7 +785,9 @@ sealed class FrontendScreens(PlayerInterface player)
     {
         if (PendingConfirmation is { SplitAmount: true } && player.StackSplitDialog.AmountAction(e)) return;
         if (PendingConfirmation is { TextInput: { } input } && input.Action(e)) return;
+        if (PendingConfirmation is { Links: { } links } && links.Action(player, e)) return;
         if (e.Widget is not ("ButtonA" or "ButtonB" or "ButtonC")) return;
+        if (e.Widget == "ButtonA" && PendingConfirmation is { } pending && pending.RemainingConfirmSeconds() > 0) return;
 
         var confirm = PendingConfirmation;
         PendingConfirmation = null;
@@ -717,7 +808,12 @@ sealed class FrontendScreens(PlayerInterface player)
     {
         if (player.AdvancedOptions.AdvancedAction(e)) return;
 
-        if (e.Widget == "CancelButton") player.FaithfulScreens.Close(e.Screen);
+        if (e.Widget == "CancelButton")
+        {
+            _scrolledStartIndex = -1;
+            player.ScrollBars.ForgetView(StartDescriptionView);
+            player.FaithfulScreens.Close(e.Screen);
+        }
         else if (e.Widget == "LeftButton" && _starts.Count > 0)
             _startIndex = (_startIndex + _starts.Count - 1) % _starts.Count;
         else if (e.Widget == "RightButton" && _starts.Count > 0) _startIndex = (_startIndex + 1) % _starts.Count;
@@ -781,7 +877,8 @@ sealed class FrontendScreens(PlayerInterface player)
     /// </summary>
     void ImportSlot(SaveSlot importSlot)
     {
-        void Import() => player.RaiseScreenAction(new("import", "ImportButton", "import", importSlot.Folder));
+        void Import() => AskToHost(importSlot, () => player.RaiseScreenAction(new("import", "ImportButton", "import", importSlot.Folder)),
+            Loc.Mark("IMPORT GAME"), Loc.Mark("Import"));
 
         if (!_slotReadable)
             player.Notice("This save file is invalid", true);   // the original's message box for a save whose row reads ERROR
@@ -805,11 +902,51 @@ sealed class FrontendScreens(PlayerInterface player)
     }
 
     /// <summary>
+    /// Runs <paramref name="load"/>, which plays <paramref name="slot"/> without a server; first asks when that would play another faction than the
+    /// player's own (<see cref="SaveSlotInfo.OwnClan"/>), as its squads and money then look lost: a clans game goes on when it is hosted. A clans
+    /// game already played that way does not ask again. <paramref name="title"/> and <paramref name="yes"/> are the box's title and button.
+    /// </summary>
+    void AskToHost(SaveSlot slot, Action load, string title = "LOAD GAME", string yes = "Load")
+    {
+        if (player.Viewer is { Exists: true, Mode: Simulation.Player.PlayerMode.FreeClans })
+        {
+            load();
+            return;
+        }
+
+        bool ownClan = false;
+        try
+        {
+            ownClan = SaveCatalog.ReadInfo(slot, Multiplayer.PlayerKeyFile.KnownIdentity).OwnClan;
+        }
+        catch (Exception e) when (SaveCatalog.IsReadError(e))
+        {
+            /* the load says what is wrong with it */
+        }
+
+        if (!ownClan)
+        {
+            load();
+            return;
+        }
+
+        player.Confirm(title, "This is a multiplayer Clans game. Loading it here plays its first faction, not your own, "
+            + "which stays in the save. To go on with your faction, host it from the main menu.", load, yes,
+            player.Viewer.Exists ? null : ("Host", () => player.MultiplayerDialog.OpenHost(slot.Folder)));
+    }
+
+    /// <summary>
+    /// The quickload key: the quicksave slot, which a hosted game's quicksave shares, loaded by <paramref name="load"/>.
+    /// </summary>
+    internal void QuickLoad(Action load) =>
+        AskToHost(new(Simulation.Saving.QuickSave.Name, Simulation.Saving.QuickSave.Folder(), default, Writable: true), load);
+
+    /// <summary>
     /// The load window's Load, asking first in play.
     /// </summary>
     void LoadSlot(SaveSlot loadSlot)
     {
-        void Load() => player.RaiseScreenAction(new("load", "LoadButton", "load", loadSlot.Folder));
+        void Load() => AskToHost(loadSlot, () => player.RaiseScreenAction(new("load", "LoadButton", "load", loadSlot.Folder)));
 
         if (player.Viewer.Exists)
             player.Confirm("LOAD GAME", "Load this save? Unsaved progress will be lost.", Load);
@@ -871,6 +1008,8 @@ sealed class FrontendScreens(PlayerInterface player)
     {
         foreach (string id in new[] { "new-game", "load", "import" }) player.FaithfulScreens.Close(id);
 
+        _scrolledStartIndex = -1;
+        player.ScrollBars.ForgetView(StartDescriptionView);
         player.MultiplayerDialog.Dismiss();
         player.AdvancedOptions.AdvancedOpen = false;
         ShowCredits = false;
@@ -905,7 +1044,7 @@ sealed class FrontendScreens(PlayerInterface player)
     /// <summary>
     /// Makes the named buttons live: enabled, each its own action.
     /// </summary>
-    static void Enable(UiBindings b, params string[] names)
+    internal static void Enable(UiBindings b, params string[] names)
     {
         foreach (string name in names)
         {
@@ -930,6 +1069,35 @@ sealed class FrontendScreens(PlayerInterface player)
     }
 
     /// <summary>
+    /// Only controls offered by this connection take space in the game menu.
+    /// </summary>
+    void BindServerButtons(UiBindings b)
+    {
+        if (player.HostMenu.Offered)
+        {
+            Enable(b, Multiplayer.MultiplayerLayouts.UnstuckButton);
+            b.Text[Multiplayer.MultiplayerLayouts.UnstuckButton] = UpperCaption("Unstuck");
+        }
+        else b.Hidden.Add(Multiplayer.MultiplayerLayouts.UnstuckButton);
+
+        if (CanRestart)
+        {
+            Enable(b, Multiplayer.MultiplayerLayouts.RestartButton);
+            b.Text[Multiplayer.MultiplayerLayouts.RestartButton] = UpperCaption("Restart");
+        }
+        else b.Hidden.Add(Multiplayer.MultiplayerLayouts.RestartButton);
+
+        if (player.Tickets.Offered)
+        {
+            Enable(b, Multiplayer.TicketWindow.Button);
+            b.Text[Multiplayer.TicketWindow.Button] = player.Tickets.Caption.ToUpperInvariant();
+        }
+        else b.Hidden.Add(Multiplayer.TicketWindow.Button);
+
+        BindHostMenuButton(b);
+    }
+
+    /// <summary>
     /// The title's buttons (with Continue only while its save exists) and its credits, or the Esc menu's.
     /// </summary>
     void BindTitle(string id, UiBindings b)
@@ -943,7 +1111,7 @@ sealed class FrontendScreens(PlayerInterface player)
 
         if (id == "menu")
         {
-            Enable(b, "ExitGameButton", "ResumeButton");
+            Enable(b, "ExitGameButton", "ResumeButton", "ReplaysButton");
             if (local && player.Viewer.Exists) Enable(b, "SaveGameButton");
             else b.Disabled.Add("SaveGameButton");
 
@@ -952,26 +1120,14 @@ sealed class FrontendScreens(PlayerInterface player)
 
             foreach (var (widget, caption) in TitleMenu.MenuCaptions) b.Text[widget] = UpperCaption(caption);
 
-            if (player.HostMenu.Offered)
-            {
-                Enable(b, Multiplayer.MultiplayerLayouts.UnstuckButton);
-                b.Text[Multiplayer.MultiplayerLayouts.UnstuckButton] = UpperCaption("Unstuck");
-            }
-            else b.Hidden.Add(Multiplayer.MultiplayerLayouts.UnstuckButton);
-
-            if (CanRestart)
-            {
-                Enable(b, "RestartButton");
-                b.Text["RestartButton"] = UpperCaption("Restart");
-            }
-            else b.Hidden.Add("RestartButton");
-
-            BindHostMenuButton(b);
+            BindServerButtons(b);
+            Multiplayer.MultiplayerLayouts.PlaceMenuButtons(player.FaithfulScreens.Layout("menu"), b, player.InterfaceScale);
             return;
         }
 
-        Enable(b, "ExitButton", "CreditsButton", Multiplayer.MultiplayerLayouts.TitleButton);
-        if (player.MeitouMainMenu)
+        Enable(b, "ExitButton", "CreditsButton", "ReplaysButton", Multiplayer.MultiplayerLayouts.TitleButton);
+        bool mergedImport = player.MeitouMainMenu && player.NativeMeitouHud;
+        if (mergedImport)
         {
             // Import game is merged into the reworked Meitou Load Game dialog.
             b.Hidden.Add("ImportGameButton");
@@ -984,7 +1140,8 @@ sealed class FrontendScreens(PlayerInterface player)
 
         if (player.MeitouMainMenu)
         {
-            foreach (var (widget, at) in player.TitleMenu.MenuLayout(card: ContinueSlot is not null)) b.Positions[widget] = at;
+            foreach (var (widget, at) in player.TitleMenu.MenuLayout(card: ContinueSlot is not null, includeImport: !mergedImport))
+                b.Positions[widget] = at;
         }
 
         // Continue is shown only while the last save written still exists (docs/game/ui-screens.md section 3), not greyed out.
@@ -1170,9 +1327,10 @@ sealed class FrontendScreens(PlayerInterface player)
     /// </summary>
     void BindMessage(UiBindings b)
     {
+        bool confirmLocked = PendingConfirmation is { } pending && pending.RemainingConfirmSeconds() > 0;
         b.Text["Root"] = PendingConfirmation?.Title ?? "";
         b.Text["MessageText"] = PendingConfirmation?.Text ?? "";
-        b.Text["ButtonA"] = PendingConfirmation?.Yes ?? "YES";
+        b.Text["ButtonA"] = PendingConfirmation?.ConfirmCaption() ?? "YES";
 
         if (PendingConfirmation is { OkOnly: true })
         {
@@ -1192,6 +1350,8 @@ sealed class FrontendScreens(PlayerInterface player)
             b.Hidden.Add("ButtonC");
             b.Text["ButtonB"] = PendingConfirmation?.Cancel ?? "CANCEL";
         }
+
+        if (confirmLocked) b.Disabled.Add("ButtonA");
 
         b.Properties["MessageText"] = new Dictionary<string, string> { ["Static"] = "true", ["WordWrap"] = "true" };
         b.Properties["ButtonA"] = new Dictionary<string, string> { ["DefaultAction"] = "true" };
@@ -1245,37 +1405,55 @@ sealed class FrontendScreens(PlayerInterface player)
     }
 
     /// <summary>
+    /// Scrolls Faithful UI's new-game start description panel under the pointer (<see cref="AddStartLines"/>); false elsewhere or while it fits.
+    /// </summary>
+    internal bool StartWheel(Vector2 p, float steps) =>
+        player.FaithfulScreens.IsOpen("new-game") && player.ScrollBars.ViewWheel(StartDescriptionView, p, steps, 48f * player.UiScale);
+
+    /// <summary>
     /// The lines of a DatapanelGUI over the arranged widget <paramref name="panel"/>, in its rows (<see cref="DatapanelRows"/>;
     /// <paramref name="rows"/> a screen, 55 by default, the start window sets 40), the label from 3 % of the width and 96 % wide, a value
     /// right-aligned in 93 % from the same place. The last label of a <paramref name="lastWraps"/> panel is a wrapped paragraph down to the
-    /// panel's bottom (the start's description).
+    /// panel's bottom (the start's description), scrolling with a vertical bar when <paramref name="scrollView"/> and <paramref name="scrollBar"/>
+    /// are given and the wrapped text overflows the panel.
     /// </summary>
     internal void AddDatapanel(List<UiControl> controls, string panel, IReadOnlyList<(string Label, string Value)> lines, bool lastWraps,
-        float rows = DatapanelRows.DefaultPerScreen)
+        float rows = DatapanelRows.DefaultPerScreen, string? scrollView = null, string? scrollBar = null)
     {
         if (controls.FirstOrDefault(c => c.Name == panel) is not { } host) return;
 
         var area = host.Bounds;
-        float width = area.Width;
         var grid = DatapanelRows.For(area.Height, rows, player.Height);
         float pitch = grid.Pitch;
         var clip = area.Intersect(host.Clip ?? area);
+        string ink = MyGuiColours.TemplateInk(player.UiResources, "Kenshi_TextboxStandardText");
+
+        float scroll = 0f;
+        float lastHeight = 0f;
+        if (scrollView is not null && scrollBar is not null && lastWraps && lines.Count > 0)
+        {
+            scroll = MeasureDatapanelScroll(controls, scrollView, scrollBar, ref area, grid, lines[^1].Label, lines.Count - 1, ink, clip,
+                out lastHeight);
+        }
+
+        float width = area.Width;
+        var textClip = clip.Intersect(area);
 
         for (int i = 0; i < lines.Count; i++)
         {
             var (label, value) = lines[i];
-            float top = area.Y + grid.Top(i);
+            float top = area.Y + grid.Top(i) - scroll;
             bool wrap = lastWraps && i == lines.Count - 1;
-            var labelBounds = new UiRect(area.X + 0.03f * width, top, (wrap ? 0.96f : value.Length > 0 ? 0.93f : 0.96f) * width,
-                wrap ? area.Y + area.Height - top : pitch);
+            float boxHeight = wrap ? MathF.Max(lastHeight, area.Height - grid.Top(i)) : pitch;
+            var labelBounds = new UiRect(area.X + 0.03f * width, top, (wrap ? 0.96f : value.Length > 0 ? 0.93f : 0.96f) * width, boxHeight);
             controls.Add(new($"{panel}-label-{i}", "TextBox", labelBounds, label, "", "Kenshi_TextboxStandardText", true,
                 new Dictionary<string, string>
                 {
                     ["TextAlign"] = "Left Top",
-                    ["TextColour"] = MyGuiColours.TemplateInk(player.UiResources, "Kenshi_TextboxStandardText"),
+                    ["TextColour"] = ink,
                     ["WordWrap"] = wrap ? "true" : "false",
                 },
-                Vector4.Zero, Pickable: false, Clip: clip));
+                Vector4.Zero, Pickable: false, Clip: textClip));
             if (value.Length == 0) continue;
 
             controls.Add(new($"{panel}-value-{i}", "TextBox", new(area.X + 0.03f * width, top, 0.93f * width, pitch), value, "",
@@ -1283,10 +1461,56 @@ sealed class FrontendScreens(PlayerInterface player)
                 new Dictionary<string, string>
                 {
                     ["TextAlign"] = "Right Top",
-                    ["TextColour"] = MyGuiColours.TemplateInk(player.UiResources, "Kenshi_TextboxStandardText"),
+                    ["TextColour"] = ink,
                 },
-                Vector4.Zero, Pickable: false, Clip: clip));
+                Vector4.Zero, Pickable: false, Clip: textClip));
         }
+    }
+
+    /// <summary>
+    /// Measures whether a wrapped final line of a DatapanelGUI overflows <paramref name="area"/> and, when it does, attaches its vertical scrollbar
+    /// via <see cref="ScrollBars.DatapanelView"/> (narrowing <paramref name="area"/>) and returns the scroll offset and wrapped height.
+    /// </summary>
+    float MeasureDatapanelScroll(List<UiControl> controls, string scrollView, string scrollBar, ref UiRect area, DatapanelRows grid,
+        string text, int lineIndex, string ink, UiRect clip, out float textHeight)
+    {
+        textHeight = 0f;
+        if (!player.CanMeasureUiText)
+        {
+            player.ScrollBars.ForgetView(scrollView);
+            return 0f;
+        }
+
+        float top = grid.Top(lineIndex);
+        float fullHeight = MeasureDatapanelText(text, 0.96f * area.Width, ink);
+        if (top + fullHeight <= area.Height + 0.5f)
+        {
+            player.ScrollBars.ForgetView(scrollView);
+            return 0f;
+        }
+
+        float narrowWidth = MathF.Max(0f, area.Width - player.ScrollBars.DatapanelBarWidth);
+        textHeight = MeasureDatapanelText(text, 0.96f * narrowWidth, ink);
+        float canvas = top + textHeight + 0.03f * area.Height;
+        return player.ScrollBars.DatapanelView(scrollView, scrollBar, controls, ref area, canvas, grid.Pitch, clip);
+    }
+
+    /// <summary>
+    /// Measures the wrapped pixel height of <paramref name="text"/> in a <c>Kenshi_TextboxStandardText</c> box <paramref name="width"/> wide.
+    /// </summary>
+    float MeasureDatapanelText(string text, float width, string ink)
+    {
+        if (text.Length == 0 || width <= 0f) return 0f;
+
+        var probe = new UiControl("probe", "TextBox", new(0f, 0f, width, 100f), text, "", "Kenshi_TextboxStandardText", true,
+            new Dictionary<string, string>
+            {
+                ["TextAlign"] = "Left Top",
+                ["TextColour"] = ink,
+                ["WordWrap"] = "true",
+            },
+            Vector4.Zero, Pickable: false);
+        return player.UiTextHeight(probe, player.StandardPixels);
     }
 
     /// <summary>
@@ -1301,6 +1525,7 @@ sealed class FrontendScreens(PlayerInterface player)
 
         if (PendingConfirmation is { SplitAmount: true }) player.StackSplitDialog.AddAmountRow(controls);
         if (PendingConfirmation is { TextInput: { } input }) input.AddRow(player, controls);
+        if (PendingConfirmation is { Links: { } links }) links.AddRows(player, controls);
 
         string[] buttons = [.. new[] { "ButtonA", "ButtonB", "ButtonC" }.Where(n => controls.Any(c => c.Name == n))];
 
@@ -1341,9 +1566,9 @@ sealed class FrontendScreens(PlayerInterface player)
             player.ScrollBars.ForgetView("message");
         }
 
-        if (PendingConfirmation is null or { SplitAmount: true } or { TextInput: not null } || !player.CanMeasureUiText)
+        if (PendingConfirmation is null or { SplitAmount: true } or { TextInput: not null } or { Links: not null } || !player.CanMeasureUiText)
         {
-            player.ScrollBars.ForgetView("message");
+            if (PendingConfirmation?.Links is null) player.ScrollBars.ForgetView("message");
             return;
         }
 
@@ -1421,11 +1646,23 @@ sealed class FrontendScreens(PlayerInterface player)
     static bool IsMessageText(UiControl c) => c.Name == "MessageText" || c.Properties.GetValueOrDefault("CaptionOwner") == "MessageText";
 
     /// <summary>
-    /// The start's lines (FUN_140916620): difficulty, cash, play style as the record has them (not translated), then its description.
+    /// The start's lines (FUN_140916620): difficulty, cash, play style as the record has them (not translated), then its description; scrolls with
+    /// a vertical bar when the wrapped description overflows <c>DescriptionPanel</c>.
     /// </summary>
     internal void AddStartLines(List<UiControl> controls)
     {
-        if (_starts.Count == 0) return;
+        if (_starts.Count == 0)
+        {
+            _scrolledStartIndex = -1;
+            player.ScrollBars.ForgetView(StartDescriptionView);
+            return;
+        }
+
+        if (_scrolledStartIndex != _startIndex)
+        {
+            _scrolledStartIndex = _startIndex;
+            player.ScrollBars.ForgetView(StartDescriptionView);
+        }
 
         var start = _starts[_startIndex];
         AddDatapanel(controls, "DescriptionPanel",
@@ -1434,7 +1671,7 @@ sealed class FrontendScreens(PlayerInterface player)
             (Loc.Tr("Cash:"), "c." + start.Money.ToString(CultureInfo.InvariantCulture)),
             (Loc.Tr("Play Style:"), ShownText.Record(start.Id, start.Style, "style")),
             (ShownText.Record(start.Id, start.Description, "description"), ""),
-        ], lastWraps: true, rows: 40);
+        ], lastWraps: true, rows: 40, scrollView: StartDescriptionView, scrollBar: StartDescriptionBar);
     }
 
     /// <summary>

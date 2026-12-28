@@ -47,17 +47,31 @@ sealed class WorkSiteViews
     WorkSiteSnapshot[] _published = [];
 
     /// <summary>
+    /// The tick of the last look at every job and site; -1 before.
+    /// </summary>
+    long _lookedAt = -1;
+
+    /// <summary>
+    /// The ticks a server's list stands: a job's site is a fraction of a second late in it.
+    /// </summary>
+    const int ServerKeepTicks = 6;
+
+    /// <summary>
     /// Scratch buffer for <see cref="Of"/> so unchanged publishes allocate nothing.
     /// </summary>
     readonly List<WorkSiteSnapshot> _scratch = [];
 
     /// <summary>
-    /// The snapshot of each of <paramref name="ids"/> <paramref name="resolve"/> finds, in order: the last list while every site is the same.
+    /// The snapshot of each site <see cref="GatherJobSiteIds"/> names that <paramref name="resolve"/> finds, in order: the last list while every site
+    /// is the same.
     /// </summary>
-    public IReadOnlyList<WorkSiteSnapshot> Of(List<string> ids, Func<string, WorkSiteSnapshot?> resolve)
+    public IReadOnlyList<WorkSiteSnapshot> Of(World world, Func<string, WorkSiteSnapshot?> resolve)
     {
+        if (Stands(world)) return _published;
+
+        _lookedAt = world.Tick;
         _scratch.Clear();
-        foreach (var id in ids)
+        foreach (var id in GatherJobSiteIds(world))
             if (resolve(id) is { } site) _scratch.Add(site);
 
         if (_scratch.Count == _published.Length)
@@ -73,14 +87,49 @@ sealed class WorkSiteViews
     }
 
     /// <summary>
+    /// Whether a server hands out the last list again without a look at the jobs and their sites.
+    /// </summary>
+    bool Stands(World world) =>
+        world.Settings.Server is not null && !world.RepeatedPublish && _lookedAt >= 0 && world.Tick - _lookedAt < ServerKeepTicks;
+
+    /// <summary>
+    /// Scratch site-id list and dedup set for <see cref="JobSiteIds(World)"/> so publishes do not allocate per tick.
+    /// </summary>
+    readonly List<string> _idScratch = [];
+
+    /// <summary>
+    /// Scratch dedup set paired with <see cref="_idScratch"/>.
+    /// </summary>
+    readonly HashSet<string> _seenScratch = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Collects the site ids the living player characters' jobs name into <see cref="_idScratch"/>, once each, in slot and job order.
+    /// </summary>
+    List<string> GatherJobSiteIds(World world)
+    {
+        _idScratch.Clear();
+        _seenScratch.Clear();
+        CollectJobSiteIds(world, _idScratch, _seenScratch);
+        return _idScratch;
+    }
+
+    /// <summary>
     /// The site ids the living player characters' jobs name, once each, in slot and job order.
     /// </summary>
     public static List<string> JobSiteIds(World world)
     {
-        var table = world.Characters;
         var ids = new List<string>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        for (int slot = 0; slot < table.HighWater; slot++)
+        CollectJobSiteIds(world, ids, new HashSet<string>(StringComparer.Ordinal));
+        return ids;
+    }
+
+    /// <summary>
+    /// Populates <paramref name="ids"/> with unique job site ids from living player characters.
+    /// </summary>
+    static void CollectJobSiteIds(World world, List<string> ids, HashSet<string> seen)
+    {
+        var table = world.Characters;
+        foreach (int slot in table.Slots(ColdColumn.Player))
         {
             if (!table.Previous[slot].Alive || table.Cold(slot) is not { IsPlayer: true, Jobs.Count: > 0 } cold)
                 continue;
@@ -88,8 +137,6 @@ sealed class WorkSiteViews
             foreach (var job in cold.Jobs)
                 if (job.Site is { } id && seen.Add(id)) ids.Add(id);
         }
-
-        return ids;
     }
 
     /// <summary>

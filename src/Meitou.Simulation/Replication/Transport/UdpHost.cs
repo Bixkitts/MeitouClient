@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using LiteNetLib;
+using Meitou.Online;
 
 namespace Meitou.Simulation.Replication.Transport;
 
@@ -67,7 +68,7 @@ sealed class UdpHost : IDisposable
     {
         _options = options;
         _accepting = accepting;
-        _manager = new NetManager(CreateListener());
+        _manager = new NetManager(CreateListener()) { UnconnectedMessagesEnabled = accepting };
         Configure(_manager, options);
     }
 
@@ -81,6 +82,7 @@ sealed class UdpHost : IDisposable
     /// </summary>
     static void Configure(NetManager manager, UdpOptions options)
     {
+        manager.EnableStatistics = true;
         manager.UnsyncedEvents = true;
         manager.UnsyncedReceiveEvent = true;
         manager.UnsyncedDeliveryEvent = true;
@@ -106,6 +108,7 @@ sealed class UdpHost : IDisposable
         listener.NetworkReceiveEvent += OnNetworkReceive;
         listener.DeliveryEvent += OnMessageDelivered;
         listener.NetworkLatencyUpdateEvent += OnLatencyUpdate;
+        listener.NetworkReceiveUnconnectedEvent += OnUnconnectedMessage;
         return listener;
     }
 
@@ -152,13 +155,41 @@ sealed class UdpHost : IDisposable
     /// </summary>
     void OnConnectionRequest(ConnectionRequest request)
     {
-        if (!_accepting || _manager.ConnectedPeersCount >= _options.MaxConnections)
+        bool full = _options.MaxConnections > 0 && _manager.ConnectedPeersCount >= _options.MaxConnections;
+        if (!_accepting || full || _waiting.Count >= IListener.MaxPending)
         {
             request.Reject();
             return;
         }
 
         request.AcceptIfKey(ConnectionKey);
+    }
+
+    #endregion
+
+    #region Server query
+
+    /// <summary>
+    /// How many questions are answered.
+    /// </summary>
+    readonly QueryBudget _queryBudget = new();
+
+    /// <summary>
+    /// What a listener says of its server to anyone who asks without connecting (<see cref="ServerQuery"/>, docs/replication.md "Server list");
+    /// null, or a null answer: questions are not answered. Called on the library's threads.
+    /// </summary>
+    public Func<ServerInfo?>? Query { get; set; }
+
+    /// <summary>
+    /// A datagram from no peer: a server question is answered with what <see cref="Query"/> says, to the address it came from. The answer is never
+    /// longer than the question (<see cref="ServerQuery.PayloadBytes"/>).
+    /// </summary>
+    void OnUnconnectedMessage(IPEndPoint remote, NetPacketReader reader, UnconnectedMessageType type)
+    {
+        if (type != UnconnectedMessageType.BasicMessage || Query is not { } query) return;
+        if (!ServerQuery.TryReadRequest(reader.GetRemainingBytesSpan(), out ulong nonce) || !_queryBudget.Take(remote.Address)) return;
+
+        if (query() is { } info) _manager.SendUnconnectedMessage(ServerQuery.Reply(nonce, info), remote);
     }
 
     #endregion

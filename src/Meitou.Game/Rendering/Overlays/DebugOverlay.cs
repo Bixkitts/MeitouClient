@@ -355,6 +355,11 @@ public sealed unsafe class DebugOverlay : IDisposable
         WrapLines(text, width, s => MeasureText(s, scale), (s, w) => FitText(s, w, scale));
 
     /// <summary>
+    /// An edit box's text in lines of <paramref name="width"/>, its spaces kept (<see cref="WrapEditLines"/>).
+    /// </summary>
+    public IReadOnlyList<string> WrapEditText(string text, float width, float scale = 1) => WrapEditLines(text, width, s => MeasureText(s, scale));
+
+    /// <summary>
     /// Wraps <paramref name="text"/> into lines fitting within <paramref name="width"/> using caller-supplied measurement and fitting delegates,
     /// breaking at spaces and between CJK pieces.
     /// </summary>
@@ -382,6 +387,71 @@ public sealed unsafe class DebugOverlay : IDisposable
             result.Add(fit(line, width));
         }
         return result;
+    }
+
+    /// <summary>
+    /// An edit box's <paramref name="text"/> wrapped to <paramref name="width"/> with every character kept, so a typed space shows at once and the
+    /// caret finds its place: the spaces after a word stay at the end of its line, past the width if they must, and a word longer than the line is
+    /// cut where it is full. Joined, the lines of a paragraph are the paragraph.
+    /// </summary>
+    internal static IReadOnlyList<string> WrapEditLines(string text, float width, Func<string, float> measure)
+    {
+        var result = new List<string>();
+        foreach (string paragraph in text.ReplaceLineEndings("\n").Split('\n'))
+        {
+            string line = "";
+            int at = 0;
+            while (at < paragraph.Length)
+            {
+                int end = paragraph.IndexOf(' ', at);
+                foreach (string piece in Pieces(paragraph[at..(end < 0 ? paragraph.Length : end)]))
+                {
+                    // Between two spaces in a row there is no word to move down.
+                    if (piece.Length == 0) continue;
+
+                    if (line.Length > 0 && measure(line + piece) > width)
+                    {
+                        result.Add(line);
+                        line = "";
+                    }
+
+                    line += piece;
+                    while (line.Length > 1 && measure(line) > width)
+                    {
+                        int full = FullAt(line, width, measure);
+                        if (full >= line.Length) break;
+
+                        result.Add(line[..full]);
+                        line = line[full..];
+                    }
+                }
+
+                if (end < 0) break;
+
+                line += ' ';
+                at = end + 1;
+            }
+
+            result.Add(line);
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// How many characters of <paramref name="line"/> fit in <paramref name="width"/>, at least its first one and never half a surrogate pair.
+    /// </summary>
+    static int FullAt(string line, float width, Func<string, float> measure)
+    {
+        int fits = MyGuiText.RuneAt(line, 0).Utf16SequenceLength, over = line.Length;
+        while (fits < over - 1)
+        {
+            int middle = (fits + over) / 2;
+            if (measure(line[..middle]) <= width) fits = middle;
+            else over = middle;
+        }
+
+        return fits > 1 && fits < line.Length && char.IsLowSurrogate(line[fits]) ? fits - 1 : fits;
     }
 
     /// <summary>
@@ -594,7 +664,13 @@ public sealed unsafe class DebugOverlay : IDisposable
     /// <summary>
     /// <see cref="Text"/> drawn <paramref name="scale"/> times the font's size.
     /// </summary>
-    public float TextScaled(string s, float x, float top, Vector4 colour, float scale)
+    public float TextScaled(string s, float x, float top, Vector4 colour, float scale) => TextScaled(s, x, top, colour, scale, shadow: false);
+
+    /// <summary>
+    /// <see cref="Text"/> drawn <paramref name="scale"/> times the font's size; pass <paramref name="shadow"/> for a drop-shadow pass so colour
+    /// glyphs (emoji) draw as a silhouette in <paramref name="colour"/>.
+    /// </summary>
+    public float TextScaled(string s, float x, float top, Vector4 colour, float scale, bool shadow)
     {
         if (_imageBatch is not null) throw new InvalidOperationException("Flush UI images before queuing text.");
         var key = (s, x, top, scale, colour);
@@ -612,7 +688,7 @@ public sealed unsafe class DebugOverlay : IDisposable
             }
             ui.Ensure(s);
             if (ui.Generation != _cacheGeneration) DropCachedGeometry(ui.Generation);
-            return UiText(ui, key);
+            return UiText(ui, key, shadow);
         }
 
         // The stb faces are immutable. Bound the cache even for scrolling text and continuously changing counters.
@@ -675,7 +751,7 @@ public sealed unsafe class DebugOverlay : IDisposable
     /// <summary>
     /// Queues the glyph quads of a UI-font line (every glyph exists: <see cref="UiFont.Ensure"/> ran) and caches them.
     /// </summary>
-    float UiText(UiFont ui, (string Text, float X, float Top, float Scale, Vector4 Colour) key)
+    float UiText(UiFont ui, (string Text, float X, float Top, float Scale, Vector4 Colour) key, bool shadow)
     {
         var (s, x, top, scale, colour) = key;
         int first = _batch.Count, generation = ui.Generation;
@@ -697,7 +773,7 @@ public sealed unsafe class DebugOverlay : IDisposable
             var g = ui.Lookup(codePoint, phase);
             if (g.PixelWidth > 0)
             {
-                GlyphQuad(ui, g, gx, gy, scale, colour);
+                GlyphQuad(ui, g, gx, gy, scale, colour, shadow);
                 colourGlyphs |= g.Colour;
             }
             x += g.Advance * scale;
@@ -713,14 +789,14 @@ public sealed unsafe class DebugOverlay : IDisposable
     /// Queues the quad of UI-font glyph <paramref name="g"/> drawn from (<paramref name="x"/>, <paramref name="baseline"/>): a colour glyph (an
     /// emoji) as an image of the font's colour atlas, keeping its colours (<see cref="UiFont.ColourGlyphTint"/>).
     /// </summary>
-    void GlyphQuad(UiFont ui, in UiFont.Glyph g, float x, float baseline, float scale, Vector4 colour)
+    void GlyphQuad(UiFont ui, in UiFont.Glyph g, float x, float baseline, float scale, Vector4 colour, bool shadow)
     {
         // The atlas can have been replaced by the lookup of a glyph the line needed after all (it was too full): it is read for each glyph.
         var (texture, side) = ui.AtlasOf(g);
         NoteAtlas(texture, g.Colour);
 
         var uv = g.Uv(side);
-        var tint = g.Colour ? UiFont.ColourGlyphTint(colour) : colour;
+        var tint = g.Colour ? UiFont.ColourGlyphTint(colour, shadow) : colour;
         Quad(x + g.OffsetX * scale, baseline + g.OffsetY * scale, x + (g.OffsetX + g.Width) * scale, baseline + (g.OffsetY + g.Height) * scale,
             uv.X, uv.Y, uv.Z, uv.W, tint);
     }

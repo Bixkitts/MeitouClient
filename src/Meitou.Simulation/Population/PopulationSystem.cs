@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Globalization;
 using System.Numerics;
 using Meitou.Data;
 using Meitou.Data.Characters;
@@ -48,7 +50,7 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
     /// <summary>
     /// Each site's resident state, by site index.
     /// </summary>
-    readonly SiteState[] _states;
+    SiteState[] _states;
 
     /// <summary>
     /// The zones the towns are centred in (a town is made when its zone is active).
@@ -59,9 +61,30 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
     /// </summary>
     readonly ConcurrentQueue<BuiltTown> _built = new();
     /// <summary>
+    /// Whether a town the build thread has finished waits for the next tick to take it in (what a test waits on, instead of an unknown time).
+    /// </summary>
+    internal bool TownBuilt => !_built.IsEmpty;
+
+    /// <summary>
+    /// Sorted staging list of built towns waiting to be committed (at most one per play tick to avoid multi-town spawn spikes).
+    /// </summary>
+    readonly List<BuiltTown> _readyTowns = [];
+    /// <summary>
+    /// Town sites currently mid-commit across ticks outside the loading screen, in start order (<see cref="CommitTownStep"/>).
+    /// </summary>
+    readonly List<int> _committingSites = [];
+    /// <summary>
+    /// Maximum town buildings registered per tick outside the loading screen (<see cref="CommitTownStep"/>).
+    /// </summary>
+    const int RegisterBuildingsPerTick = 5;
+    /// <summary>
+    /// Maximum town squads spawned per tick outside the loading screen (<see cref="CommitTownStep"/>).
+    /// </summary>
+    const int SpawnSquadsPerTick = 4;
+    /// <summary>
     /// The build thread's work queue (null: built on the tick's thread, <see cref="PopulationSettings.Background"/> off).
     /// </summary>
-    readonly BlockingCollection<Action>? _work;
+    readonly BlockingCollection<PopulationBuild>? _work;
     /// <summary>
     /// The build thread (null without <see cref="_work"/>).
     /// </summary>
@@ -107,9 +130,31 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
     /// </summary>
     readonly BossRespawn _bosses;
     /// <summary>
+    /// The server's boss guards (<see cref="World.BossGuardFactor"/>): a living boss's guards at home are multiplied and made again.
+    /// </summary>
+    readonly BossGuards _guards;
+    /// <summary>
     /// The server's nest respawn (<see cref="World.NestRespawnHours"/>): nests wiped out for that long stand again.
     /// </summary>
     readonly NestRespawn _nestRespawn;
+    /// <summary>
+    /// The server's bar recruit respawn (<see cref="World.BarRecruitRespawnHours"/>): depleted generic bar squads are replenished.
+    /// </summary>
+    readonly BarRecruitRespawn _barRecruits;
+    /// <summary>
+    /// The server's NPC redress (<see cref="World.NpcRedressHours"/>): NPCs players stripped get gear of their record again.
+    /// </summary>
+    readonly NpcRedress _redress;
+
+    /// <summary>
+    /// Dedicated server prosthetics and stranded residents.
+    /// </summary>
+    readonly NpcRecovery _recovery;
+
+    /// <summary>
+    /// Dedicated server town population targets.
+    /// </summary>
+    readonly TownReplenishment _replenishment;
     /// <summary>
     /// The server's loot respawn for camps (<see cref="World.LootRespawnHours"/>): a camp's items that are gone are laid again.
     /// </summary>
@@ -123,6 +168,10 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
     /// The original's loaded zones (ZoneLoad): each zone with the tick until which its latest request keeps it loaded (RefreshLoaded).
     /// </summary>
     readonly Dictionary<ZoneCoordinate, long> _loadedUntil = [];
+    /// <summary>
+    /// When the zones were first visited, against since when they are asked for.
+    /// </summary>
+    internal ZoneVisits Visits { get; } = new();
     /// <summary>
     /// The zone the 3 x 3 block round the camera is centred on (null: none yet; recentred when the camera strays).
     /// </summary>
@@ -146,10 +195,10 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
     /// </summary>
     readonly TownLevels _levels;
     /// <summary>
-    /// Build mode closed this tick (<see cref="Construction.BuildModeClosed"/>): the level is recalculated in <see cref="SlowWorld"/>, once this tick's
-    /// placements are in, as the original's close follows its commit.
+    /// Seats that closed build mode this tick (<see cref="Construction.BuildModeClosed"/>): their town levels are recalculated in
+    /// <see cref="SlowWorld"/>, once this tick's placements are in, as the original's close follows its commit.
     /// </summary>
-    bool _buildModeClosed;
+    readonly List<int> _buildModeClosedSeats = [];
     /// <summary>
     /// Whether a loaded save's pending overrides were read (<see cref="RestoreOverrides"/>).
     /// </summary>
@@ -203,6 +252,41 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
         /// residents are made at its next load whatever gates the load's own choice.
         /// </summary>
         public bool SwitchedAway;
+        /// <summary>
+        /// The tick from which a nest waits for the navmesh its layout looks at (<see cref="WaitedForLayout"/>; -1: not waiting).
+        /// </summary>
+        public long LayoutWaitFrom = -1;
+        /// <summary>
+        /// The tick of the last look at which it still waited.
+        /// </summary>
+        public long LayoutWaitSeen;
+        /// <summary>
+        /// In-progress multi-tick commit state when town registration and squad spawning are amortized outside the loading screen.
+        /// </summary>
+        public PendingCommit? PendingTown;
+    }
+
+    /// <summary>
+    /// Tracks incremental progress of a town commit spread across ticks outside the loading screen.
+    /// </summary>
+    sealed class PendingCommit
+    {
+        /// <summary>
+        /// Built town payload waiting to finish spawning.
+        /// </summary>
+        public required BuiltTown Town;
+        /// <summary>
+        /// Index of the next squad in <see cref="BuiltTown.Squads"/> to spawn.
+        /// </summary>
+        public int SquadCursor;
+        /// <summary>
+        /// Whether all town fixtures and sight entries have finished registering.
+        /// </summary>
+        public bool FixturesDone;
+        /// <summary>
+        /// Whether camp setup, artifacts, homes and visited zones have been applied.
+        /// </summary>
+        public bool PreambleDone;
     }
 
     /// <summary>
@@ -221,6 +305,7 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
         OffscreenFights = this._settings.OffscreenFights;
         OffscreenHealing = this._settings.OffscreenHealing;
         CampaignAncestorsOnce = this._settings.CampaignAncestorsOnce;
+        KeepCampaignClocks = this._settings.KeepCampaignClocks;
         KeepWild = this._settings.KeepWild;
         ResidentSchedule = this._settings.ResidentSchedule;
         KeepDowned = this._settings.KeepDowned;
@@ -230,13 +315,26 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
         _live = new WorldStates(data.Db, data.Relations);
         _vendors = new ShopVendorRespawn(this, data);
         _bosses = new BossRespawn(this, data);
+        _guards = new BossGuards(this, data, _bosses, _vendors);
         _nestRespawn = new NestRespawn(this, data, this._settings);
+        _barRecruits = new BarRecruitRespawn(this, data);
+        _redress = new NpcRedress(this, data, _assembly);
+        _recovery = new NpcRecovery(this, data);
+        _replenishment = new TownReplenishment(this, data, _vendors, _bosses);
         _campLoot = new CampLootRespawn(this);
         if (!this._settings.Background) return;
         _work = [];
-        _worker = new Thread(() => { foreach (var job in _work.GetConsumingEnumerable()) job(); }) { IsBackground = true,
-            Name = "Meitou.Sim population" };
+        _worker = new Thread(BuildPopulation) { IsBackground = true, Name = "Meitou.Sim population" };
         _worker.Start();
+    }
+
+    /// <summary>
+    /// Runs each build independently so one broken spawn cannot stop subsequent loads.
+    /// </summary>
+    void BuildPopulation()
+    {
+        Platform.LinuxAffinity.PinCurrentToBackground();
+        foreach (var job in _work!.GetConsumingEnumerable()) job.Run();
     }
 
     /// <summary>
@@ -255,6 +353,11 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
     /// The campaign inheritance switch (<see cref="PopulationSettings.CampaignAncestorsOnce"/>), changed live by the host.
     /// </summary>
     public bool CampaignAncestorsOnce { get; set; }
+
+    /// <summary>
+    /// The raid clocks switch (<see cref="PopulationSettings.KeepCampaignClocks"/>), changed live by the host; read when a save is written or read.
+    /// </summary>
+    public bool KeepCampaignClocks { get; set; }
     /// <summary>
     /// The wild-squad switch (<see cref="PopulationSettings.KeepWild"/>), changed live by the host.
     /// </summary>
@@ -289,13 +392,19 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
     public IWorldStates States => ReferenceEquals(_data.States, IWorldStates.None) ? _live : _data.States;
 
     /// <summary>
+    /// The world states a platoon's squad is made by, the ones it was planned with: for one made for a campaign against a human faction as that
+    /// faction sees them, the same answers that let the campaign start (<see cref="WorldStatesPass"/>); else the shared ones.
+    /// </summary>
+    IWorldStates StatesOf(Platoon p) => IWorldStates.SeenBy(States, p.PlannedAgainst);
+
+    /// <summary>
     /// The live world states take the unique table, the player's faction, the code mods' values and the world's variables (serial; every tick, again
     /// after a look's unique refresh, and before the loading screen's builds).
     /// </summary>
     void RefreshStates(World world)
     {
         int player = _data.PlayerFactionOf(world);
-        _live.Refresh(world.Uniques, player, world.ModStatesOrNull, world.Variables);
+        _live.Refresh(world.Uniques, player, world.ModStatesOrNull, world.Variables, world.Players.Mode == PlayerMode.FreeClans);
     }
 
     /// <summary>
@@ -340,11 +449,22 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
     public bool CameraLoading { get; private set; }
 
     /// <summary>
+    /// Enables simulation sub-span diagnostics when <c>MEITOU_SIM_DIAG=1</c>.
+    /// </summary>
+    static readonly bool SimDiag = Environment.GetEnvironmentVariable("MEITOU_SIM_DIAG") == "1";
+
+    /// <summary>
+    /// Converts two <see cref="Stopwatch"/> timestamps into elapsed milliseconds.
+    /// </summary>
+    static double ElapsedMs(long start, long end) => (end - start) * 1000.0 / Stopwatch.Frequency;
+
+    /// <summary>
     /// The commands and the population's start of a tick: the artifacts, formations and forced speeds set up once, the camera's focus, the builds
     /// taken in.
     /// </summary>
     public void Inputs(World world, IReadOnlyList<SimCommand> commands)
     {
+        long t0 = SimDiag ? Stopwatch.GetTimestamp() : 0;
         _world = world;
         EnsureArtifacts(world);
         RestoreOverrides(world);
@@ -359,23 +479,24 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
         world.Players.Reclaims.Step(world, _data);
         world.Players.Leases.Step(world, _data);
         world.Players.InnRentals.Step(world, _data);
+        world.Players.Upkeep.Step(world, _data, this);
         Diplomacy.Step(world, _data);
+        ClanDissolution.Step(world, _data);
         world.Players.Coalitions.Step(world, _data);
         world.Players.Wars.Step(world, _data);
         world.Players.BossClaims.Step(world);
         Leadership.Step(world);
-        ClanDissolution.Step(world, _data);
         foreach (var c in commands)
         {
             if (c is FocusCommand f) NoteFocus(world, f);
             else if (c is DebugSpawn spawn) SpawnDebug(world, spawn);
             else if (c is DebugSpawnSquad squad) SpawnDebugSquad(world, squad);
+            else if (c is DebugResetPopulation) _resetAsked = true;
             else if (SessionCommands.Is(c)) SessionCommands.Apply(world, this, _data, c);
             else if (c is ClanCommand clan) ClanMembership.Apply(world, _data, clan);
             else if (c is Trading.ExchangeCommand trade) world.Players.Exchange.Apply(world, _data, trade);
             else if (c is Trading.ShopOrderCommand shopOrder) world.Players.Exchange.ApplyOrder(world, _data, shopOrder);
             else if (c is Trading.SetShopSign sign) Trading.ShopSigns.Set(world, _data, sign);
-            else if (c is Player.AddMapPinCommand or Player.RemoveMapPinCommand or Player.UpdateMapPinCommand) world.Players.Pins.Apply(world, c);
             else if (c is Construction.PropertyCommand property) Construction.PropertyTransfers.Apply(world, _data, property);
             else if (Construction.HouseMarket.Is(c)) world.HouseMarket.Apply(world, _data, c);
             else if (c is Construction.EndLeaseCommand endLease) world.Players.Leases.Apply(world, _data, endLease);
@@ -389,24 +510,32 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
             else if (c is WarBlocCommand warBloc) world.Players.Wars.Apply(world, _data, warBloc);
             else if (c is LeadershipCommand leadership) Leadership.Apply(world, leadership);
             else if (c is ReleaseCarriedCommand release) ClanShield.Release(world, release);
-            else if (c is Construction.BuildModeClosed) _buildModeClosed = true;
+            else if (c is Construction.BuildModeClosed)
+            {
+                if (!_buildModeClosedSeats.Contains(c.Seat)) _buildModeClosedSeats.Add(c.Seat);
+            }
         }
 
         // A clan the commands founded or seated has its owner from this tick on.
         Leadership.Step(world);
+        long tCmd = SimDiag ? Stopwatch.GetTimestamp() : 0;
 
-        var ready = new List<BuiltTown>();
-        while (_built.TryDequeue(out var b)) ready.Add(b);
-        ready.Sort(static (a, b) => a.Site.CompareTo(b.Site));
-        foreach (var b in ready)
+        while (_built.TryDequeue(out var b)) _readyTowns.Add(b);
+        if (_readyTowns.Count > 1) _readyTowns.Sort(static (a, b) => a.Site.CompareTo(b.Site));
+        bool drain = _drainAll || world.LoadingScreen;
+        int committed = drain ? FlushPendingSpawns(world) : StepPendingCommits(world);
+
+        long tCommit = SimDiag ? Stopwatch.GetTimestamp() : 0;
+        int roamCount = 0, wildCount = 0;
+        if (_drainAll)
         {
-            var state = _states[b.Site];
-            if (state.Status != SiteStatus.Loading || state.LoadId != b.LoadId) continue;   // no longer wanted
-            CommitTown(world, b, state);
+            while (DrainRoamers(world)) roamCount++;
+            while (DrainWild(world)) wildCount++;
         }
+        else if (DrainRoamers(world)) roamCount = 1;
+        else if (DrainWild(world)) wildCount = 1;
 
-        if (_drainAll) { while (DrainRoamers(world)) { } while (DrainWild(world)) { } }
-        else if (!DrainRoamers(world)) DrainWild(world);
+        long tDrain = SimDiag ? Stopwatch.GetTimestamp() : 0;
         while (world.Characters.LimbsChanged.TryDequeue(out var cut))
         {
             if (world.Characters.Cold(cut.Character) is not { } cold) continue;
@@ -416,6 +545,90 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
             _assembly.RefreshEquipment(cold);
             if (cut.Drops) DropSeveredLimb(world, cut.Character, cold, cut.Limb);
         }
+
+        if (SimDiag)
+        {
+            long tEnd = Stopwatch.GetTimestamp();
+            double totalMs = ElapsedMs(t0, tEnd);
+            if (totalMs >= 0.5)
+            {
+                Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                    $"simdiag   pop.inputs tick={world.Tick} total={totalMs:F2}ms cmd={ElapsedMs(t0, tCmd):F2} commit={ElapsedMs(tCmd, tCommit):F2}(n={committed}) drain={ElapsedMs(tCommit, tDrain):F2}(r={roamCount},w={wildCount}) limbs={ElapsedMs(tDrain, tEnd):F2}"));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Advances at most one in-progress or queued town commit step for the current play tick, skipping ticks that run periodic
+    /// <see cref="TickPhases.PopulationCheck"/> work so town commits do not stack onto roaming/zone checks. With none, a step of a far town with a
+    /// house of a human faction (<see cref="StepHouseTown"/>).
+    /// </summary>
+    int StepPendingCommits(World world)
+    {
+        if (_settings.CheckEveryTicks > 1 && world.Beat(_settings.CheckEveryTicks, TickPhases.PopulationCheck)) return 0;
+
+        if (_committingSites.Count > 0)
+        {
+            int site = _committingSites[0];
+            if (CommitTownStep(world, site, RegisterBuildingsPerTick, SpawnSquadsPerTick)) _committingSites.RemoveAt(0);
+            return 1;
+        }
+
+        for (int i = 0; i < _readyTowns.Count;)
+        {
+            var b = _readyTowns[i];
+            var state = _states[b.Site];
+            if (state.Status != SiteStatus.Loading || state.LoadId != b.LoadId)
+            {
+                _readyTowns.RemoveAt(i);
+                continue;
+            }
+
+            _readyTowns.RemoveAt(i);
+            CommitTown(world, b, state, drain: false);
+            return 1;
+        }
+
+        StepHouseTown(world);
+        return 0;
+    }
+
+    /// <summary>
+    /// Synchronously finishes all in-progress and queued town commits (used behind the loading screen).
+    /// </summary>
+    int FlushPendingSpawns(World world)
+    {
+        int flushed = FlushPartialSpawns(world);
+        for (int i = 0; i < _readyTowns.Count;)
+        {
+            var b = _readyTowns[i];
+            var state = _states[b.Site];
+            _readyTowns.RemoveAt(i);
+            if (state.Status != SiteStatus.Loading || state.LoadId != b.LoadId) continue;
+
+            CommitTown(world, b, state, drain: true);
+            flushed++;
+        }
+
+        return flushed;
+    }
+
+    /// <summary>
+    /// Synchronously finishes any towns currently mid-spawn so save capture never observes a half-spawned town.
+    /// </summary>
+    internal int FlushPartialSpawns(World world)
+    {
+        if (_committingSites.Count == 0) return 0;
+
+        int flushed = 0;
+        for (int i = 0; i < _committingSites.Count; i++)
+        {
+            CommitTownStep(world, _committingSites[i], int.MaxValue, int.MaxValue);
+            flushed++;
+        }
+
+        _committingSites.Clear();
+        return flushed;
     }
 
     /// <summary>
@@ -473,12 +686,20 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
     /// <summary>
     /// The population's slow-world step: a closed build mode's level recalculated, factions met, nests topped up, the world states refreshed and
     /// towns discovered every tick; on every <see cref="PopulationSettings.CheckEveryTicks"/> the zones, towns (with their overrides off screen),
-    /// squads and campaigns.
+    /// squads and campaigns, in one tick or, on a server, each on its own (<see cref="TickPhases.ServerSquads"/>).
     /// </summary>
     public void SlowWorld(World world)
     {
-        if (_buildModeClosed) RecalculateLevelAtFocus(world);
-        _buildModeClosed = false;
+        long t0 = SimDiag ? Stopwatch.GetTimestamp() : 0;
+        if (_buildModeClosedSeats.Count > 0)
+        {
+            foreach (int seat in _buildModeClosedSeats) RecalculateLevelAtFocus(world, seat);
+
+            _buildModeClosedSeats.Clear();
+        }
+
+        if (_resetAsked) ResetPopulation(world);
+        _resetAsked = false;
 
         MeetFactions(world);
         TopUpNest(world);
@@ -487,11 +708,52 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
         // changed), not at the look.
         RefreshStates(world);
         TickDiscover(world);
-        if (!world.Beat(_settings.CheckEveryTicks, TickPhases.PopulationCheck)) { if (_wars is not null) StepWarManager(world); return; }
+        long tEarly = SimDiag ? Stopwatch.GetTimestamp() : 0;
+        bool spread = world.Settings.Server is not null;
+        int every = _settings.CheckEveryTicks;
+        bool check = world.Beat(every, TickPhases.PopulationCheck);
+
+        if (check) CheckTowns(world);
+        else StartWildBuilds(world);
+
+        long tTowns = SimDiag ? Stopwatch.GetTimestamp() : 0;
+        if (spread) StepSquadSlice(world);
+        else if (check) StepSquads(world);
+
+        long tSquads = SimDiag ? Stopwatch.GetTimestamp() : 0;
+        CheckRoaming(world, check, spread);
+
+        long tRoaming = SimDiag ? Stopwatch.GetTimestamp() : 0;
+        if (spread ? world.Beat(every, TickPhases.ServerPopulationRest) : check) FinishCheck(world);
+        else if (_wars is not null) StepWarManager(world);
+
+        if (SimDiag) LogPopulationSlow(world, t0, tEarly, tTowns, tSquads, tRoaming, Stopwatch.GetTimestamp());
+    }
+
+    /// <summary>
+    /// Logs the actual population phases of a tick, including the independently scheduled server work.
+    /// </summary>
+    static void LogPopulationSlow(World world, long start, long early, long towns, long squads, long roaming, long end)
+    {
+        double totalMs = ElapsedMs(start, end);
+        if (totalMs < 0.5) return;
+
+        Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
+            $"simdiag   pop.slow tick={world.Tick} total={totalMs:F2}ms early={ElapsedMs(start, early):F2} towns={ElapsedMs(early, towns):F2} "
+            + $"squads={ElapsedMs(towns, squads):F2} roam={ElapsedMs(squads, roaming):F2} rest={ElapsedMs(roaming, end):F2}"));
+    }
+
+    /// <summary>
+    /// The check's first part: the uniques and bosses, who sleeps offline, then the zones and the towns in them with their overrides.
+    /// </summary>
+    void CheckTowns(World world)
+    {
+        long t0 = SimDiag ? Stopwatch.GetTimestamp() : 0;
         TownTwins.Make(world, _data);
         world.Uniques.SeedPrisoners(_data.Db);
         RefreshUniques(world);
         _bosses.Step(world);
+        _guards.Step(world);
         RefreshStates(world);
         if (world.Settings.Server is { } server)
         {
@@ -499,14 +761,43 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
             world.Departures.Step(world, _data, server);
         }
 
+        long tPreZones = SimDiag ? Stopwatch.GetTimestamp() : 0;
         RefreshZones(world);
+        long tZones = SimDiag ? Stopwatch.GetTimestamp() : 0;
         StepOverrides(world);
-        StepRoaming(world);
+
+        if (SimDiag)
+        {
+            long tEnd = Stopwatch.GetTimestamp();
+            if (ElapsedMs(t0, tEnd) >= 0.5)
+                Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                    $"simdiag   pop.towns tick={world.Tick} total={ElapsedMs(t0, tEnd):F2}ms prep={ElapsedMs(t0, tPreZones):F2} "
+                    + $"zones={ElapsedMs(tPreZones, tZones):F2} ovr={ElapsedMs(tZones, tEnd):F2}"));
+        }
+    }
+
+    /// <summary>
+    /// The check's last part: the separated squads, the campaigns and wars, the item slots and the ground items' unload.
+    /// </summary>
+    void FinishCheck(World world)
+    {
+        long t0 = SimDiag ? Stopwatch.GetTimestamp() : 0;
         RejoinSeparated(world);
+        long tRoaming = SimDiag ? Stopwatch.GetTimestamp() : 0;
         StepCampaigns(world);
         StepWarManager(world);
+        long tCampaigns = SimDiag ? Stopwatch.GetTimestamp() : 0;
         world.ItemSlots.Step(world, _data);
         _itemUnload.Step(world, _data, _active);
+
+        if (SimDiag)
+        {
+            long tEnd = Stopwatch.GetTimestamp();
+            if (ElapsedMs(t0, tEnd) >= 0.5)
+                Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                    $"simdiag   pop.finish tick={world.Tick} total={ElapsedMs(t0, tEnd):F2}ms rejoin={ElapsedMs(t0, tRoaming):F2} "
+                    + $"camp={ElapsedMs(tRoaming, tCampaigns):F2} slots={ElapsedMs(tCampaigns, tEnd):F2}"));
+        }
     }
 
     /// <summary>
@@ -518,9 +809,9 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
     }
 
     /// <summary>
-    /// Applies the host's session commands and the debug spawns among <paramref name="commands"/>, in their order, and nothing else of the
-    /// population's inputs: the paused interface step's part (<see cref="World.ApplyPausedInterfaceCommands"/>, which takes no spawns) and an
-    /// operator's (<see cref="World.ApplyOperatorCommands"/>).
+    /// Applies the host's session commands, the debug spawns and the chosen shop signs among <paramref name="commands"/>, in their order, and
+    /// nothing else of the population's inputs: the paused interface step's part (<see cref="World.ApplyPausedInterfaceCommands"/>, which takes no
+    /// spawns) and an operator's (<see cref="World.ApplyOperatorCommands"/>).
     /// </summary>
     internal void ApplySessionCommands(World world, IReadOnlyList<SimCommand> commands)
     {
@@ -529,13 +820,14 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
             if (SessionCommands.Is(command)) SessionCommands.Apply(world, this, _data, command);
             else if (command is DebugSpawn spawn) SpawnDebug(world, spawn);
             else if (command is DebugSpawnSquad squad) SpawnDebugSquad(world, squad);
+            else if (command is Trading.SetShopSign sign) Trading.ShopSigns.Set(world, _data, sign);
         }
     }
 
     /// <summary>
     /// Takes a camera's focus in. A single player's world has one camera. A server's keeps each seat's own (<see cref="SeatCameras"/>), and
-    /// <see cref="Focus"/> is seat 0's alone, so a seat's camera never moves what only the host's does (build levels); a seat's talks and campaign
-    /// announcements are measured against its own camera (<see cref="FocusOf"/>).
+    /// <see cref="Focus"/> is seat 0's alone; each seat's talks, discoveries, build levels and campaign announcements read its own camera
+    /// (<see cref="FocusOf"/>).
     /// </summary>
     void NoteFocus(World world, FocusCommand focus)
     {
@@ -561,14 +853,86 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
     /// Where each wild nest stood when it last loaded (null before), for the map.
     /// </summary>
     Vector2?[] _wildCentres = [];
+
+    /// <summary>
+    /// Monotonically incremented whenever <see cref="_wildCentres"/> is resized or a nest centre changes.
+    /// </summary>
+    long _wildCentresRevision;
+
     /// <summary>
     /// The nests with a decided centre (<see cref="PlacedNests"/>); null until asked for and after a centre changes.
     /// </summary>
     PlacedNest[]? _placedNests;
+
     /// <summary>
     /// The player characters of a <see cref="Discover"/> check, with their zones.
     /// </summary>
     readonly List<(Vector2 At, ZoneCoordinate Zone)> _viewers = [];
+
+    /// <summary>
+    /// Real seconds between two town discovery checks (<c>DAT_14167c308</c>).
+    /// </summary>
+    public const float DiscoverEverySeconds = 1;
+
+    /// <summary>
+    /// The real time added up since the last discover check, in seconds.
+    /// </summary>
+    float _discoverClock;
+
+    /// <summary>
+    /// The player characters of a <see cref="Discover"/> check, grouped by human faction ordinal in one pass over the character table.
+    /// </summary>
+    List<(Vector2 At, ZoneCoordinate Zone)>[] _viewersByFaction = [];
+
+    /// <summary>
+    /// Camera focus positions of present remote seats, grouped by human faction ordinal in one pass over the seat list.
+    /// </summary>
+    List<Vector3>[] _focusesByFaction = [];
+
+    /// <summary>
+    /// Ordinals of human factions that have at least one alive character during the current <see cref="Discover(World)"/> pass.
+    /// </summary>
+    readonly List<int> _activeDiscoverFactions = [];
+
+    /// <summary>
+    /// Non-marker town site indices indexed by viewer zone key (covering each site's zone and coverage zones plus a 1-zone border), sorted ascending.
+    /// </summary>
+    Dictionary<long, int[]>? _discoverSitesByZone;
+
+    /// <summary>
+    /// Loaded wild nest site indices indexed by viewer zone key (covering each nest's 3 x 3 zone block), sorted ascending.
+    /// </summary>
+    Dictionary<long, int[]>? _discoverNestsByZone;
+
+    /// <summary>
+    /// <see cref="_wildCentresRevision"/> at which <see cref="_discoverNestsByZone"/> was built (-1: never).
+    /// </summary>
+    long _discoverNestsRevision = -1;
+
+    /// <summary>
+    /// <see cref="_wildCentresRevision"/> at which saved camp positions were last backfilled (-1: never).
+    /// </summary>
+    long _campsBackfilledRevision = -1;
+
+    /// <summary>
+    /// Human faction count at which saved camp positions were last backfilled (-1: never).
+    /// </summary>
+    int _campsBackfilledFactions = -1;
+
+    /// <summary>
+    /// Count of human factions still in creation at the last camp backfill (-1: never), so finishing character creation triggers a pass.
+    /// </summary>
+    int _campsBackfilledInCreation = -1;
+
+    /// <summary>
+    /// Scratch distinct viewer zone keys for one faction in <see cref="DiscoverTowns"/> / <see cref="DiscoverNests"/>.
+    /// </summary>
+    readonly HashSet<long> _viewerZones = [];
+
+    /// <summary>
+    /// Scratch candidate site or nest indices when a faction's viewers span multiple zones.
+    /// </summary>
+    readonly List<int> _candidateIndices = [];
 
     /// <summary>
     /// Runs <see cref="Discover"/> once a real-time second has added up.
@@ -584,20 +948,6 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
     }
 
     /// <summary>
-    /// Real seconds between two town discovery checks (<c>DAT_14167c308</c>).
-    /// </summary>
-    public const float DiscoverEverySeconds = 1;
-    /// <summary>
-    /// The real time added up since the last discover check, in seconds.
-    /// </summary>
-    float _discoverClock;
-
-    /// <summary>
-    /// The player characters of a <see cref="Discover"/> check, grouped by human faction ordinal in one pass over the character table.
-    /// </summary>
-    List<(Vector2 At, ZoneCoordinate Zone)>[] _viewersByFaction = [];
-
-    /// <summary>
     /// Towns and camps a player character comes within <see cref="ExploreRange"/> of become discovered and explored, and their faction known; ones
     /// not yet discovered within <see cref="DiscoverRangeOf"/> become discovered, with a "Discovered" message for a town (none for nests and camps).
     /// A character counts only for places within one zone of it: a place's own zone or, for a town, one of its <see cref="TownSite.Coverage"/> zones
@@ -608,16 +958,23 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
         var factions = world.Players.Factions;
         if (factions.Count == 1)
         {
-            Discover(world, factions[0], null);
+            Discover(world, factions[0], null, null);
             return;
         }
 
         GatherAllViewers(world, factions.Count);
-        foreach (var player in factions) Discover(world, player, _viewersByFaction[player.Ordinal]);
+        for (int k = 0; k < _activeDiscoverFactions.Count; k++)
+        {
+            int ord = _activeDiscoverFactions[k];
+            Discover(world, factions[ord], _viewersByFaction[ord], _focusesByFaction[ord]);
+        }
+
+        BackfillCampPositions(factions);
     }
 
     /// <summary>
-    /// Fills <see cref="_viewersByFaction"/> for every human faction in one pass over <see cref="CharacterTable.Previous"/>.
+    /// Fills <see cref="_viewersByFaction"/> and <see cref="_focusesByFaction"/> for active human factions in one pass over player characters and
+    /// seats, skipping offline clans with no living character in the world.
     /// </summary>
     void GatherAllViewers(World world, int count)
     {
@@ -625,25 +982,55 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
         {
             int old = _viewersByFaction.Length;
             Array.Resize(ref _viewersByFaction, count);
-            for (int k = old; k < count; k++) _viewersByFaction[k] = [];
+            Array.Resize(ref _focusesByFaction, count);
+            for (int k = old; k < count; k++)
+            {
+                _viewersByFaction[k] = [];
+                _focusesByFaction[k] = [];
+            }
         }
 
-        for (int k = 0; k < count; k++) _viewersByFaction[k].Clear();
+        for (int k = 0; k < _activeDiscoverFactions.Count; k++)
+        {
+            int ord = _activeDiscoverFactions[k];
+            _viewersByFaction[ord].Clear();
+            _focusesByFaction[ord].Clear();
+        }
+
+        _activeDiscoverFactions.Clear();
 
         var table = world.Characters;
         var prev = table.Previous;
-        for (int i = 0; i < table.HighWater; i++)
+        foreach (int i in table.Slots(ColdColumn.Player))
         {
-            if (prev[i].Alive && table.Cold(i) is { IsPlayer: true } cold && world.Players.OfCharacter(cold) is { } player)
-                _viewersByFaction[player.Ordinal].Add(Viewer(prev[i].Position));
+            if (!prev[i].Alive || table.Cold(i) is not { IsPlayer: true } cold) continue;
+            if (world.Players.OfCharacter(cold) is not { Exists: true, InCreation: false } player) continue;
+
+            int ord = player.Ordinal;
+            var list = _viewersByFaction[ord];
+            if (list.Count == 0) _activeDiscoverFactions.Add(ord);
+            list.Add(Viewer(prev[i].Position));
+        }
+
+        if (_activeDiscoverFactions.Count == 0) return;
+
+        _activeDiscoverFactions.Sort();
+        if (world.Settings.Server is null) return;
+
+        foreach (var seat in world.Players.Seats)
+        {
+            if (seat.Id == 0 || seat.Away || !seat.Faction.Exists || seat.Faction.InCreation) continue;
+
+            int ord = seat.Faction.Ordinal;
+            if (ord >= count || _viewersByFaction[ord].Count == 0) continue;
+            if ((FocusOf(seat.Id) ?? seat.ViewPosition) is { } focus) _focusesByFaction[ord].Add(focus);
         }
     }
 
     /// <summary>
-    /// <see cref="Discover(World)"/> for what faction <paramref name="player"/>'s characters find (the camera focus counts for the
-    /// first player's only).
+    /// <see cref="Discover(World)"/> for what faction <paramref name="player"/>'s characters and active camera focuses find.
     /// </summary>
-    void Discover(World world, PlayerFaction player, List<(Vector2 At, ZoneCoordinate Zone)>? preGathered)
+    void Discover(World world, PlayerFaction player, List<(Vector2 At, ZoneCoordinate Zone)>? preGathered, List<Vector3>? preFocuses)
     {
         // Not during the new game's character creation: the original's "Discovered" messages come after CONFIRM (its world waits for the editor).
         if (!player.Exists || player.InCreation) return;
@@ -652,7 +1039,15 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
         {
             _viewers.Clear();
             _viewers.AddRange(preGathered);
-            if (player == world.Players.Factions[0]) AddFocusViewer(world);
+            if (world.Settings.Server is null)
+            {
+                if (player == world.Players.Factions[0]) AddFocusViewer(_focus, _viewers.Count);
+            }
+            else if (preFocuses is { Count: > 0 })
+            {
+                int characters = _viewers.Count;
+                for (int i = 0; i < preFocuses.Count; i++) AddFocusViewer(preFocuses[i], characters);
+            }
         }
         else
             GatherViewers(world, player);
@@ -663,7 +1058,41 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
             DiscoverNests(world, player);
         }
 
-        // A camp known from a save gets its place once its nest has loaded (never when the wild layout gives that site another nest).
+        if (preGathered is null) BackfillCampPositionsFor(player);
+    }
+
+    /// <summary>
+    /// Fills saved camps' positions once their nests have loaded, running only when wild nest centres, the faction count, or creation state moved.
+    /// </summary>
+    void BackfillCampPositions(IReadOnlyList<PlayerFaction> factions)
+    {
+        int inCreation = 0;
+        for (int i = 0; i < factions.Count; i++)
+            if (factions[i].InCreation) inCreation++;
+
+        if (_campsBackfilledRevision == _wildCentresRevision && _campsBackfilledFactions == factions.Count
+            && _campsBackfilledInCreation == inCreation)
+        {
+            return;
+        }
+
+        _campsBackfilledRevision = _wildCentresRevision;
+        _campsBackfilledFactions = factions.Count;
+        _campsBackfilledInCreation = inCreation;
+        for (int i = 0; i < factions.Count; i++)
+        {
+            var player = factions[i];
+            if (!player.Exists || player.InCreation || player.Camps.Count == 0) continue;
+
+            BackfillCampPositionsFor(player);
+        }
+    }
+
+    /// <summary>
+    /// Fills any camp known from a save whose nest now has a loaded centre (never when the wild layout gives that site another nest).
+    /// </summary>
+    void BackfillCampPositionsFor(PlayerFaction player)
+    {
         foreach (var camp in player.Camps)
         {
             if (camp.Position is null && camp.Site >= 0 && camp.Site < _wildCentres.Length && WildSites[camp.Site].Nest?.Id == camp.TownId
@@ -673,19 +1102,19 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
     }
 
     /// <summary>
-    /// Fills <see cref="_viewers"/> with where faction <paramref name="player"/>'s characters stand, and the camera focus for the first player's.
+    /// Fills <see cref="_viewers"/> with where faction <paramref name="player"/>'s characters stand and its active camera focuses.
     /// </summary>
     void GatherViewers(World world, PlayerFaction player)
     {
         var prev = world.Characters.Previous;
         _viewers.Clear();
-        for (int i = 0; i < prev.Length; i++)
+        foreach (int i in world.Characters.Slots(ColdColumn.Player))
         {
             if (prev[i].Alive && world.Characters.Cold(i) is { IsPlayer: true } cold && world.Players.OfCharacter(cold) == player)
                 _viewers.Add(Viewer(prev[i].Position));
         }
 
-        if (player == world.Players.Factions[0]) AddFocusViewer(world);
+        AddFocusViewers(world, player);
     }
 
     /// <summary>
@@ -693,21 +1122,45 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
     /// </summary>
     void DiscoverTowns(World world, PlayerFaction player)
     {
-        foreach (var site in _data.Sites)
-        {
-            if (site.Town.Type is TownType.NestMarker) continue;   // the original skips only type 8
+        var byZone = _discoverSitesByZone ??= BuildDiscoverSitesByZone();
+        if (byZone.Count == 0) return;
 
-            // an explored town is skipped (vfunc 0x340, FUN_14092f6b0:317-319)
-            if (site.Index < player.Towns.Length && (player.Towns[site.Index] & TownKnowledge.Explored) != 0) continue;
-            float d2 = NearestViewer(new(site.Position.X, site.Position.Z), site.Zone, site.Coverage), far = DiscoverRangeOf(site.Town.Type);
-            if (d2 < ExploreRange * ExploreRange)
-            {
-                if (player.Know(site.Index, TownKnowledge.Discovered | TownKnowledge.Explored) && site.Index < _data.SiteFactions.Count)
-                    player.Meet(_data.FactionOfSite(site.Index));
-            }
-            else if (d2 < far * far && player.Know(site.Index, TownKnowledge.Discovered) && site.Town.Type != TownType.Nest)
-                world.Post(player, Loc.Tr("Discovered {1}", site.Town.ShownName(unexplored: site.Town.UnexploredName.Length > 0)));
+        if (SingleViewerZone(out long singleZone))
+        {
+            if (!byZone.TryGetValue(singleZone, out var bucket)) return;
+
+            for (int i = 0; i < bucket.Length; i++) DiscoverSite(world, player, _data.Sites[bucket[i]]);
+            return;
         }
+
+        CollectZoneCandidates(byZone);
+        int last = -1;
+        for (int i = 0; i < _candidateIndices.Count; i++)
+        {
+            int index = _candidateIndices[i];
+            if (index == last) continue;
+
+            last = index;
+            DiscoverSite(world, player, _data.Sites[index]);
+        }
+    }
+
+    /// <summary>
+    /// Evaluates discovery and exploration of one town <paramref name="site"/> for <paramref name="player"/>.
+    /// </summary>
+    void DiscoverSite(World world, PlayerFaction player, TownSite site)
+    {
+        // an explored town is skipped (vfunc 0x340, FUN_14092f6b0:317-319)
+        if (site.Index < player.Towns.Length && (player.Towns[site.Index] & TownKnowledge.Explored) != 0) return;
+
+        float d2 = NearestViewer(new(site.Position.X, site.Position.Z), site.Zone, site.Coverage), far = DiscoverRangeOf(site.Town.Type);
+        if (d2 < ExploreRange * ExploreRange)
+        {
+            if (player.Know(site.Index, TownKnowledge.Discovered | TownKnowledge.Explored) && site.Index < _data.SiteFactions.Count)
+                player.Meet(_data.FactionOfSite(site.Index));
+        }
+        else if (d2 < far * far && player.Know(site.Index, TownKnowledge.Discovered) && site.Town.Type != TownType.Nest)
+            world.Post(player, Loc.Tr("Discovered {1}", site.Town.ShownName(unexplored: site.Town.UnexploredName.Length > 0)));
     }
 
     /// <summary>
@@ -715,22 +1168,163 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
     /// </summary>
     void DiscoverNests(World world, PlayerFaction player)
     {
+        var byZone = DiscoverNestsByZone();
+        if (byZone.Count == 0) return;
+
+        var wild = WildSites;
+        if (SingleViewerZone(out long singleZone))
+        {
+            if (!byZone.TryGetValue(singleZone, out var bucket)) return;
+
+            for (int i = 0; i < bucket.Length; i++) DiscoverNest(player, wild, bucket[i]);
+            return;
+        }
+
+        CollectZoneCandidates(byZone);
+        int last = -1;
+        for (int i = 0; i < _candidateIndices.Count; i++)
+        {
+            int index = _candidateIndices[i];
+            if (index == last) continue;
+
+            last = index;
+            DiscoverNest(player, wild, index);
+        }
+    }
+
+    /// <summary>
+    /// Evaluates discovery and exploration of one loaded wild nest <paramref name="w"/> for <paramref name="player"/>.
+    /// </summary>
+    void DiscoverNest(PlayerFaction player, IReadOnlyList<WildSite> wild, int w)
+    {
+        if (wild[w] is not { Kind: WildKind.Nest, Nest: { } nest } site || _wildCentres[w] is not { } centre) return;
+
+        float d2 = NearestViewer(centre, WorldLayout.ZoneOf(centre.X, centre.Y), []), far = DiscoverRangeOf(TownType.Nest);
+        var flags = d2 < ExploreRange * ExploreRange
+            ? TownKnowledge.Discovered | TownKnowledge.Explored
+            : d2 < far * far ? TownKnowledge.Discovered : TownKnowledge.None;
+        if (flags == TownKnowledge.None) return;
+
+        var faction = site.Faction >= 0 && site.Faction < _data.Factions.Count ? _data.FactionRecord(site.Faction) : null;
+        if ((flags & TownKnowledge.Explored) != 0 && !player.Camps.Any(c => c.Site == w && (c.Known & TownKnowledge.Explored) != 0))
+            player.Meet(faction is null ? -1 : site.Faction);
+
+        player.KnowCamp(new CampView(w, nest.Id, nest.Name, faction?.Id ?? nest.Faction ?? "", faction?.NotReal ?? false,
+            new Vector3(centre.X, 0, centre.Y), flags), flags);
+    }
+
+    /// <summary>
+    /// Packs a zone coordinate into a collision-free 64-bit lookup key.
+    /// </summary>
+    static long DiscoverZoneKey(int x, int y) => ((long)x << 32) | (uint)y;
+
+    /// <summary>
+    /// True when every viewer in <see cref="_viewers"/> sits in the same zone, returning its key in <paramref name="zoneKey"/>.
+    /// </summary>
+    bool SingleViewerZone(out long zoneKey)
+    {
+        var first = _viewers[0].Zone;
+        zoneKey = DiscoverZoneKey(first.X, first.Y);
+        for (int i = 1; i < _viewers.Count; i++)
+        {
+            var z = _viewers[i].Zone;
+            if (z != first) return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Collects and sorts the site or nest indices from <paramref name="byZone"/> for every distinct zone held by <see cref="_viewers"/>.
+    /// </summary>
+    void CollectZoneCandidates(Dictionary<long, int[]> byZone)
+    {
+        _viewerZones.Clear();
+        _candidateIndices.Clear();
+        for (int i = 0; i < _viewers.Count; i++)
+        {
+            var z = _viewers[i].Zone;
+            long key = DiscoverZoneKey(z.X, z.Y);
+            if (!_viewerZones.Add(key) || !byZone.TryGetValue(key, out var bucket)) continue;
+
+            for (int j = 0; j < bucket.Length; j++) _candidateIndices.Add(bucket[j]);
+        }
+
+        _candidateIndices.Sort();
+    }
+
+    /// <summary>
+    /// Builds <see cref="_discoverSitesByZone"/> once: every non-marker site entered in the 3 x 3 zones around its own zone and each coverage zone.
+    /// </summary>
+    Dictionary<long, int[]> BuildDiscoverSitesByZone()
+    {
+        var temp = new Dictionary<long, List<int>>();
+        foreach (var site in _data.Sites)
+        {
+            if (site.Town.Type is TownType.NestMarker) continue;   // the original skips only type 8
+
+            AddZoneNeighborhood(temp, site.Zone, site.Index);
+            for (int c = 0; c < site.Coverage.Count; c++) AddZoneNeighborhood(temp, site.Coverage[c], site.Index);
+        }
+
+        return FreezeZoneIndex(temp);
+    }
+
+    /// <summary>
+    /// Returns <see cref="_discoverNestsByZone"/>, rebuilding only when <see cref="_wildCentresRevision"/> moved.
+    /// </summary>
+    Dictionary<long, int[]> DiscoverNestsByZone()
+    {
+        if (_discoverNestsByZone is not null && _discoverNestsRevision == _wildCentresRevision) return _discoverNestsByZone;
+
+        _discoverNestsRevision = _wildCentresRevision;
+        var temp = new Dictionary<long, List<int>>();
         var wild = WildSites;
         for (int w = 0; w < wild.Count && w < _wildCentres.Length; w++)
         {
-            if (wild[w] is not { Kind: WildKind.Nest, Nest: { } nest } site || _wildCentres[w] is not { } centre) continue;
-            float d2 = NearestViewer(centre, WorldLayout.ZoneOf(centre.X, centre.Y), []), far = DiscoverRangeOf(TownType.Nest);
-            var flags = d2 < ExploreRange * ExploreRange
-                ? TownKnowledge.Discovered | TownKnowledge.Explored
-                : d2 < far * far ? TownKnowledge.Discovered : TownKnowledge.None;
-            if (flags == TownKnowledge.None) continue;
-            var faction = site.Faction >= 0 && site.Faction < _data.Factions.Count ? _data.FactionRecord(site.Faction) : null;
-            if ((flags & TownKnowledge.Explored) != 0 && !player.Camps.Any(c => c.Site == w && (c.Known & TownKnowledge.Explored) != 0))
-                player.Meet(faction is null ? -1 : site.Faction);
+            if (wild[w] is not { Kind: WildKind.Nest, Nest: not null } || _wildCentres[w] is not { } centre) continue;
 
-            player.KnowCamp(new CampView(w, nest.Id, nest.Name, faction?.Id ?? nest.Faction ?? "", faction?.NotReal ?? false,
-                new Vector3(centre.X, 0, centre.Y), flags), flags);
+            AddZoneNeighborhood(temp, WorldLayout.ZoneOf(centre.X, centre.Y), w);
         }
+
+        return _discoverNestsByZone = FreezeZoneIndex(temp);
+    }
+
+    /// <summary>
+    /// Registers <paramref name="index"/> in the 3 x 3 viewer zones surrounding <paramref name="centre"/>.
+    /// </summary>
+    static void AddZoneNeighborhood(Dictionary<long, List<int>> map, ZoneCoordinate centre, int index)
+    {
+        for (int dx = -1; dx <= 1; dx++)
+        for (int dy = -1; dy <= 1; dy++)
+        {
+            long key = DiscoverZoneKey(centre.X + dx, centre.Y + dy);
+            if (!map.TryGetValue(key, out var list)) map[key] = list = [];
+            if (list.Count == 0 || list[^1] != index) list.Add(index);
+        }
+    }
+
+    /// <summary>
+    /// Converts mutable per-zone lists into deduplicated sorted arrays.
+    /// </summary>
+    static Dictionary<long, int[]> FreezeZoneIndex(Dictionary<long, List<int>> temp)
+    {
+        var result = new Dictionary<long, int[]>(temp.Count);
+        foreach (var (key, list) in temp)
+        {
+            list.Sort();
+            int unique = 0;
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (unique == 0 || list[i] != list[unique - 1]) list[unique++] = list[i];
+            }
+
+            var arr = new int[unique];
+            list.CopyTo(0, arr, 0, unique);
+            result[key] = arr;
+        }
+
+        return result;
     }
 
     /// <summary>
@@ -739,17 +1333,53 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
     const float CameraReach = 2250;
 
     /// <summary>
-    /// The camera focus counts as one more viewer when it lies inside the zone grid (<c>FUN_14092f6b0</c>:166-173). Meitou's camera is unclamped, so
-    /// the original's pull-in is applied first: beyond <see cref="CameraReach"/> (XZ) of the nearest player character the focus is taken that far
-    /// from it, toward the focus.
+    /// Adds the relevant camera focus viewers for <paramref name="player"/>: in singleplayer, <see cref="_focus"/> for the first player's faction;
+    /// on a server, every present remote seat of <paramref name="player"/>, clamped against <paramref name="player"/>'s characters alone.
     /// </summary>
-    void AddFocusViewer(World world)
+    void AddFocusViewers(World world, PlayerFaction player)
     {
-        if (_focus is not { } f || _viewers.Count == 0) return;
+        if (_viewers.Count == 0) return;
+
+        int characters = _viewers.Count;
+        if (world.Settings.Server is null)
+        {
+            if (player == world.Players.Factions[0]) AddFocusViewer(_focus, characters);
+            return;
+        }
+
+        foreach (var seat in world.Players.Seats)
+        {
+            if (seat.Id == 0 || seat.Away || seat.Faction != player) continue;
+
+            AddFocusViewer(FocusOf(seat.Id) ?? seat.ViewPosition, characters);
+        }
+    }
+
+    /// <summary>
+    /// The camera focus counts as one more viewer when it lies inside the zone grid (<c>FUN_14092f6b0</c>:166-173). Meitou's camera is unclamped, so
+    /// the original's pull-in is applied first: beyond <see cref="CameraReach"/> (XZ) of the nearest player character (among the first
+    /// <paramref name="characterCount"/> viewers) the focus is taken that far from it, toward the focus.
+    /// </summary>
+    void AddFocusViewer(Vector3? focus, int characterCount)
+    {
+        if (focus is not { } f || characterCount == 0) return;
+
         var at = new Vector2(f.X, f.Z);
-        var nearest = _viewers.Select(v => v.At).MinBy(p => Vector2.DistanceSquared(p, at));
+        var nearest = _viewers[0].At;
+        float bestD2 = Vector2.DistanceSquared(nearest, at);
+        for (int i = 1; i < characterCount; i++)
+        {
+            float d2 = Vector2.DistanceSquared(_viewers[i].At, at);
+            if (d2 < bestD2)
+            {
+                bestD2 = d2;
+                nearest = _viewers[i].At;
+            }
+        }
+
         float away = Vector2.Distance(nearest, at);
         if (away > CameraReach) at = nearest + (at - nearest) * (CameraReach / away);
+
         var zone = WorldLayout.ZoneOf(at.X, at.Y);
         if (zone.X is >= 0 and < WorldLayout.ZoneCount && zone.Y is >= 0 and < WorldLayout.ZoneCount) _viewers.Add((at, zone));
     }
@@ -996,6 +1626,8 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
         _anchors.Clear();
         if (world.Player.Exists) GatherPlayers(world);
 
+        _layoutZones.Clear();
+        _waitingTowns.Clear();
         var camera = CameraToLoad(world);
         if (_players.Count == 0 && camera is null) return;
 
@@ -1005,6 +1637,12 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
         foreach (var site in _data.Sites)
         {
             var state = _states[site.Index];
+            bool cleared = !world.Maps.Patches.Clear.IsEmpty && world.Maps.Patches.ClearsBuildings(site.Zone);
+            if (cleared)
+            {
+                if (state.Status is SiteStatus.Loaded or SiteStatus.Loading) Unload(world, site.Index, state);
+                continue;
+            }
             bool wanted = _active.Contains(site.Zone);
             switch (state.Status)
             {
@@ -1024,7 +1662,69 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
             }
         }
 
+        RegisterHumanHouses(world);
         StepWild(world, grace);
+    }
+
+    /// <summary>
+    /// The towns a loaded save gives a human faction a house in, by site, with the zones those houses stand in, until their buildings are
+    /// registered (null: not looked for yet).
+    /// </summary>
+    Dictionary<int, HashSet<ZoneCoordinate>>? _houseTowns;
+
+    /// <summary>
+    /// Registers the buildings of a town in which a human faction's house stands in an active zone, without waiting for the town itself
+    /// (<b>Engine</b>, #3409): the town loads with its own zone, once the navmesh of all its zones is ready, and until then the house was drawn as
+    /// the level's ruin round the furniture its owner had placed. The town's residents still come with the town. A server registers one such town a
+    /// look: all at once, those of many players held it up as they joined. The houses farther off follow in steps (<see cref="StepHouseTown"/>), all
+    /// of them behind the loading screen of a single player's game.
+    /// </summary>
+    void RegisterHumanHouses(World world)
+    {
+        _houseTowns ??= HouseTowns(world);
+        if (_houseTowns.Count == 0) return;
+
+        bool server = world.Settings.Server is not null, all = _preparingLoad && !server;
+        foreach (int site in _houseTowns.Where(t => all || t.Value.Overlaps(_active)).Select(t => t.Key).Order().ToList())
+        {
+            _houseTowns.Remove(site);
+            if (world.Fixtures.IsRegistered(site)) continue;
+
+            world.Fixtures.RegisterSite(world, _data, site);
+            if (server) return;
+        }
+    }
+
+    /// <summary>
+    /// Registers the next few buildings of a town of <see cref="_houseTowns"/> away from the active zones, as a town coming in does
+    /// (<see cref="RegisterBuildingsPerTick"/>): a house is its owner's only once it is registered
+    /// (<see cref="Locks.FixtureRegistry.OwnedProperties"/>, the Plots tab), wherever the owner's characters stand at the load.
+    /// </summary>
+    void StepHouseTown(World world)
+    {
+        if (_houseTowns is not { Count: > 0 } towns) return;
+
+        int site = towns.Keys.Min();
+        if (world.Fixtures.RegisterSiteStep(world, _data, site, RegisterBuildingsPerTick)) towns.Remove(site);
+    }
+
+    /// <summary>
+    /// The towns of <see cref="_houseTowns"/> as the loaded save has them: none in a world that was not loaded.
+    /// </summary>
+    Dictionary<int, HashSet<ZoneCoordinate>> HouseTowns(World world)
+    {
+        var towns = new Dictionary<int, HashSet<ZoneCoordinate>>();
+        if (world.Fixtures.Saved is null) return towns;
+
+        foreach (var site in _data.Sites)
+        {
+            if (world.Fixtures.IsRegistered(site.Index)) continue;
+
+            var houses = _data.PlayerOwnedIn(world, site.Index);
+            if (houses.Count > 0) towns[site.Index] = [.. site.Buildings.Where(b => houses.Contains(b.Key)).Select(b => b.Zone)];
+        }
+
+        return towns;
     }
 
     /// <summary>
@@ -1035,9 +1735,10 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
     {
         var prev = world.Characters.Previous;
         bool server = world.Settings.Server is not null;
-        for (int i = 0; i < prev.Length; i++)
+        foreach (int i in world.Characters.Slots(ColdColumn.Player))
         {
-            if (!prev[i].Alive || world.Characters.Cold(i) is not { IsPlayer: true } cold || world.Squads.IsDormant(cold.SquadId)) continue;
+            if (!prev[i].Alive || world.Characters.Cold(i) is not { IsPlayer: true, Departed: false } cold || world.Squads.IsDormant(cold.SquadId))
+                continue;
 
             _players.Add(prev[i].Position);
             if (server && world.Players.OfCharacter(cold) is { } faction) _anchors.Add(faction.Index, prev[i].Position);
@@ -1054,6 +1755,7 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
         if (world.Settings.Server is not { } server) return _focus ?? (_players.Count > 0 ? _players[0] : null);
 
         _cameras.Look(world, _anchors, server.CameraLeash);
+        _patrolClearance = null;
         return _focus is { } focus && _cameras.Counts(0) ? focus : null;
     }
 
@@ -1070,6 +1772,7 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
         world.RequestedZones = _active;
         world.ActiveZones = world.LoadedZones;   // the ready ones (RefreshLoaded)
         world.VisitedZones.UnionWith(world.ActiveZones!);
+        Visits.Look(_active, world.ActiveZones!, world.Tick);
     }
 
     /// <summary>
@@ -1100,7 +1803,7 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
         foreach (int id in state.Squads)
         {
             if (world.Squads.Find(id) is not { } squad) continue;
-            if (SquadCarriesPlayer(world, squad)) return true;
+            if (PlayerCarryKeepsLoaded(world, squad)) return true;
             foreach (var m in squad.Members)
             {
                 if (table.TryResolveNext(m, out int slot) && table.IsAlive(m)
@@ -1131,9 +1834,14 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
     {
         if (!TownZonesReady(site))
         {
+            _waitingTowns.Add(site);
             AskCoverage(site);
             return;   // retried at the next look
         }
+
+        if (site.Town.SpawnInTownCentre && !LayoutZonesReady(site.Town, new Vector2(site.Position.X, site.Position.Z))
+                && !WaitedForLayout(world, state))
+            return;
 
         state.Status = SiteStatus.Loading;
         state.LoadId++;
@@ -1158,23 +1866,137 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
         long tick = world.Tick;
         if (_work is null)
         {
-            CommitTown(world, BuildTown(site, loadId, seed, walk, held, owned, admit, customizers, tick), state);
+            CommitTown(world, BuildTown(site, loadId, seed, walk, held, owned, admit, customizers, tick), state, drain: true);
         }
         else
         {
-            _work.Add(() => _built.Enqueue(BuildTown(site, loadId, seed, walk, held, owned, admit, customizers, tick)));
+            var readShapes = CampShapes(world, site);
+            var readSight = SightAhead(world, site.Index);
+            _work.Add(new PopulationBuild(Build, () => _built.Enqueue(new BuiltTown(site.Index, loadId, [], []))));
+
+            void Build()
+            {
+                readShapes?.Invoke();
+                readSight?.Invoke();
+                _built.Enqueue(BuildTown(site, loadId, seed, walk, held, owned, admit, customizers, tick));
+            }
         }
     }
 
     /// <summary>
-    /// Finishes a placed site's population on the simulation thread after its build has been accepted.
+    /// On a server, works out the rooms and lights of a town's buildings on the build thread before <see cref="CommitTownStep"/> registers them.
+    /// Null elsewhere or when they are added already.
     /// </summary>
-    void CommitTown(World world, BuiltTown town, SiteState state)
+    Action? SightAhead(World world, int site) =>
+        world.Settings.Server is not null && _data.Sight is { } sight ? world.Fixtures.SightReader(sight, _data, site) : null;
+
+    /// <summary>
+    /// Finishes a placed site's population on the simulation thread after its build has been accepted, either synchronously when
+    /// <paramref name="drain"/> is true or incrementally across ticks via <see cref="CommitTownStep"/>.
+    /// </summary>
+    void CommitTown(World world, BuiltTown town, SiteState state, bool drain = false)
     {
-        Spawn(world, town);
-        state.Status = SiteStatus.Loaded;
-        state.UnloadAtTick = -1;
-        world.TownSwitchObservers.Lifecycle?.Loaded(world, town.Site);
+        if (drain)
+        {
+            long t0 = SimDiag ? Stopwatch.GetTimestamp() : 0;
+            var site = _data.Sites[town.Site];
+            world.Fixtures.RegisterSite(world, _data, town.Site);
+            SpawnPreamble(world, town, site, state);
+            SpawnSquadsRange(world, town, site, state, 0, town.Squads.Count);
+            SpawnFinale(world, town, site, state);
+            state.PendingTown = null;
+            if (SimDiag)
+            {
+                double totalMs = ElapsedMs(t0, Stopwatch.GetTimestamp());
+                Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                    $"simdiag   pop.commit tick={world.Tick} site={town.Site}({site.Town.Name}) drain squads={town.Squads.Count} total={totalMs:F2}ms"));
+            }
+
+            return;
+        }
+
+        state.PendingTown = new PendingCommit { Town = town };
+        if (!_committingSites.Contains(town.Site)) _committingSites.Add(town.Site);
+        if (CommitTownStep(world, town.Site, RegisterBuildingsPerTick, SpawnSquadsPerTick)) _committingSites.Remove(town.Site);
+    }
+
+    /// <summary>
+    /// Executes one deterministic step of an in-progress town commit (at most <paramref name="maxBuildings"/> fixture registrations or
+    /// <paramref name="maxSquads"/> spawned squads), returning <see langword="true"/> once the town reaches <see cref="SiteStatus.Loaded"/>.
+    /// </summary>
+    bool CommitTownStep(World world, int siteIndex, int maxBuildings, int maxSquads)
+    {
+        var state = _states[siteIndex];
+        if (state.PendingTown is not { } pending || state.Status != SiteStatus.Loading || state.LoadId != pending.Town.LoadId)
+        {
+            state.PendingTown = null;
+            return true;
+        }
+
+        long t0 = SimDiag ? Stopwatch.GetTimestamp() : 0;
+        var town = pending.Town;
+        var site = _data.Sites[town.Site];
+        if (!pending.FixturesDone)
+        {
+            bool registerAhead = world.Settings.Server is not null && maxBuildings != int.MaxValue && !world.Fixtures.IsRegistered(town.Site);
+            if (!world.Fixtures.RegisterSiteStep(world, _data, town.Site, maxBuildings))
+            {
+                if (SimDiag)
+                {
+                    Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                        $"simdiag   pop.step tick={world.Tick} site={town.Site}({site.Town.Name}) fixtures ms={ElapsedMs(t0, Stopwatch.GetTimestamp()):F2}"));
+                }
+
+                return false;
+            }
+
+            pending.FixturesDone = true;
+            if (registerAhead) return false;
+        }
+
+        if (!pending.PreambleDone)
+        {
+            SpawnPreamble(world, town, site, state);
+            pending.PreambleDone = true;
+            if (maxSquads != int.MaxValue && town.Squads.Count > 0)
+            {
+                if (SimDiag)
+                {
+                    Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                        $"simdiag   pop.step tick={world.Tick} site={town.Site}({site.Town.Name}) preamble ms={ElapsedMs(t0, Stopwatch.GetTimestamp()):F2}"));
+                }
+
+                return false;
+            }
+        }
+
+        int end = maxSquads == int.MaxValue ? town.Squads.Count : Math.Min(town.Squads.Count, pending.SquadCursor + maxSquads);
+        if (pending.SquadCursor < end)
+        {
+            int from = pending.SquadCursor;
+            SpawnSquadsRange(world, town, site, state, from, end);
+            pending.SquadCursor = end;
+            if (pending.SquadCursor < town.Squads.Count)
+            {
+                if (SimDiag)
+                {
+                    Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                        $"simdiag   pop.step tick={world.Tick} site={town.Site}({site.Town.Name}) squads={from}..{end}/{town.Squads.Count} ms={ElapsedMs(t0, Stopwatch.GetTimestamp()):F2}"));
+                }
+
+                return false;
+            }
+        }
+
+        SpawnFinale(world, town, site, state);
+        state.PendingTown = null;
+        if (SimDiag)
+        {
+            Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                $"simdiag   pop.step tick={world.Tick} site={town.Site}({site.Town.Name}) done ms={ElapsedMs(t0, Stopwatch.GetTimestamp()):F2}"));
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -1191,6 +2013,80 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
             if (!gate(zone)) return false;
 
         return true;
+    }
+
+    /// <summary>
+    /// The towns not made yet because the navmesh of one of their zones is not ready (<see cref="TownZonesReady"/>), as of the last look. Their
+    /// people and containers are missing until then, though a player standing there sees the buildings and furniture.
+    /// </summary>
+    internal IReadOnlyList<TownSite> WaitingTowns => _waitingTowns;
+
+    /// <summary>
+    /// The list behind <see cref="WaitingTowns"/>, filled anew at each look.
+    /// </summary>
+    readonly List<TownSite> _waitingTowns = [];
+
+    /// <summary>
+    /// Zones a nest waits for whose navmesh is not ready (<see cref="LayoutZonesReady"/>), as of the last look. The host loads their navmesh; they
+    /// are not active, so nothing else is made in them.
+    /// </summary>
+    public IReadOnlyCollection<ZoneCoordinate> LayoutZones => _layoutZones;
+
+    /// <summary>
+    /// The set behind <see cref="LayoutZones"/>, filled anew at each look.
+    /// </summary>
+    readonly HashSet<ZoneCoordinate> _layoutZones = [];
+
+    /// <summary>
+    /// Whether the navmesh is ready in every zone the layout of <paramref name="nest"/> at <paramref name="at"/> looks at
+    /// (<see cref="NestFurniture.NavZones"/>). Engine choice: the original waits for the nest's own zone only. Here a nest beside a border would be
+    /// laid out differently by which of its neighbours happen to be loaded, and its pieces are numbered in order, so a save's cage could name
+    /// another piece after a load. The wait has an end (<see cref="WaitedForLayout"/>).
+    /// </summary>
+    bool LayoutZonesReady(TownData nest, Vector2 at)
+    {
+        bool ready = true;
+        foreach (var zone in NestFurniture.NavZones(nest, at)) ready &= NavmeshReady(zone);
+
+        return ready;
+    }
+
+    /// <summary>
+    /// How long (game seconds) a nest whose own zone is ready waits for its neighbours' navmesh (engine choice). Zones are built one at a time, those
+    /// with the player's characters in them first, so with squads all over the map and no cached meshes a neighbour can take many minutes; the
+    /// nest is then laid out on what is there, as the original does.
+    /// </summary>
+    const double LayoutWaitSeconds = 60;
+
+    /// <summary>
+    /// A nest not looked at for this long (game seconds) starts its wait again: its zone was left meanwhile.
+    /// </summary>
+    const double LayoutWaitGap = 10;
+
+    /// <summary>
+    /// Whether a nest whose layout zones are not ready has waited for them long enough (<see cref="LayoutWaitSeconds"/>); called at each look at
+    /// which they are not.
+    /// </summary>
+    static bool WaitedForLayout(World world, SiteState state)
+    {
+        long now = world.Tick;
+        if (state.LayoutWaitFrom < 0 || (now - state.LayoutWaitSeen) * world.TickSeconds > LayoutWaitGap) state.LayoutWaitFrom = now;
+        state.LayoutWaitSeen = now;
+        if ((now - state.LayoutWaitFrom) * world.TickSeconds < LayoutWaitSeconds) return false;
+
+        state.LayoutWaitFrom = -1;
+        return true;
+    }
+
+    /// <summary>
+    /// Whether a zone's navmesh is ready (<see cref="ZoneGate"/>); a missing one is added to <see cref="LayoutZones"/>.
+    /// </summary>
+    bool NavmeshReady(ZoneCoordinate zone)
+    {
+        if (ZoneGate is not { } gate || !zone.IsInsideGrid || gate(zone)) return true;
+
+        _layoutZones.Add(zone);
+        return false;
     }
 
     /// <summary>
@@ -1414,12 +2310,17 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
         _overrides.Changed(site.Index);
         Retag(kept, TownIdOf(site));
 
+        // A place made with nobody living there (a ruin) has no one to keep: the new version makes its own residents, as in one never made.
+        if (kept.Count == 0 && PoolsOf(site.Index) is { Started: true, Residents.Desired: 0 } pools)
+            (pools.Started, pools.Ded) = (false, false);
+
         var state = _states[site.Index];
         if (state.Repopulate)
         {
             state.SwitchedAway = true;
             ResetZone(world, site);
         }
+        else world.Fixtures.TownKept(world, _data, site.Index);
 
         LogSwitch(site, version, offscreen: true);
         world.TownSwitchObservers.Observe(world, new TownSwitch(world.Tick, site.Index, fromId, version?.Id, [], Offscreen: true));
@@ -1645,6 +2546,9 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
     /// </summary>
     void ResetZone(World world, TownSite site)
     {
+        if (world.Fixtures.IsPartial(site.Index)) world.Fixtures.RegisterSite(world, _data, site.Index);
+        _states[site.Index].PendingTown = null;
+        _committingSites.Remove(site.Index);
         world.Fixtures.TownReplaced(world, _data, site.Index);
         foreach (int id in world.GroundItems.All.Where(g => WorldLayout.ZoneOf(g.Position.X, g.Position.Z) == site.Zone).Select(g => g.Id).ToList())
             world.GroundItems.Take(id);
@@ -1659,99 +2563,160 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
     /// </summary>
     void Unload(World world, int site, SiteState state)
     {
+        _committingSites.Remove(site);
+        if (state.PendingTown is not null)
+        {
+            CommitTownStep(world, site, int.MaxValue, int.MaxValue);
+            SettleMade(world, state);
+        }
+        else if (world.Fixtures.IsPartial(site)) world.Fixtures.RegisterSite(world, _data, site);
+
         if (state.Status == SiteStatus.Loaded) world.TownSwitchObservers.Lifecycle?.Unloading(world, site);
 
+        var parents = new Dictionary<int, int>();
         foreach (int id in state.Squads)
         {
             if (world.Squads.Find(id) is not { } squad) continue;
 
-            // A member carried off or jailed stays in the world as a squad of its own (FUN_14079c1c0), before the squad is placed by the rest.
-            if (squad.Members.Count >= 2) SplitCaptives(world, squad, new SplitFrom(site, squad.TemplateId, squad.Faction, 0, squad.Pinned));
-            if (KeepLoaded(world, site, squad)) continue;
-            var stored = new StoredSquad { Name = squad.Name, HomeBuilding = squad.HomeBuilding, Shop = squad.Shop,
-                HomeFilled = squad.HomeFilled, Package = squad.Ai?.Current?.Id, Ai = Saving.AiSave.Of(squad.Ai) ?? squad.SavedAi,
-                Memory = Memory?.Take(squad.Id) };
-            var at = Store(world, squad, stored);
-            world.Squads.Remove(id);
-
-            // A squad with no one alive left is declared dead, unless its template `regenerates` and its town lives: then it is made afresh next
-            // time (CM_REFRESH).
-            bool refresh = stored.Members.Count == 0 && KeptWiped(world, squad, site);
-            if (stored.Members.Count == 0 && !refresh)
-            {
-                if (squad.Shop is { } shop) Trading.TradeSystem.Settle(world, shop);
-                continue;
-            }
-
-            world.Platoons.Add(new Platoon
-            {
-                Id = world.Platoons.NextId(),
-                Origin = site,
-                TemplateId = squad.TemplateId,
-                Faction = squad.Faction,
-                Key = 0,
-                Size = Math.Max(squad.SpawnSize, stored.Members.Count),
-                Position = at,
-                Money = squad.Money,
-                Package = stored.Package,
-                Stored = stored,
-                Regenerate = refresh,
-                IntactFlag = squad.Ai?.Intact ?? true,
-                CanRegenerate = !squad.SlaveCreated,
-                SlaveCreated = squad.SlaveCreated,
-                BaseTown = TownIdOf(_data.Sites[site]),
-            });
+            int platoon = UnloadSquad(world, site, squad);
+            if (platoon >= 0) parents.Add(id, platoon);
         }
 
+        BindSeparatedParents(world, parents);
         FoldBoughtCamp(world, site);
         Reset(state);
     }
 
     /// <summary>
-    /// A town squad with a living member in the loaded box of an active zone is not stored with its town: it stays in the world as a pinned platoon
-    /// that unloads on its own, as the original checks each platoon by its place (<c>FUN_1404febd0</c>, after 4 s outside every loaded zone; a zone's
-    /// unload touches no platoon, <c>FUN_1409fe980</c>), so a squad chasing the player away from home does not vanish with its town. One carrying a
-    /// player character is kept wherever it is (<see cref="SquadCarriesPlayer"/>), and one with a member on screen while one is
-    /// (<see cref="MemberInView"/>: a guard carried off and put down in view stays). True when it was kept.
+    /// The members made in this tick get their state as the last tick's too: a half-made town is finished and leaves in one tick, and what stores
+    /// its squads reads the last tick's state, where they were not in the world yet and were left out for good.
     /// </summary>
-    bool KeepLoaded(World world, int site, Squad squad)
+    static void SettleMade(World world, SiteState state)
     {
-        var at = PlatoonPosition(world, squad, new Vector2(squad.Position.X, squad.Position.Z));
-        bool held = ZoneActivation.InLoadedBox(at.X, at.Y, _active) || SquadCarriesPlayer(world, squad) || MemberInView(world, squad);
-        if (!held) return false;
+        var table = world.Characters;
+        foreach (int id in state.Squads)
+        {
+            if (world.Squads.Find(id) is not { } squad) continue;
 
-        var stored = new StoredSquad { Name = squad.Name, HomeBuilding = squad.HomeBuilding, Shop = squad.Shop,
-            HomeFilled = squad.HomeFilled, Package = squad.Ai?.Current?.Id, Ai = Saving.AiSave.Of(squad.Ai) ?? squad.SavedAi };
-        var platoon = LoadedPlatoon(world, squad, site, at, stored.Package, stored);
-        squad.PlatoonId = platoon.Id;
-        squad.Pinned = true;
-        world.Platoons.Add(platoon);
-        return true;
+            foreach (var m in squad.Members)
+                if (!table.IsAlive(m) && table.TryResolveNext(m, out int slot)) table.SyncPrevious(slot);
+        }
     }
 
     /// <summary>
-    /// The one way to give a loaded squad that has none a platoon of its own (a town squad kept in the world as its town leaves, a homeless squad a
+    /// Gives a town squad a platoon, kept in the world or stored for its next visit. Returns its id, or -1 for a discarded squad.
+    /// </summary>
+    int UnloadSquad(World world, int site, Squad squad)
+    {
+        // Asked before a split takes the lost vendor or unique out of the squad.
+        bool remade = AllDead(world, squad) && KeptWiped(world, squad, site);
+
+        // A member carried off or jailed stays in the world as a squad of its own (FUN_14079c1c0), before the squad is placed by the rest.
+        if (squad.Members.Count >= 2) SplitCaptives(world, squad, FromOf(world, squad));
+
+        var at = PlatoonPosition(world, squad, new Vector2(squad.Position.X, squad.Position.Z));
+        if (remade && !Regenerates(squad.TemplateId, site) && !KeepsPlace(world, squad, at)) SplitBodies(world, squad);
+
+        // One that moved out of a bought house is not kept with the town: it goes on by its own place, as a roaming squad does.
+        bool keep = squad.MovedOut || KeepLoaded(world, squad, site, at);
+        if (!keep && squad.Shop is { } openShop) Trading.TradeSystem.Settle(world, squad, openShop);
+
+        var stored = TownSquadState(squad);
+        if (!keep)
+        {
+            stored.Memory = Memory?.Take(squad.Id);
+            at = Store(world, squad, stored);
+            world.Squads.Remove(squad.Id);
+
+            // A wiped squad is made afresh only if its template regenerates and its town lives (CM_REFRESH).
+            if (stored.Members.Count == 0 && !remade && !KeptWiped(world, squad, site)) return -1;
+        }
+
+        var platoon = SquadPlatoon(world, squad, site, at, stored.Package, stored, loaded: keep);
+        if (keep)
+        {
+            squad.PlatoonId = platoon.Id;
+            squad.Pinned = true;
+        }
+
+        world.Platoons.Add(platoon);
+
+        return platoon.Id;
+    }
+
+    /// <summary>
+    /// The home and AI state a town squad keeps when its town unloads, even if the squad itself stays active.
+    /// </summary>
+    static StoredSquad TownSquadState(Squad squad) => new StoredSquad
+    {
+        Name = squad.Name,
+        HomeBuilding = squad.HomeBuilding,
+        Shop = squad.Shop,
+        HomeFilled = squad.HomeFilled,
+        Package = squad.Ai?.Current?.Id,
+        Ai = Saving.AiSave.OfSquad(squad),
+    };
+
+    /// <summary>
+    /// A town squad with a living member in the loaded box of an active zone is not stored with its town: it stays in the world as a pinned platoon
+    /// that unloads on its own, as the original checks each platoon by its place (<c>FUN_1404febd0</c>, after 4 s outside every loaded zone; a zone's
+    /// unload touches no platoon, <c>FUN_1409fe980</c>), so a squad chasing the player away from home does not vanish with its town. One carrying a
+    /// player character is kept wherever it is (<see cref="PlayerCarryKeepsLoaded"/>), and one with a member on screen while one is
+    /// (<see cref="MemberInView"/>: a guard carried off and put down in view stays). One with no one alive that would not be made afresh stays while
+    /// a body of it is in the loaded zones (<see cref="BodyInZone"/>); one the server's respawns remake had such bodies split off
+    /// (<see cref="SplitBodies"/>). True when it was kept.
+    /// </summary>
+    bool KeepLoaded(World world, Squad squad, int site, Vector2 at) =>
+        KeepsPlace(world, squad, at) || MemberInView(world, squad)
+        || AllDead(world, squad) && !Regenerates(squad.TemplateId, site) && BodyInZone(world, squad);
+
+    /// <summary>
+    /// The clauses of <see cref="KeepLoaded"/> that hold the squad whatever its members do: its place in the loaded box, or a player character
+    /// carried.
+    /// </summary>
+    bool KeepsPlace(World world, Squad squad, Vector2 at) =>
+        ZoneActivation.InLoadedBox(at.X, at.Y, _active) || PlayerCarryKeepsLoaded(world, squad);
+
+    /// <summary>
+    /// Whether a member of the squad is in the loaded zones (<see cref="OutOfZone"/>): a squad the original no longer keeps stays active for it
+    /// (<see cref="ThinOutOfZone"/>), as that of a lone resident whose corpse the player carries out of town.
+    /// </summary>
+    bool BodyInZone(World world, Squad squad)
+    {
+        var table = world.Characters;
+        foreach (var m in squad.Members)
+        {
+            if (table.TryResolveNext(m, out int slot) && !OutOfZone(table.Next[slot].Position)) return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Gives a squad its first platoon (a town squad when its town leaves, or a homeless squad a
     /// campaign drafts): homed at <paramref name="site"/>, at <paramref name="at"/>, running <paramref name="package"/>, with the squad's money, size
     /// and intact flag; key 0, as it is never rolled anew. The caller links the squad and adds the platoon.
     /// </summary>
-    Platoon LoadedPlatoon(World world, Squad squad, int site, Vector2 at, string? package, StoredSquad? stored) => new()
+    Platoon SquadPlatoon(World world, Squad squad, int site, Vector2 at, string? package, StoredSquad? stored, bool loaded) => new()
     {
         Id = world.Platoons.NextId(),
         Origin = site,
         TemplateId = squad.TemplateId,
         Faction = squad.Faction,
         Key = 0,
-        Size = Math.Max(squad.SpawnSize, squad.Members.Count),
+        Size = Math.Max(squad.SpawnSize, loaded ? squad.Members.Count : stored!.Members.Count),
+        Regenerate = !loaded && stored!.Members.Count == 0,
         Position = at,
-        Money = squad.Money,
+        Purse = squad.Purse,
         Package = package,
         Stored = stored,
         IntactFlag = squad.Ai?.Intact ?? true,
         CanRegenerate = !squad.SlaveCreated,
         SlaveCreated = squad.SlaveCreated,
-        State = PlatoonState.Loaded,
-        SquadId = squad.Id,
+        State = loaded ? PlatoonState.Loaded : PlatoonState.Unloaded,
+        SquadId = loaded ? squad.Id : -1,
         BaseTown = TownIdOf(_data.Sites[site]),
+        MovedOut = squad.MovedOut,
     };
 
     /// <summary>
@@ -1778,6 +2743,7 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
     {
         state.Squads.Clear();
         state.Pending = false;
+        state.PendingTown = null;
         state.Made = 0;
         state.Status = SiteStatus.Unloaded;
         state.UnloadAtTick = -1;
@@ -1792,9 +2758,25 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
     bool HoldsSquads(World world, int site)
     {
         foreach (var p in world.Platoons.All)
-            if (p.Pinned && p.Origin == site && !p.Unmade && !p.Guest) return true;
+            if (HeldSquad(p) && p.Origin == site) return true;
         return false;
     }
+
+    /// <summary>
+    /// Fills <paramref name="sites"/> with every site that holds squads (<see cref="HoldsSquads"/>), from one pass over the platoons.
+    /// </summary>
+    internal static void SitesHoldingSquads(World world, HashSet<int> sites)
+    {
+        sites.Clear();
+        foreach (var p in world.Platoons.All)
+            if (HeldSquad(p)) sites.Add(p.Origin);
+    }
+
+    /// <summary>
+    /// Whether a platoon is one of the save's squads of its <see cref="Platoon.Origin"/> town (<see cref="HoldsSquads"/>): pinned, neither a
+    /// never-made stand-in nor a mod's guest.
+    /// </summary>
+    static bool HeldSquad(Platoon p) => (p.Pinned || p.MovedOut) && !p.Unmade && !p.Guest;
 
     /// <summary>
     /// A town that makes its own residents at its load (not held: its pool not <c>started</c> and no other squad of the save's) drops its never-made
@@ -1814,19 +2796,12 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
     }
 
     /// <summary>
-    /// Takes a built town into the world: its fixtures, item slots and squads.
+    /// Applies town camp setup, artifacts, home setup/stocking and visited-zone marks after fixtures are registered and before squads spawn.
     /// </summary>
-    void Spawn(World world, BuiltTown town)
+    void SpawnPreamble(World world, BuiltTown town, TownSite site, SiteState state)
     {
-        var site = _data.Sites[town.Site];
-        var state = _states[town.Site];
         state.Repopulate = false;
         state.SwitchedAway = false;
-        float radius = site.Town.SizeRadius * site.Town.TownRadiusMult;
-
-        // The town's doors, cages, containers and beds, once (they stay registered when the town unloads).
-        world.Fixtures.RegisterSite(world, _data, town.Site);
-        world.ItemSlots.RegisterSite(world, _data, town.Site);
         StandTownCamp(world, site);
 
         // The artifacts go out before any home is stocked, as the original's distribution ends the resident chooser (FUN_1409370d0) and the home
@@ -1849,10 +2824,24 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
         // docs/formats/save.md "Zone files"), but for the centre zone of another town: a file there would tell the original that town was made, with
         // no residents saved for it.
         foreach (var b in site.Buildings)
-            if (b.Zone == site.Zone || !_centres.Contains(b.Zone)) world.VisitedZones.Add(b.Zone);
-        var centre = new Vector2(site.Position.X, site.Position.Z);
-        foreach (var made in town.Squads)
         {
+            if (b.Zone != site.Zone && _centres.Contains(b.Zone)) continue;
+
+            world.VisitedZones.Add(b.Zone);
+            Visits.Visit(b.Zone, world.Tick);
+        }
+    }
+
+    /// <summary>
+    /// Spawns the slice <c>[from, end)</c> of <paramref name="town"/>'s squads, including each squad's prisoners and slaves.
+    /// </summary>
+    void SpawnSquadsRange(World world, BuiltTown town, TownSite site, SiteState state, int from, int end)
+    {
+        float radius = site.Town.SizeRadius * site.Town.TownRadiusMult;
+        var centre = new Vector2(site.Position.X, site.Position.Z);
+        for (int i = from; i < end; i++)
+        {
+            var made = town.Squads[i];
             // A gate has no nodes and its origin is inside the wall, ~110 from the opening: its residents are made at their gate guard's post
             // (engine choice).
             var built = made.Home is { IsGate: true } gate && !HasNode(gate) && Ai.AiSystem.PostOf(world, gate, centre) is { } post
@@ -1864,8 +2853,21 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
             MakeSlaves(world, built, squad, site, radius, state);
             setup.Complete();
         }
+    }
 
-        if (town.Squads.Count > 0) MadeTown(world, town.Site, town.Squads.Where(s => s.Home is not null).Select(s => s.Members.Count));
+    /// <summary>
+    /// Registers loose-item slots (after resident squads exist), records town pool sizes, logs the town load, marks the site loaded and notifies
+    /// vendors and lifecycle observers.
+    /// </summary>
+    void SpawnFinale(World world, BuiltTown town, TownSite site, SiteState state)
+    {
+        // After residents are spawned, so loose-item slots claiming saved items see the building's resident squad.
+        world.ItemSlots.RegisterSite(world, _data, town.Site);
+
+        // A town whose homes' templates all made nothing (a ruin, a lost library) is made too, as the original's whose residents' platoons are
+        // empty: its homes are stocked this once, not at every load of the place.
+        if (town.Squads.Count > 0 || town.Homes.Count > 0)
+            MadeTown(world, town.Site, town.Squads.Where(s => s.Home is not null).Select(s => s.Members.Count));
         int housed = town.Squads.Count(s => s.Home is not null);
         if (_townLog.Count >= 256) _townLog.RemoveAt(0);   // nobody reads it in a headless world
         _townLog.Add($"{site.Town.Name}: {town.Squads.Count} squad(s), {town.Squads.Sum(s => s.Members.Count)} characters; {housed} at home in " +
@@ -1873,6 +2875,11 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
             $"{site.Buildings.Count(b => b.CanHouse)} houses, " +
             $"{town.Squads.Count - housed} elsewhere" +
             (housed < town.Squads.Count ? $" ({string.Join(", ", town.Squads.Where(s => s.Home is null).Select(s => s.Plan.Template.Name))})" : ""));
+
+        state.Status = SiteStatus.Loaded;
+        state.UnloadAtTick = -1;
+        _vendors.RestoreQueued(world, site);
+        world.TownSwitchObservers.Lifecycle?.Loaded(world, town.Site);
     }
 
     /// <summary>
@@ -1899,7 +2906,7 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
 
             // The member reached when the cages run out is destroyed at once; it is never made here, since the inputs phase that spawns a town may
             // not remove a character.
-            var prisoners = SpawnSquad(world, built, site, radius, unmade: cages.Count);
+            var prisoners = SpawnSquad(world, built, site, radius, unmade: cages.Count, spawnKind: CharacterSpawnKind.Captive);
             CagePrisoners(world, prisoners, cages, homeKey, ref picks);
 
             if (prisoners.Members.Count > 0) state.Squads.Add(prisoners.Id);
@@ -2072,7 +3079,8 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
             {
                 Grounded = owner.Grounded,
             };
-            var slaves = SpawnSquad(world, slaveBuilt, site, radius, platoonId: platoonId, pinned: pinned, wild: wild);
+            var slaves = SpawnSquad(world, slaveBuilt, site, radius, platoonId: platoonId, pinned: pinned, wild: wild,
+                spawnKind: CharacterSpawnKind.Captive);
             slaves.SlaveCreated = true;
             onCreated(slaves, plan);
             foreach (var id in slaves.Members)
@@ -2117,15 +3125,15 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
     /// (<c>FUN_1405067e0</c>'s only callers are the unload and spawn-mode-3 releases).
     /// </summary>
     Squad SpawnSquad(World world, BuiltSquad built, TownSite? site, float radius, bool player = false, int platoonId = -1, bool idle = false,
-        float yaw = 0, bool pinned = false, HashSet<int>? gated = null, bool wild = false, int unmade = -1)
+        float yaw = 0, bool pinned = false, HashSet<int>? gated = null, bool wild = false, int unmade = -1,
+        CharacterSpawnKind spawnKind = CharacterSpawnKind.Town, bool isRespawn = false)
     {
         var table = world.Characters;
         var squad = NewSquad(world, built, site, radius, platoonId, pinned, wild);
-        if (built.Home is { } residence0)
-        {
-            world.Fixtures.NoteMade(residence0.Key, built.Plan.Template);
-            world.Fixtures.NoteAssigned(residence0.Key, built.Plan.Template);
-        }
+
+        // A squad made or remade is only assigned to its home (FUN_140553210): the designation was the housing's (Spawn), so a bar's patrons made
+        // again leave it a bar. A housemate squad leaves its owning resident's template on the record too (bed costs and shops read it).
+        if (built.Home is { } residence0) NoteHomeAssigned(world, residence0.Key, site, built.Plan.Template);
 
         var builtMembers = idle || player && gated is null ? built.Members : GateUniques(world, built, squad.Id, site?.Index ?? -1, gated);
         var leaderPlan = builtMembers.FirstOrDefault(m => m.Plan.Role == SquadRole.Leader)?.Plan;
@@ -2143,9 +3151,55 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
         squad.SpawnSize = squad.Members.Count;
         if (squad.Leader.IsNone) squad.Leader = SquadRegistry.Successor(squad.Members, table);
         world.Squads.Add(squad);
+        if (world.SpawnObservers.Active)
+        {
+            foreach (var id in squad.Members) NotifyCharacterSpawned(world, id, squad, spawnKind, isRespawn);
+        }
+
         if (SpawnTrace is { } trace && !player && !idle) TraceSpawn(world, trace, squad, built, site, builtMembers, leaderPlan);
 
         return squad;
+    }
+
+    /// <summary>
+    /// Notes <paramref name="template"/> on <paramref name="buildingKey"/>, keeping an owning resident's template and designation when a housemate
+    /// squad is spawned or remade into its host's home.
+    /// </summary>
+    void NoteHomeAssigned(World world, string buildingKey, TownSite? site, SquadTemplate template)
+    {
+        if (site is not null
+            && world.Fixtures.RecordOf(buildingKey) is { Template: { } current }
+            && _data.Db.Find(current) is { } currentRec
+            && ResidentHomes.IsTemplate(currentRec)
+            && world.Fixtures.IsHousemateOf(_data, site.Index, buildingKey, template.Id, SquadTemplate.From(currentRec)))
+        {
+            world.Fixtures.NoteHoused(buildingKey, template);
+            return;
+        }
+
+        world.Fixtures.NoteAssigned(buildingKey, template);
+    }
+
+    /// <summary>
+    /// Notifies registered <see cref="ICharacterSpawnObserver"/> hooks that <paramref name="id"/> finished fresh spawn assembly in
+    /// <paramref name="squad"/>. A unique character whose record has already been returned by <see cref="BossRespawn"/> is always reported as
+    /// <see cref="CharacterSpawnKind.BossRespawn"/> with <see cref="CharacterSpawned.IsRespawn"/> true and its persisted respawn count.
+    /// </summary>
+    void NotifyCharacterSpawned(World world, CharacterId id, Squad squad, CharacterSpawnKind kind, bool isRespawn)
+    {
+        if (!world.SpawnObservers.Active) return;
+        if (!world.Characters.TryResolveNext(id, out int slot) || world.Characters.Cold(slot) is not { } cold) return;
+
+        bool isUnique = UniqueCharacters.IsUnique(_data.Db.Find(cold.RecordId));
+        int respawnCount = isUnique ? world.Uniques.RespawnCount(cold.RecordId) : 0;
+        if (isUnique && respawnCount > 0)
+        {
+            kind = CharacterSpawnKind.BossRespawn;
+            isRespawn = true;
+        }
+
+        world.SpawnObservers.Notify(world, new CharacterSpawned(
+            id, cold.RecordId, squad.TemplateId, squad.Id, cold.Faction, squad.Town, kind, isUnique, isRespawn, respawnCount));
     }
 
     /// <summary>
@@ -2348,7 +3402,7 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
     /// <summary>
     /// The unique-character gate (<c>FUN_1405836e0</c>, docs/game/factions-squads-towns.md "Unique characters") on the members of a squad about to be
     /// made, in the serial phase so two squads planned at once cannot both make one: a free unique is claimed and made; a claimed one (made
-    /// elsewhere, dead) is replaced by its first <c>unique replacement spawn</c> (not gated, with a look rolled now; an animal keeps its look) or by
+    /// elsewhere, dead) is replaced by its first <c>unique replacement spawn</c> (not gated, with a look rolled now) or by
     /// nobody. The <c>animals</c> lists go through the same gate (<c>FUN_140583a10</c>). When the leader is gone the first member left leads.
     /// <paramref name="only"/>: the member indexes to gate, the rest pass (a new game's squad: only what its templates made).
     /// </summary>
@@ -2368,17 +3422,16 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
 
             gated ??= [.. built.Members.Take(i)];
             var replacements = record.GetReferences("unique replacement spawn");
-            if (replacements.Count == 0 || _data.Db.Find(replacements[0].TargetStringId) is null) continue;
+            if (replacements.Count == 0 || _data.Db.Find(replacements[0].TargetStringId) is not { } replacementRecord) continue;
             string replacement = replacements[0].TargetStringId;
+            bool repIsAnimal = replacementRecord.Type == FcsRecordType.AnimalCharacter;
             string? faction = built.Faction >= 0 && built.Faction < _data.Factions.Count ? _data.FactionRecord(built.Faction).Id : null;
             var customizers = CustomizersOf(world);
             int repSeed = (int)(Rng.Hash(world.Seed, Rng.StableHash(replacement) ^ (ulong)squadId << 32, RngPurpose.Spawn,
                 SeedSalts.MemberLook + (ulong)i) & 0x7FFFFFFF);
-            var look = member.Plan.IsAnimal
-                ? member.Appearance
-                : CreateLook(replacement, faction, built.Faction, repSeed, built.Plan.Template.Id, siteIndex, isPlayer: false, isAnimal: false,
-                    options: null, customizers, world.Tick, out _);
-            gated.Add(new BuiltMember(member.Plan with { RecordId = replacement }, look));
+            var look = CreateLook(replacement, faction, built.Faction, repSeed, built.Plan.Template.Id, siteIndex, isPlayer: false,
+                isAnimal: repIsAnimal, options: null, customizers, world.Tick, out _);
+            gated.Add(new BuiltMember(member.Plan with { RecordId = replacement, IsAnimal = repIsAnimal }, look));
         }
 
         if (gated is null) return built.Members;
@@ -2396,19 +3449,24 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
     void ReleaseUniques(World world, Platoon p, bool killed = false)
     {
         if (world.Squads.Find(p.SquadId) is { } squad) ReleaseUniques(world, squad, killed);
-        else if (p.Stored is { } stored)
-        {
-            foreach (var m in stored.Members)
-            {
-                if (m.Cold.FormerUnique) continue;   // a returned unique's old body is nobody's entry (BossRespawn)
-
-                ReleaseUnique(world, m.Cold.RecordId, CharacterId.None, m.Cold.Medical is { Dead: true } || killed);
-            }
-        }
+        else if (p.Stored is { } stored) ReleaseUniques(world, stored, killed);
         else if (p.Saved is { } saved)
         {
             foreach (var m in saved.Members)
                 if (!m.Gone && !Saving.FormerUniqueSave.Marked(m)) ReleaseUnique(world, m.Source.RecordId, CharacterId.None, m.Dead || killed);
+        }
+    }
+
+    /// <summary>
+    /// The same for the characters of a squad kept out of the world.
+    /// </summary>
+    void ReleaseUniques(World world, StoredSquad stored, bool killed = false)
+    {
+        foreach (var m in stored.Members)
+        {
+            if (m.Cold.FormerUnique) continue;   // a returned unique's old body is nobody's entry (BossRespawn)
+
+            ReleaseUnique(world, m.Cold.RecordId, CharacterId.None, m.Cold.Medical is { Dead: true } || killed);
         }
     }
 
@@ -2472,15 +3530,16 @@ public sealed partial class PopulationSystem : ITickSystem, Bodies.ICharacterDea
             {
                 if (e.State != UniqueState.Imprisoned)
                 {
-                    uniques.Captured(recordId,
-                        cold.InWhat is { } cage && world.Fixtures.Find(cage) is { } f && f.Owner >= 0 && world.Players.IsPlayed(f.Owner));
+                    int owner = cold.InWhat is { } cage && world.Fixtures.Find(cage) is { } f ? f.Owner : -1;
+                    uniques.Captured(recordId, owner >= 0 && world.Players.IsPlayed(owner), owner);
                 }
             }
             else if (!cold.CarriedBy.IsNone && table.TryResolveNext(cold.CarriedBy, out int carrierSlot) && table.Cold(carrierSlot) is { } carrier)
             {
                 bool friend = carrier.Faction == cold.Faction || relations.Knows(carrier.Faction) && relations.Knows(cold.Faction)
                     && relations.IsAlly(cold.Faction, carrier.Faction);
-                if (e.State == UniqueState.Alive && !friend) uniques.Captured(recordId, carrier.IsPlayer);
+                if (e.State == UniqueState.Alive && !friend)
+                    uniques.Captured(recordId, carrier.IsPlayer, carrier.Faction);
             }
             else if (e.State == UniqueState.Imprisoned && FreeAgain(world, cold, table.Next[slot].Position, playerFaction)
                 || e.State == UniqueState.Dead && cold.IsPlayer)

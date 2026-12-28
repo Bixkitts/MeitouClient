@@ -25,7 +25,7 @@ static class Program
     internal const string HardwareProbeFlag = "--recommend-preset";
 
     /// <summary>
-    /// The saved water grid and FFT size before the world loads: the water is made once with them. <c>--water-grid</c> and <c>--water-ocean</c>
+    /// The saved water grid and wave resolution before the world loads: the water is made once with them. <c>--water-grid</c> and <c>--water-waves</c> (or its old name <c>--water-ocean</c>)
     /// choose them for this run instead.
     /// </summary>
     static void ReadSavedWaterSizes(WorldOptions world, UserConfig config, string[] args)
@@ -33,8 +33,11 @@ static class Program
         if (!args.Contains("--water-grid") && config.Graphics.TryGetValue(WorldFrame.WaterGridSlider, out float grid))
             world.WaterGrid = Math.Clamp((int)MathF.Round(grid / 64) * 64, 64, 1024);
 
-        if (!args.Contains("--water-ocean") && config.Graphics.TryGetValue(WorldFrame.WaterOceanSlider, out float ocean))
-            world.WaterOcean = 64 << Math.Clamp((int)MathF.Round(ocean), 0, 2);
+        if (args.Contains("--water-waves") || args.Contains("--water-ocean")) return;
+
+        // The key saved before the wind waves counted 64, 128 and 256 as 0 to 2: only its 256 stays 256.
+        if (config.Graphics.TryGetValue(WorldFrame.WaterOceanSlider, out float ocean)) world.WaterOcean = ocean >= 0.5f ? 256 : 128;
+        else if (config.Graphics.TryGetValue(WorldFrame.WaterOceanSliderBefore, out float before)) world.WaterOcean = before >= 1.5f ? 256 : 128;
     }
 
     /// <summary>
@@ -65,6 +68,8 @@ static class Program
         if (args is [HardwareRecord.ProbeFlag, var probeFile, "--renderer", var probeRenderer])
             return HardwareRecord.WriteProbe(probeFile, probeRenderer.ToLowerInvariant());
         if (args is [BenchmarkSpec.ListFlag, var list]) return BenchmarkSpec.WriteList(list);
+        if (ServerConfigFile.IsServer(args) && Relaunch.StartServer(args) is { } serverExit) return serverExit;
+
         GameConsole.StartLog();
         RenderJobs.RaiseRenderThread();
         GameOptions game;
@@ -72,7 +77,8 @@ static class Program
         WorldOptions? world;
         try
         {
-            (game, rest) = GameOptions.Split(ServerConfigFile.Prepend(args));
+            (game, rest) = GameOptions.Split(ServerConfigFile.Prepend(args, out var secrets));
+            secrets.ApplyTo(game);
             world = WorldOptions.Parse(rest);
         }
         catch (Exception e) when (e is ArgumentException or FormatException or IndexOutOfRangeException)
@@ -89,11 +95,11 @@ static class Program
         if (CheckScreenshotOptions(game, world) is { } screenshotExit) return screenshotExit;
         if (CheckNoGpuOptions(game, world) is { } noGpuExit) return noGpuExit;
         if (StartBenchmark(game, world) is { } benchmarkExit) return benchmarkExit;
-        PlaceDefaultView(game, world);
         var install = LocateInstall();
         if (install is null) return 1;
         if (game.Continue && ContinueSave(game, install) is { } continueExit) return continueExit;
         if (UseModsCfg(game) is { } modsExit) return modsExit;
+        if (CheckPluginsDir(game) is { } pluginsExit) return pluginsExit;
         if (game.WikiExport is { } wikiDir) return WikiExport.Run(wikiDir, install, game.WikiFactsOnly);
         if (game.DataCheck) return CheckData(install);
         if (game.Bots > 0) return BotMode.Run(install, game);
@@ -101,18 +107,23 @@ static class Program
         // Steamworks must start before Vulkan creates its device so Steam can hook the renderer for Shift+Tab. Not for pictures or a
         // listing: those must not count as Kenshi play time or get the overlay.
         using var steam = StartSteam(install, game, world);
-        if (CheckSteamTransport(game) is { } steamExit) return steamExit;
         // A native splash at once, until the game window draws (docs/engine.md "Loading"); not for pictures, a listing or a hidden window.
         bool showSplash = world.Screenshot is null && !game.ListStarts && !world.HiddenWindow && !world.Headless;
         using var splash = showSplash ? SplashWindow.Show(install.DataDirectory) : null;
-        var config = game.Benchmark is null ? UserConfig.Load() : UserConfig.ForBenchmark();
+        // A play bench reads the saved settings but never writes them: what it changes for the run is not the player's.
+        var config = game.Benchmark is null ? UserConfig.Load(readOnly: game.PlayBench is not null) : UserConfig.ForBenchmark();
+        if (PrepareJoin(game, world, config) is { } joinExit) return joinExit;
+        Loc.Use(install);   // the language of settings.cfg: texts from locale/<code>/LC_MESSAGES/main.mo (docs/formats/localisation.md)
+        MachineTranslationSetup.Apply(config);   // the player's own translation service and chat translation choices (Interface settings)
+        if (CheckSteamTransport(game, world) is { } steamExit) return steamExit;
+
+        PlaceDefaultView(game, world);
         Data.World.HeightmapRepair.Configure(install, config.FixGround);
         Rendering.Characters.ArmourClipFix.Enabled = config.FixArmourClipping;
-        Data.Gameplay.ItemColours.ColouriseAll = config.DyeAllPlayerGear;
-        Loc.Use(install);   // the language of settings.cfg: texts from locale/<code>/LC_MESSAGES/main.mo (docs/formats/localisation.md)
+        Data.Gameplay.ItemColours.ApplyMode(config.LocalGearDyeMode());
         Rendering.Ui.UiFontFallbacks.UseInstall(install.Root);   // Meitou mode draws Chinese, Japanese and Korean mod text (docs/formats/mygui.md)
         RestoreTextureQuality(args, game, world, config);
-        Title.TitleSpots.UseLastSave(game, world, install, config);
+        Title.TitleSpots.PlaceTitle(game, world, install, config);
         return RunGame(install, game, rest, world, config, splash);
     }
 
@@ -131,21 +142,47 @@ static class Program
     }
 
     /// <summary>
-    /// What a Steam transport or a lobby join needs from Steam (docs/replication.md "## Steam"): a lobby is turned into its host's address, and the Steam
-    /// transport needs the connection to the Steam client. The exit code (3) when it is not there or the lobby cannot be joined, else null.
+    /// Keeps a first interactive join for the title's name prompt, before resolving a lobby or connecting to a server.
     /// </summary>
-    static int? CheckSteamTransport(GameOptions game)
+    static int? PrepareJoin(GameOptions game, WorldOptions world, UserConfig config)
+    {
+        if (game.Connect is not { } address) return null;
+
+        game.PlayerId ??= config.Multiplayer?.PlayerId;
+        if (Simulation.Replication.Protocol.HubProtocol.IsPlayerId(game.PlayerId)) return null;
+
+        if (world.Headless || world.NoGpu || world.Screenshot is not null || game.NoPopulation)
+        {
+            Console.Error.WriteLine("--connect needs a valid --player-id or a saved multiplayer name.");
+            return 2;
+        }
+
+        game.PendingJoin = new(Relaunch.JoinOptions(game), address);
+        game.Connect = null;
+        game.Join = null;
+        game.Transport = null;
+        return null;
+    }
+
+    /// <summary>
+    /// What a Steam transport or a lobby join needs from Steam (docs/replication.md "## Steam"): a lobby is turned into its host's address, and the Steam
+    /// transport needs the connection to the Steam client. The exit code when it is not there or the lobby cannot be joined (3, or as
+    /// <see cref="Multiplayer.GameRelaunch.ReturnToTitle"/> does), else null.
+    /// </summary>
+    static int? CheckSteamTransport(GameOptions game, WorldOptions world)
     {
         if (Replica.ReplicaStart.ResolveLobby(game) is { } lobbyProblem)
         {
             Console.Error.WriteLine(lobbyProblem);
-            return 3;
+            return Multiplayer.GameRelaunch.ReturnToTitle(game, world, 3, lobbyProblem);
         }
 
         if (!SteamTransports.Wanted(game) || SteamSession.Current?.Online is not null) return null;
 
-        Console.Error.WriteLine($"--transport steam needs the Steam client: {SteamSession.Current?.OnlineProblem ?? "Steam did not start (see Steamworks lines above)"}");
-        return 3;
+        string cause = SteamSession.Current?.OnlineProblem ?? "Steam did not start (see Steamworks lines above)";
+        string steamProblem = $"--transport steam needs the Steam client: {cause}";
+        Console.Error.WriteLine(steamProblem);
+        return Multiplayer.GameRelaunch.ReturnToTitle(game, world, 3, steamProblem);
     }
 
     /// <summary>
@@ -163,9 +200,10 @@ static class Program
             return BenchmarkSpec.UnknownScenarioExit;
         }
 
-        bool low = tier == QualityTiers.LowPreset;
         bool windowed = game.Renderer != BenchmarkSpec.Metal;
-        world.ApplyBenchmarkTier(low, QualityTiers.NeedsRayQueries(tier), BenchmarkSpec.TextureQuality(tier), windowed);
+        int textures = BenchmarkSpec.TableLevel(WorldFrame.TextureQualitySlider, tier);
+        int ground = BenchmarkSpec.TableLevel(WorldFrame.TerrainTextureQualitySlider, tier);
+        world.ApplyBenchmarkTier(QualityTiers.NeedsRayQueries(tier), textures, ground, LowTierSliders.RenderScaleOf(tier), windowed);
         return scenario.Save is null ? null : SaveDigest.Check(game.Load!, scenario);
     }
 
@@ -260,6 +298,21 @@ static class Program
     }
 
     /// <summary>
+    /// <c>--plugins-dir</c>: verifies an explicitly configured server plugins folder exists (exit code 2 when missing). The default
+    /// <c>&lt;data&gt;/plugins</c> folder is optional and may not exist yet.
+    /// </summary>
+    static int? CheckPluginsDir(GameOptions game)
+    {
+        if (game.PluginsDir is null || string.Equals(game.PluginsDir, "off", StringComparison.OrdinalIgnoreCase)) return null;
+
+        string full = Path.GetFullPath(game.PluginsDir);
+        if (Directory.Exists(full)) return null;
+
+        Console.Error.WriteLine($"--plugins-dir not found: {full}");
+        return 2;
+    }
+
+    /// <summary>
     /// <c>--data-check</c>: prints every game data and level file problem of the load order; the exit code (0 none, 1 some).
     /// </summary>
     static int CheckData(GameInstall install)
@@ -313,16 +366,11 @@ static class Program
     }
 
     /// <summary>
-    /// The saved quality preset index when <see cref="UserConfig.GraphicsPreset"/> names a tier (not Custom) and the command line does not override
-    /// the look; -1 otherwise. Matches <see cref="Settings.QualityTiers.ApplySavedPreset"/>.
+    /// The saved quality preset index (<see cref="QualityTiers.SavedPresetIndex"/>) unless the command line overrides the look; -1 otherwise.
+    /// Matches <see cref="QualityTiers.ApplySavedPreset"/>.
     /// </summary>
-    static int SavedQualityPreset(UserConfig config, string[] args)
-    {
-        if (RunOnlySettings.SwitchesOnCommandLine(args)) return -1;
-
-        int preset = Array.IndexOf(Settings.QualityTiers.PresetNames, config.GraphicsPreset);
-        return preset is >= 0 and < Settings.QualityTiers.CustomPreset ? preset : -1;
-    }
+    static int SavedQualityPreset(UserConfig config, string[] args) =>
+        RunOnlySettings.SwitchesOnCommandLine(args) ? -1 : QualityTiers.SavedPresetIndex(config);
 
     /// <summary>
     /// The texture quality for <paramref name="slider"/> from <paramref name="preset"/> (when non-negative and the tier sets it), else from
@@ -351,22 +399,24 @@ static class Program
                 + "(--battle-map sandbox is its flat floor).");
             return 2;
         }
+        if (game.PbrMasks) Rendering.Frame.PbrMaterialMode.Global = true;
+        if (game.GraphicsStudio is not null) return RunGraphicsStudio(install, game, rest, world, config, splash);
         if (game.Sandbox > 0 || game.Battle is not null && game.BattleFlat) return RunFlatSandbox(install, game, world, config, splash);
         if (game.TerrainSandbox is { } field && PlaceTerrainSandbox(game, field, rest, world) is { } terrainExit) return terrainExit;
         if (game.Duel && PlaceDuel(game, rest, world) is { } duelExit) return duelExit;
         if (game.Battle is not null) PlaceBattle(game, rest, world);
 
         // The game data is read with the code mods' data phase (docs/modding.md "Data phase").
-        var dataPhase = new ModDataPhase(install);
+        var dataPhase = new ModDataPhase(install, includeServerOnly: game.Connect is null && game.Bots == 0,
+            pluginsDirectory: game.EffectivePluginsDir());
         Data.GameDatabase? db = null;
         Data.Gameplay.NewGameStart? start = null;
         if ((game.ListStarts || game.NewGame) && PrepareNewGame(install, dataPhase, game, rest, world, out db, out start) is { } startExit)
             return startExit;
         if (LoadStartSave(game, world, out var save) is { } loadExit) return loadExit;
         Replica.ReplicaConnection? replica = null;
-        game.PlayerId ??= config.Multiplayer?.PlayerId;   // a join plays as the Multiplayer window's name, an invite's too
         if (game.Connect is not null && Replica.ReplicaStart.Connect(install, game, dataPhase, world, out db, out replica) is { } connectExit)
-            return Multiplayer.GameRelaunch.ReturnToTitle(connectExit, Replica.ReplicaStart.Failure);
+            return Multiplayer.GameRelaunch.ReturnToTitle(game, world, connectExit, Replica.ReplicaStart.Failure);
 
         // Interactive: the host reads the world behind its loading screen (docs/engine.md "Loading"); a picture reads it first.
         if (world.Screenshot is null)
@@ -388,7 +438,8 @@ static class Program
 
     /// <summary>
     /// Runs the game; its exit code, or, when a replica's server connection ended it, the title with the reason (<see cref="GameHost.ReplicaEndReason"/>,
-    /// exit code 3 where the title is not started).
+    /// exit code 3 where the title is not started) or one whose join was given up on the server's mods
+    /// (<see cref="Multiplayer.ServerSessions.TitleArguments"/>).
     /// </summary>
     static int RunGame(GameHost host)
     {
@@ -398,19 +449,24 @@ static class Program
         {
             exitCode = host.Run();
         }
-        catch (Rendering.Gpu.Core.NoUsableGpuException e)
+        catch (Rendering.Gpu.Core.VulkanException e)
+            when (e is Rendering.Gpu.Core.NoUsableGpuException or Rendering.Gpu.Core.MoltenVkMissingException)
         {
             return ExplainNoGpu(host, e);
         }
 
-        return host.ReplicaEndReason is { } reason ? Multiplayer.GameRelaunch.ReturnToTitleAfterPlay(3, reason) : exitCode;
+        if (host.Servers.TitleArguments is { } title) return Multiplayer.GameRelaunch.StartTitle(title) ? 0 : exitCode;
+
+        return host.ReplicaEndReason is { } reason
+            ? Multiplayer.GameRelaunch.ReturnToTitleAfterPlay(host.GameOptions, host.WorldOptions, 3, reason)
+            : exitCode;
     }
 
     /// <summary>
-    /// No GPU the game can draw on (docs/renderer-native.md "Which GPU"): every device and why it was skipped go to log.txt, and a run with the
-    /// splash (a player's) is told in a message box instead of a crash; exit code 1.
+    /// No GPU the game can draw on (docs/renderer-native.md "Which GPU"), or a Mac without MoltenVK: every device and why it was skipped, or how to
+    /// install MoltenVK, go to log.txt, and a run with the splash (a player's) is told in a message box instead of a crash; exit code 1.
     /// </summary>
-    static int ExplainNoGpu(GameHost host, Rendering.Gpu.Core.NoUsableGpuException e)
+    static int ExplainNoGpu(GameHost host, Rendering.Gpu.Core.VulkanException e)
     {
         Console.Error.WriteLine($"error     {e.Message}");
 
@@ -418,10 +474,47 @@ static class Program
         {
             splash.Dispose();
             GameConsole.ShowErrorBox(Loc.Tr("Meitou needs a graphics card with Vulkan 1.3 and found none it can use. Update your graphics card's "
-                + "driver; some older cards cannot run Meitou. log.txt lists each graphics device and why it was skipped."));
+                + "driver; some older cards cannot run Meitou. log.txt lists each graphics device and why it was skipped.")
+                + "\n\n" + Loc.Tr("On a laptop with two graphics chips, also update the driver of the one in the processor (AMD or Intel): an old one can keep "
+                    + "the game from finding either."));
         }
 
         return 1;
+    }
+
+    /// <summary>
+    /// Isolated Cornell Box GI and PBR test studio (<c>--graphics-studio</c>): an empty flat world with real objects, lamps, DDGI room probes,
+    /// hybrid GI and post-processing; runs the game and returns its exit code.
+    /// </summary>
+    static int RunGraphicsStudio(GameInstall install, GameOptions game, string[] rest, WorldOptions world, UserConfig config, SplashWindow? splash)
+    {
+        var dataPhase = new ModDataPhase(install, includeServerOnly: true, pluginsDirectory: game.EffectivePluginsDir());
+        var db = dataPhase.LoadData();
+        Rendering.Frame.PbrMaterialMode.Configure(install, db);
+        if (game.GraphicsStudio is "pbr" or "asset") Rendering.Frame.PbrMaterialMode.MarkObjectPbr();
+        game.NoPopulation = true;
+        (world.NoTextures, world.NoObjects, world.NoFoliage, world.NoWater, world.NoFogFeatures,
+            world.WaterReflection, world.DistantZones) = (false, false, true, true, true, 0, 0);
+        world.NoParticles = true;
+        world.Clouds ??= 0;
+        world.Weather ??= "Default";
+        if (!rest.Contains("--time")) world.Hour = 0;   // midnight with planetshine off so 100% of Cornell Box light comes from studio lamps + GI
+        world.Planetshine = false;
+        world.NightAir = false;
+        world.InteriorGi = true;
+        world.InteriorLamps = true;
+        world.Post.LampShadows = true;
+        world.Post.GiHybrid = true;
+        world.Post.Ssr = true;
+        bool stress = game.GraphicsStudio == "stress";
+        world.Distance ??= stress ? Scenarios.GraphicsStudio.StressCameraDistance : Scenarios.GraphicsStudio.CameraDistance;
+        world.Pitch ??= 1f;
+        world.Yaw ??= 0f;
+        using var flat = WorldFrame.LoadFlat(world, db);
+        float studioTargetY = stress ? Scenarios.GraphicsStudio.StressCameraTargetY : Scenarios.GraphicsStudio.CameraTargetY;
+        flat.Focus = new Vector3(0, flat.FlatHeight + Scenarios.GraphicsStudio.FloorLift + studioTargetY, 0);
+        flat.Objects = Rendering.Objects.WorldObjects.Stage(install, db, []);
+        return RunGame(new GameHost(install, flat, new AssetLocator(install), world, game, config, null) { Splash = splash, DataPhase = dataPhase });
     }
 
     /// <summary>
@@ -431,8 +524,9 @@ static class Program
     {
         // The animation sandbox: no world, a flat floor (docs/simulation.md "Sandbox"). The real game data is still loaded for the characters and
         // animations.
-        var dataPhase = new ModDataPhase(install);
+        var dataPhase = new ModDataPhase(install, includeServerOnly: true, pluginsDirectory: game.EffectivePluginsDir());
         var db = dataPhase.LoadData();
+        Rendering.Frame.PbrMaterialMode.Configure(install, db);
         (world.NoTextures, world.NoObjects, world.NoFoliage, world.NoWater, world.NoFogFeatures,
             world.WaterReflection, world.DistantZones) = (true, true, true, true, true, 0, 0);
         world.Post.Ssao = false;   // SSAO bands a perfectly flat floor; the Tab panel can turn it back on

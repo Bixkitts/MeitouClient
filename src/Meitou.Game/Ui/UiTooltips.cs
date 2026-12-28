@@ -87,6 +87,27 @@ public enum TooltipTone
 }
 
 /// <summary>
+/// The numbers a tooltip row compares with, taken from the stats the row was built from rather than from its printed text.
+/// </summary>
+public readonly record struct TooltipAmount(float A, float B, int Count, int Decimals, string Suffix, bool Money)
+{
+    /// <summary>
+    /// One amount.
+    /// </summary>
+    public static TooltipAmount One(float a, int decimals, string suffix = "", bool money = false) => new(a, 0, 1, decimals, suffix, money);
+
+    /// <summary>
+    /// The two ends of a range.
+    /// </summary>
+    public static TooltipAmount Pair(float a, float b, int decimals, string suffix = "") => new(a, b, 2, decimals, suffix, false);
+
+    /// <summary>
+    /// The smallest difference that still shows, half a unit of the last printed place.
+    /// </summary>
+    public float Epsilon => Decimals <= 0 ? 0.5f : 0.5f * MathF.Pow(10, -Decimals);
+}
+
+/// <summary>
 /// One tooltip row: a key (left) and an optional value (right), each with the tone of its leading <c>#rrggbb</c> tag. A paragraph (Paragraph true)
 /// is wrapped at the width the other rows give the tooltip: it does not widen it.
 /// </summary>
@@ -97,6 +118,11 @@ public readonly record struct TooltipLine(string Key, string Value = "", Tooltip
     /// The value and the suffix (the price mark-up after a price) as one text.
     /// </summary>
     public string Whole => Value + Suffix;
+
+    /// <summary>
+    /// The row's comparable numbers (<see cref="TooltipAmount"/>); null when the row is not a number row.
+    /// </summary>
+    public TooltipAmount? Amount { get; init; }
 
     /// <summary>
     /// The key's text colour as MyGUI's "r g b" in place of <see cref="KeyTone"/>'s; null keeps the tone's (a code mod's line style).
@@ -144,7 +170,13 @@ public readonly record struct TooltipRow(UiRect Area);
 /// <summary>
 /// A laid out tooltip: its panel, its rows' areas and the rows' inset from the panel's sides.
 /// </summary>
-public sealed record TooltipLayout(UiRect Panel, IReadOnlyList<TooltipRow> Rows, float Offset);
+public sealed record TooltipLayout(UiRect Panel, IReadOnlyList<TooltipRow> Rows, float Offset)
+{
+    /// <summary>
+    /// The header area reserved for an item icon above the first row; empty when no icon is shown.
+    /// </summary>
+    public UiRect IconArea { get; init; }
+}
 
 /// <summary>
 /// The tooltip runtime's data and layout (docs/game/ui-screens.md "Tooltips"). A widget carries the original's MyGUI user strings as control
@@ -283,7 +315,14 @@ public static class UiTooltips
     /// <paramref name="avoidRects"/> (HUD docks and panels).
     /// </summary>
     public static TooltipLayout Arrange(IReadOnlyList<TooltipLine> lines, TooltipKind kind, int screenWidth, int screenHeight, Vector2 pointer,
-        UiRect? anchor, Func<string, float, Vector2> measure, float interfaceScale, bool compact, IReadOnlyList<UiRect>? avoidRects)
+        UiRect? anchor, Func<string, float, Vector2> measure, float interfaceScale, bool compact, IReadOnlyList<UiRect>? avoidRects) =>
+        Arrange(lines, kind, screenWidth, screenHeight, pointer, anchor, measure, interfaceScale, compact, avoidRects, iconSize: default);
+
+    /// <summary>
+    /// Lays out a tooltip, optionally reserving header space above the rows for an icon of pixel size <paramref name="iconSize"/>.
+    /// </summary>
+    public static TooltipLayout Arrange(IReadOnlyList<TooltipLine> lines, TooltipKind kind, int screenWidth, int screenHeight, Vector2 pointer,
+        UiRect? anchor, Func<string, float, Vector2> measure, float interfaceScale, bool compact, IReadOnlyList<UiRect>? avoidRects, Vector2 iconSize)
     {
         float scale = screenHeight / 1080f * interfaceScale;
         var (widgetWidth, widgetHeight) = WidgetSize(kind, screenWidth, screenHeight, anchor);
@@ -292,6 +331,10 @@ public static class UiTooltips
         float gap = compact ? MathF.Round(2f * scale) : MathF.Round(0.01f * widgetHeight);
         float wrap = Math.Max(1, widgetWidth - 2 * offset);
         float widest = Widest(lines, measure, wrap, offset);
+
+        bool hasIcon = iconSize is { X: > 0f, Y: > 0f };
+        float maxIconHeight = MathF.Round(56f * scale);
+        if (hasIcon) widest = MathF.Max(widest, maxIconHeight + 2 * offset);
 
         float width = kind switch
         {
@@ -304,8 +347,10 @@ public static class UiTooltips
         // The text is drawn in the final inner width, which wraps it again: measure the rows once more at that width so the heights match the
         // drawing.
         float inner = Math.Max(1, width - 2 * offset);
+        float iconHeight = hasIcon ? MathF.Round(iconSize.Y * MathF.Min(inner / iconSize.X, maxIconHeight / iconSize.Y)) : 0f;
+        float headerHeight = iconHeight > 0f ? iconHeight + MathF.Round(6f * scale) : 0f;
         var rows = new List<TooltipRow>(lines.Count);
-        float y = margin;
+        float y = margin + headerHeight;
         for (int i = 0; i < lines.Count; i++)
         {
             float keyHeight = measure(lines[i].Key, inner).Y;
@@ -315,7 +360,7 @@ public static class UiTooltips
             y += height + gap;
         }
 
-        float bottom = lines.Count == 0 ? margin : y - gap;
+        float bottom = lines.Count == 0 ? margin + iconHeight : y - gap;
         float panelHeight = bottom + margin;
 
         // Fixed: the anchor keeps its height unless the rows (plus the anchor's part outside the box) need more (ToolTipFixed::vfunc_9).
@@ -329,7 +374,8 @@ public static class UiTooltips
         x = Math.Clamp(x, 0, Math.Max(0, screenWidth - width));
         top = Math.Clamp(top, 0, Math.Max(0, screenHeight - panelHeight));
         var placedRows = rows.Select(r => new TooltipRow(new(x + r.Area.X, top + r.Area.Y, r.Area.Width, r.Area.Height))).ToArray();
-        return new(new(x, top, width, panelHeight), placedRows, offset);
+        var iconArea = iconHeight > 0f ? new UiRect(x + offset, top + margin, inner, iconHeight) : default;
+        return new(new(x, top, width, panelHeight), placedRows, offset) { IconArea = iconArea };
     }
 
     /// <summary>
@@ -521,7 +567,7 @@ public static class UiTooltips
     /// <summary>
     /// Area of the intersection between <paramref name="a"/> and <paramref name="b"/> (0 when disjoint).
     /// </summary>
-    static float OverlapArea(UiRect a, UiRect b)
+    internal static float OverlapArea(UiRect a, UiRect b)
     {
         float x = MathF.Min(a.X + a.Width, b.X + b.Width) - MathF.Max(a.X, b.X);
         if (x <= 0) return 0;

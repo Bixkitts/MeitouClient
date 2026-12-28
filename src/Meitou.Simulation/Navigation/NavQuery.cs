@@ -30,6 +30,10 @@ public sealed record NavAgent
     /// </summary>
     public bool DoorsClosed { get; init; }
     /// <summary>
+    /// What the search knows beyond the map (a group's dead ends, spots to go round); null: nothing.
+    /// </summary>
+    internal RouteGuide? Guide { get; init; }
+    /// <summary>
     /// The default agent: a human's radius 4, water cost 7, no road preference, doors open.
     /// </summary>
     public static NavAgent Human { get; } = new();
@@ -41,6 +45,61 @@ public sealed record NavAgent
     /// the original's, so a Bonedog of radius 5.9 found no way in (#1367).
     /// </summary>
     public const float SqueezeRadius = SeedPruner.MinPortalWidth / 2;
+}
+
+/// <summary>
+/// A contiguous ascending run of <see cref="NavRef.Key"/> polygon keys covered by a failed search: <see cref="Start"/> through
+/// <c>Start + Length - 1</c> inclusive.
+/// </summary>
+internal readonly record struct NavKeyRange(long Start, int Length)
+{
+    /// <summary>
+    /// Whether <paramref name="key"/> lies inside any sorted non-overlapping range of <paramref name="ranges"/>.
+    /// </summary>
+    public static bool Contains(NavKeyRange[] ranges, long key)
+    {
+        int lo = 0;
+        int hi = ranges.Length - 1;
+        while (lo <= hi)
+        {
+            int mid = lo + ((hi - lo) >> 1);
+            ref readonly var range = ref ranges[mid];
+            if (key < range.Start) hi = mid - 1;
+            else if (key >= range.Start + range.Length) lo = mid + 1;
+            else return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Sorts <paramref name="keys"/> in place and coalesces contiguous runs into non-overlapping ranges using <paramref name="scratch"/>.
+    /// </summary>
+    public static NavKeyRange[] Coalesce(Span<long> keys, List<NavKeyRange> scratch)
+    {
+        if (keys.Length == 0) return [];
+
+        keys.Sort();
+        scratch.Clear();
+        long runStart = keys[0];
+        int runLength = 1;
+        for (int i = 1; i < keys.Length; i++)
+        {
+            long key = keys[i];
+            if (key == runStart + runLength && runLength < int.MaxValue)
+            {
+                runLength++;
+                continue;
+            }
+
+            scratch.Add(new NavKeyRange(runStart, runLength));
+            runStart = key;
+            runLength = 1;
+        }
+
+        scratch.Add(new NavKeyRange(runStart, runLength));
+        return [.. scratch];
+    }
 }
 
 /// <summary>
@@ -117,6 +176,17 @@ public sealed class NavQuery(NavWorld world, NavDoors? doors = null)
     public NavDoors? Doors { get; } = doors;
 
     /// <summary>
+    /// A failed exact search that can supply a partial path. The thread and query must still hold the very same failure, so an intervening
+    /// search, a different mesh snapshot or a different door table cannot reuse the tree. The thread keeps no reference to the query or world.
+    /// </summary>
+    sealed record FailedSearch(NavRef Start, Vector3 StartPoint, NavRef Goal, Vector3 GoalPoint, NavAgent Agent, string? StartDoor, int DoorsVersion);
+
+    /// <summary>
+    /// The last failure of this query. A concurrent caller replacing it only makes the other caller search again.
+    /// </summary>
+    volatile FailedSearch? _failed;
+
+    /// <summary>
     /// Whether the door a polygon belongs to has been closed at run time.
     /// </summary>
     internal bool IsDoorClosed(ZoneNavMesh mesh, int polygon) =>
@@ -150,7 +220,7 @@ public sealed class NavQuery(NavWorld world, NavDoors? doors = null)
     /// <summary>
     /// One polygon reached by a search: its cost so far and estimate, and the key of the node it was reached from (-1 for the start).
     /// </summary>
-    sealed class Node
+    struct Node
     {
         /// <summary>
         /// The polygon this node stands for.
@@ -170,9 +240,17 @@ public sealed class NavQuery(NavWorld world, NavDoors? doors = null)
         /// </summary>
         public float Through;
         /// <summary>
-        /// The <see cref="NavRef.Key"/> of the node it was reached from; -1 for the start.
+        /// The node index of the parent node in the search tree (-1 for the start).
         /// </summary>
-        public long Parent = -1;
+        public int Parent;
+        /// <summary>
+        /// Intrusive linked-list link inside the bucket chain (-1 for end of chain).
+        /// </summary>
+        public int Next;
+        /// <summary>
+        /// Iteration of the first expansion, retained when a narrow exit reopens this polygon. Zero for a node still waiting in the open list.
+        /// </summary>
+        public int FirstVisit;
         /// <summary>
         /// Whether the node has been expanded.
         /// </summary>
@@ -189,50 +267,175 @@ public sealed class NavQuery(NavWorld world, NavDoors? doors = null)
     sealed class SearchScratch
     {
         /// <summary>
-        /// The nodes of the current search by <see cref="NavRef.Key"/>.
+        /// Log2 and size of each SOH node page (1024 structs ~ 48 KB, never LOH, never copied on growth).
         /// </summary>
-        public readonly Dictionary<long, Node> Nodes = [];
+        const int PageShift = 10, PageSize = 1 << PageShift, PageMask = PageSize - 1;
+
         /// <summary>
-        /// The open list, by <see cref="Node.F"/>.
+        /// Log2 and size of each SOH bucket page (16,384 ints = 64 KB, never LOH).
         /// </summary>
-        public readonly PriorityQueue<Node, float> Open = new();
+        const int BucketPageShift = 14, BucketPageSize = 1 << BucketPageShift, BucketPageMask = BucketPageSize - 1;
+
+        /// <summary>
+        /// SOH hash bucket pages storing 1-based node indices (0 means empty).
+        /// </summary>
+        readonly List<int[]> _bucketPages = [new int[BucketPageSize]];
+
+        /// <summary>
+        /// Bitmask across all allocated bucket pages (<c>(_bucketPages.Count * BucketPageSize) - 1</c>).
+        /// </summary>
+        int _bucketMask = BucketPageSize - 1;
+
+        /// <summary>
+        /// The open list of node indices, by <see cref="Node.F"/>.
+        /// </summary>
+        public readonly PriorityQueue<int, float> Open = new();
+        /// <summary>
+        /// Scratch buffer of closed polygon keys reused by <see cref="LastSearchReachedRanges"/> so failed searches avoid LOH allocations.
+        /// </summary>
+        public long[] ReachedKeys = [];
+        /// <summary>
+        /// Scratch list of coalesced polygon key ranges reused by <see cref="LastSearchReachedRanges"/>.
+        /// </summary>
+        public readonly List<NavKeyRange> ReachedRanges = [];
         /// <summary>
         /// Whether the last search explored all it could reach without finding its goal (not cut short by <see cref="MaxIterations"/>).
         /// </summary>
         public bool Exhaustive;
         /// <summary>
-        /// Every node made on this thread, handed out again from the start by each search (<see cref="Take"/>).
+        /// Whether the last search ran to <see cref="MaxIterations"/> without finding its goal (and without a proposal deadline).
         /// </summary>
-        readonly List<Node> _made = [];
+        public bool HitLimit;
         /// <summary>
-        /// How many of <see cref="_made"/> the current search has taken.
+        /// The exact failure whose search tree is still on this thread, if any.
+        /// </summary>
+        public FailedSearch? Failed;
+        /// <summary>
+        /// The last search's iteration count, including stale entries dequeued and the iteration limit check.
+        /// </summary>
+        public int Iterations;
+        /// <summary>
+        /// Chunked node storage pages kept across searches on this thread.
+        /// </summary>
+        readonly List<Node[]> _pages = [];
+        /// <summary>
+        /// How many nodes the current search has taken.
         /// </summary>
         int _used;
 
         /// <summary>
-        /// Empties the node table and the open list for a new search, keeping their capacity and the nodes made.
+        /// Number of nodes allocated in the current search.
+        /// </summary>
+        public int Count => _used;
+
+        /// <summary>
+        /// Reference to node <paramref name="index"/> inside its pinned page.
+        /// </summary>
+        public ref Node At(int index) => ref _pages[index >> PageShift][index & PageMask];
+
+        /// <summary>
+        /// Mixes a 64-bit <see cref="NavRef.Key"/> into an evenly distributed hash bucket index.
+        /// </summary>
+        static int HashKey(long key)
+        {
+            ulong x = (ulong)key;
+            x ^= x >> 33;
+            x *= 0xff51afd7ed558ccdUL;
+            x ^= x >> 33;
+            return (int)x;
+        }
+
+        /// <summary>
+        /// Looks up <paramref name="key"/> in the SOH-paged hash table.
+        /// </summary>
+        public bool TryGetNode(long key, out int index)
+        {
+            int bucket = HashKey(key) & _bucketMask;
+            int head = _bucketPages[bucket >> BucketPageShift][bucket & BucketPageMask];
+            for (int cur = head - 1; cur >= 0;)
+            {
+                ref readonly var node = ref At(cur);
+                if (node.Ref.Key == key)
+                {
+                    index = cur;
+                    return true;
+                }
+                cur = node.Next;
+            }
+            index = -1;
+            return false;
+        }
+
+        /// <summary>
+        /// Inserts <paramref name="index"/> (whose <see cref="Node.Ref"/> key is already populated) into the SOH-paged hash table.
+        /// </summary>
+        public void AddNode(long key, int index)
+        {
+            if (_used > _bucketMask + 1 && _bucketPages.Count < 4)
+            {
+                while (_bucketPages.Count < 4) _bucketPages.Add(new int[BucketPageSize]);
+                _bucketMask = (_bucketPages.Count << BucketPageShift) - 1;
+                for (int p = 0; p < _bucketPages.Count; p++) Array.Clear(_bucketPages[p]);
+                for (int i = 0; i < _used; i++)
+                {
+                    if (i == index) continue;
+                    ref var n = ref At(i);
+                    int b = HashKey(n.Ref.Key) & _bucketMask;
+                    ref int slot = ref _bucketPages[b >> BucketPageShift][b & BucketPageMask];
+                    n.Next = slot - 1;
+                    slot = i + 1;
+                }
+            }
+
+            int bucket = HashKey(key) & _bucketMask;
+            ref int head = ref _bucketPages[bucket >> BucketPageShift][bucket & BucketPageMask];
+            At(index).Next = head - 1;
+            head = index + 1;
+        }
+
+        /// <summary>
+        /// Empties the node table and the open list for a new search, keeping their capacity and node pages.
         /// </summary>
         public void Reset()
         {
-            // Kept whatever a search grew it to (MaxIterations bounds it: tens of MB a path thread). Dropping it after a long search made every
-            // search that ran to the limit (an unreachable goal) rebuild it on the large object heap, ~280 MB/s of garbage in a town (issue #124,
-            // docs/bench.md).
-            Nodes.Clear();
+            Failed = null;
+
+            if (_used <= 512)
+            {
+                for (int i = 0; i < _used; i++)
+                {
+                    int b = HashKey(At(i).Ref.Key) & _bucketMask;
+                    _bucketPages[b >> BucketPageShift][b & BucketPageMask] = 0;
+                }
+            }
+            else
+            {
+                for (int p = 0; p < _bucketPages.Count; p++) Array.Clear(_bucketPages[p]);
+            }
             Open.Clear();
             _used = 0;
         }
 
         /// <summary>
-        /// A node for polygon <paramref name="at"/> entered at <paramref name="position"/>, reused from an earlier search where one is free.
+        /// Allocates and initializes a node index for polygon <paramref name="at"/> entered at <paramref name="position"/>.
         /// </summary>
-        public Node Take(NavRef at, Vector3 position, float g, float f)
+        public int Take(NavRef at, Vector3 position, float g, float f)
         {
-            if (_used == _made.Count) _made.Add(new Node());
-            var node = _made[_used++];
-            (node.Ref, node.Position, node.G, node.F, node.Parent, node.Closed) = (at, position, g, f, -1, false);
-            node.Through = float.MaxValue;
-            node.Squeezed = false;
-            return node;
+            int index = _used++;
+            int page = index >> PageShift;
+            if (page == _pages.Count) _pages.Add(new Node[PageSize]);
+            ref var node = ref _pages[page][index & PageMask];
+            node = new Node
+            {
+                Ref = at,
+                Position = position,
+                G = g,
+                F = f,
+                Through = float.MaxValue,
+                Parent = -1,
+                Next = -1,
+            };
+            return index;
         }
     }
 
@@ -244,7 +447,7 @@ public sealed class NavQuery(NavWorld world, NavDoors? doors = null)
     /// <summary>
     /// The state one <see cref="FindCorridor"/> search shares with its steps.
     /// </summary>
-    struct CorridorSearch(SearchScratch scratch, NavAgent agent, Node first, Vector3 goalPoint, string? startDoor)
+    struct CorridorSearch(SearchScratch scratch, NavAgent agent, Vector3 goalPoint, string? startDoor)
     {
         /// <summary>
         /// The closed door whose polygon the search starts on (null: none): its other polygons stay open to this search, so a walker the door
@@ -261,11 +464,6 @@ public sealed class NavQuery(NavWorld world, NavDoors? doors = null)
         /// The walker searched for.
         /// </summary>
         public readonly NavAgent Agent = agent;
-
-        /// <summary>
-        /// The start polygon's node.
-        /// </summary>
-        public readonly Node First = first;
 
         /// <summary>
         /// The point searched toward.
@@ -292,18 +490,54 @@ public sealed class NavQuery(NavWorld world, NavDoors? doors = null)
     /// As <see cref="FindPath(Vector3, Vector3, NavAgent?)"/>, from the nearest start polygon <paramref name="skipStart"/> does not rule out;
     /// <paramref name="start"/> is the one taken (Zone −1 when none was found).
     /// </summary>
-    public PathResult FindPath(Vector3 from, Vector3 to, NavAgent agent, Func<NavRef, bool>? skipStart, out NavRef start)
+    public PathResult FindPath(Vector3 from, Vector3 to, NavAgent agent, Func<NavRef, bool>? skipStart, out NavRef start) =>
+        TryFindCorridor(from, to, agent, skipStart, out start, out var corridor) == true && corridor is not null
+            ? new PathResult(Pull(corridor, agent))
+            : PathResult.NotFound;
+
+    /// <summary>
+    /// Whether a navmesh corridor exists from <paramref name="from"/> to <paramref name="to"/> for <paramref name="agent"/>, without string-pulling:
+    /// true when reachable, false when <paramref name="from"/> is on the mesh and no corridor reaches <paramref name="to"/>, null when
+    /// <paramref name="from"/> has no start polygon on the loaded mesh.
+    /// </summary>
+    internal bool? TryCanReach(Vector3 from, Vector3 to, NavAgent agent, Func<NavRef, bool>? skipStart = null) =>
+        TryFindCorridor(from, to, agent, skipStart, out _, out _);
+
+    /// <summary>
+    /// Shared corridor lookup behind <see cref="FindPath(Vector3, Vector3, NavAgent, Func{NavRef, bool}?, out NavRef)"/> and
+    /// <see cref="TryCanReach"/>: returns null when no start polygon exists, false when no corridor reaches <paramref name="to"/>, and true with
+    /// <paramref name="corridor"/> populated when reachable.
+    /// </summary>
+    bool? TryFindCorridor(Vector3 from, Vector3 to, NavAgent agent, Func<NavRef, bool>? skipStart, out NavRef start, out Corridor? corridor)
     {
+        corridor = null;
         if (!TryFindStart(from, out start, out var startPoint, skipStart))
         {
             start = new NavRef(-1, -1);
-            return PathResult.NotFound;
+            return null;
         }
-        if (s_searchScratch is { } last) last.Exhaustive = false;
-        if (!World.TryFindGoalPolygon(to, out var goal, out var goalPoint)) return PathResult.NotFound;
-        var corridor = FindCorridor(start, startPoint, goal, goalPoint, agent, false, StartDoorAt(start, from));
-        if (corridor is null) return PathResult.NotFound;
-        return new PathResult(Pull(corridor, agent));
+
+        if (s_searchScratch is { } last)
+        {
+            last.Exhaustive = false;
+            last.HitLimit = false;
+            last.Failed = null;
+        }
+
+        if (!World.TryFindGoalPolygon(to, out var goal, out var goalPoint)) return false;
+
+        int doorsVersion = Doors?.Version ?? 0;
+        string? startDoor = StartDoorAt(start, from);
+        corridor = FindCorridor(start, startPoint, goal, goalPoint, agent, false, startDoor);
+        if (corridor is null)
+        {
+            var scratch = s_searchScratch!;
+            var failure = new FailedSearch(start, startPoint, goal, goalPoint, agent, startDoor, doorsVersion);
+            scratch.Failed = failure;
+            _failed = failure;
+        }
+
+        return corridor is not null;
     }
 
     /// <summary>
@@ -315,14 +549,24 @@ public sealed class NavQuery(NavWorld world, NavDoors? doors = null)
         || World.TryFindPolygon(from, StrandedStartReach, out start, out startPoint, skip);
 
     /// <summary>
-    /// When the last search on this thread failed after reaching all it could, adds the polygons it reached to <paramref name="into"/>
-    /// (<see cref="NavRef.Key"/>): a search from any of them fails too.
+    /// Whether a search from <paramref name="from"/> has ground to start on (<see cref="TryFindStart"/>).
+    /// </summary>
+    internal bool HasStart(Vector3 from) => TryFindStart(from, out _, out _);
+
+    /// <summary>
+    /// When the last search on this thread failed after exploring all it could reach or hitting <see cref="MaxIterations"/>, adds the polygons it
+    /// closed to <paramref name="into"/> (<see cref="NavRef.Key"/>): neighbouring off-mesh retry starts in the same component would fail the same way.
     /// </summary>
     public static void AddReachedByFailed(HashSet<long> into)
     {
-        if (s_searchScratch is { Exhaustive: true } s)
-            foreach (var (key, node) in s.Nodes)
-                if (node.Closed) into.Add(key);
+        if (s_searchScratch is { } s && (s.Exhaustive || s.HitLimit))
+        {
+            for (int i = 0; i < s.Count; i++)
+            {
+                ref readonly var node = ref s.At(i);
+                if (node.Closed) into.Add(node.Ref.Key);
+            }
+        }
     }
 
     /// <summary>
@@ -333,12 +577,57 @@ public sealed class NavQuery(NavWorld world, NavDoors? doors = null)
     {
         if (s_searchScratch is not { } s) return [];
 
-        var keys = new List<long>(s.Nodes.Count);
-        foreach (var (key, node) in s.Nodes)
-            if (node.Closed) keys.Add(key);
+        int count = 0;
+        for (int i = 0; i < s.Count; i++)
+        {
+            if (s.At(i).Closed) count++;
+        }
 
-        keys.Sort();
-        return [.. keys];
+        if (count == 0) return [];
+
+        var keys = new long[count];
+        int index = 0;
+        for (int i = 0; i < s.Count; i++)
+        {
+            ref readonly var node = ref s.At(i);
+            if (node.Closed) keys[index++] = node.Ref.Key;
+        }
+
+        Array.Sort(keys);
+        return keys;
+    }
+
+    /// <summary>
+    /// Whether the last search on this thread explored all it could reach without finding its goal, so what it did not reach is proven out of reach.
+    /// </summary>
+    internal static bool LastSearchExhaustive => s_searchScratch is { Exhaustive: true };
+
+    /// <summary>
+    /// The keys (<see cref="NavRef.Key"/>) of the polygons the last search on this thread closed, coalesced into sorted contiguous ranges so the
+    /// remembered ground of a failed search does not allocate LOH arrays.
+    /// </summary>
+    internal static NavKeyRange[] LastSearchReachedRanges()
+    {
+        if (s_searchScratch is not { } s) return [];
+
+        int count = 0;
+        for (int i = 0; i < s.Count; i++)
+            if (s.At(i).Closed) count++;
+
+        if (count == 0) return [];
+
+        if (s.ReachedKeys.Length < count)
+            s.ReachedKeys = new long[Math.Max(count, s.ReachedKeys.Length * 2)];
+
+        var keys = s.ReachedKeys;
+        int index = 0;
+        for (int i = 0; i < s.Count; i++)
+        {
+            ref readonly var node = ref s.At(i);
+            if (node.Closed) keys[index++] = node.Ref.Key;
+        }
+
+        return NavKeyRange.Coalesce(keys.AsSpan(0, count), s.ReachedRanges);
     }
 
     /// <summary>
@@ -350,11 +639,12 @@ public sealed class NavQuery(NavWorld world, NavDoors? doors = null)
         if (s_searchScratch is not { } s) return;
 
         int last = -1;
-        foreach (var node in s.Nodes.Values)
+        for (int i = 0; i < s.Count; i++)
         {
-            if (node.Ref.Zone == last) continue;
+            int zone = s.At(i).Ref.Zone;
+            if (zone == last) continue;
 
-            last = node.Ref.Zone;
+            last = zone;
             into.Add(last);
         }
     }
@@ -366,10 +656,26 @@ public sealed class NavQuery(NavWorld world, NavDoors? doors = null)
     public PathResult FindPathToward(Vector3 from, Vector3 to, NavAgent? agent = null)
     {
         agent ??= NavAgent.Human;
-        if (!TryFindStart(from, out var start, out var startPoint)) return PathResult.NotFound;
+        if (!TryFindStart(from, out var start, out var startPoint))
+        {
+            // No search ran: the last one's ground says nothing about this walker (LastSearchExhaustive).
+            if (s_searchScratch is { } last) last.Exhaustive = false;
+            return PathResult.NotFound;
+        }
+
         if (!World.TryFindGoalPolygon(to, out var goal, out var goalPoint))
             (goal, goalPoint) = (new NavRef(-1, -1), to);
-        var corridor = FindCorridor(start, startPoint, goal, goalPoint, agent, true, StartDoorAt(start, from));
+
+        string? startDoor = StartDoorAt(start, from);
+        Corridor? corridor;
+        if (s_searchScratch is { Failed: { } failed } scratch && ReferenceEquals(failed, _failed)
+            && failed.Start == start && failed.StartPoint == startPoint && failed.Goal == goal && failed.GoalPoint == goalPoint
+            && ReferenceEquals(failed.Agent, agent) && failed.StartDoor == startDoor && failed.DoorsVersion == (Doors?.Version ?? 0))
+        {
+            corridor = PartialCorridor(scratch, startPoint, goalPoint);
+        }
+        else corridor = FindCorridor(start, startPoint, goal, goalPoint, agent, true, startDoor);
+
         return corridor is null ? PathResult.NotFound : new PathResult(Pull(corridor, agent));
     }
 
@@ -424,79 +730,132 @@ public sealed class NavQuery(NavWorld world, NavDoors? doors = null)
     /// </summary>
     Corridor? FindCorridor(NavRef start, Vector3 startPoint, NavRef goal, Vector3 goalPoint, NavAgent agent, bool partial, string? startDoor, long deadline = 0)
     {
+        int last = RunSearch(start, startPoint, goal, goalPoint, agent, startDoor, deadline, null, out var scratch);
+        if (last < 0) return partial ? PartialCorridor(scratch, startPoint, goalPoint) : null;
+
+        return TraceCorridor(scratch, startPoint, goalPoint, last);
+    }
+
+    /// <summary>
+    /// A gate connection needs the ordinary search result and its explored zones, without tracing a corridor.
+    /// </summary>
+    internal bool GateConnected(NavRef start, Vector3 startPoint, NavRef goal, Vector3 goalPoint, NavAgent agent, GateSearchCache cache) =>
+        RunSearch(start, startPoint, goal, goalPoint, agent, null, 0, cache, out _) >= 0;
+
+    /// <summary>
+    /// Searches to the goal or the iteration limit. Only gate labelling reuses portals across searches on one snapshot with a fixed agent.
+    /// </summary>
+    int RunSearch(NavRef start, Vector3 startPoint, NavRef goal, Vector3 goalPoint, NavAgent agent, string? startDoor, long deadline,
+        GateSearchCache? cache, out SearchScratch scratch)
+    {
         // The search's table, queue and nodes are the thread's, kept between searches: a fresh set per search was a tenth of the game's garbage
         // (docs/bench.md "Play benchmark").
-        var scratch = s_searchScratch ??= new SearchScratch();
+        scratch = s_searchScratch ??= new SearchScratch();
         scratch.Reset();
-        var nodes = scratch.Nodes;
+        cache?.Begin();
+
         var open = scratch.Open;
-        var first = scratch.Take(start, startPoint, 0, Vector3.Distance(startPoint, goalPoint));
-        nodes[start.Key] = first;
-        open.Enqueue(first, first.F);
-        var search = new CorridorSearch(scratch, agent, first, goalPoint, startDoor);
-        var (last, nearest, iterations) = Search(ref search, goal, partial, deadline);
+        int first = scratch.Take(start, startPoint, 0, Vector3.Distance(startPoint, goalPoint));
+        if (cache is null) scratch.AddNode(start.Key, first);
+        else cache.AddNode(start, first);
+
+        open.Enqueue(first, scratch.At(first).F);
+        var search = new CorridorSearch(scratch, agent, goalPoint, startDoor);
+        var (last, iterations) = Search(ref search, goal, deadline, cache);
 
         Interlocked.Increment(ref s_searches);
         Interlocked.Add(ref s_expanded, iterations);
         if (iterations > MaxIterations) Interlocked.Increment(ref s_exhausted);
-        scratch.Exhaustive = deadline == 0 && last is null && iterations <= MaxIterations;
+        scratch.Iterations = iterations;
+        scratch.Exhaustive = deadline == 0 && last < 0 && iterations <= MaxIterations;
+        scratch.HitLimit = deadline == 0 && last < 0 && iterations > MaxIterations;
 
-        // The start polygon itself can be the nearest: a large one runs up to the wall between the walker and the goal, so it walks across it unless
-        // it stands there already.
-        if (last is null && partial && NavWorld.ClosestPoint(World.Mesh(nearest.Ref.Zone), nearest.Ref.Polygon, goalPoint) is var near
-            && (nearest != first || Vector3.Distance(near, startPoint) > PartialStandStill))
-        {
-            last = nearest;
-            goalPoint = near;
-        }
-        if (last is null) return null;
-
-        var path = new List<NavRef>();
-        for (var n = last; ; n = nodes[n.Parent])
-        {
-            path.Add(n.Ref);
-            if (n.Parent < 0) break;
-        }
-        path.Reverse();
-        return new Corridor(path, startPoint, goalPoint, iterations);
+        return last;
     }
 
     /// <summary>
-    /// The A* loop of <see cref="FindCorridor"/>: the goal's node when reached, the searched node nearest the goal point (<paramref name="partial"/>
-    /// only) and the iterations used.
+    /// Picks the expanded polygon nearest the goal after a failed search. Expansion order breaks equal-distance ties, including when
+    /// <see cref="SqueezeOut"/> reopened a polygon. An iteration-limited search can leave closer polygons queued but never expanded.
     /// </summary>
-    (Node? Last, Node Nearest, int Iterations) Search(ref CorridorSearch search, NavRef goal, bool partial, long deadline)
+    Corridor? PartialCorridor(SearchScratch scratch, Vector3 startPoint, Vector3 goalPoint)
     {
-        var open = search.Scratch.Open;
-        var first = search.First;
-        var goalPoint = search.GoalPoint;
+        int nearest = 0;
+        int visit = 0;
+        float distance = float.MaxValue;
+        for (int i = 0; i < scratch.Count; i++)
+        {
+            SafePoint.Every(i);
+            ref readonly var node = ref scratch.At(i);
+            if (node.FirstVisit == 0) continue;
+
+            // Nearest in 3D, not on the X/Z plane: for a goal on a wall top the ground beside the wall is nearer on the plane than the walkway it
+            // lies on.
+            var point = NavWorld.ClosestPoint(World.Mesh(node.Ref.Zone), node.Ref.Polygon, goalPoint);
+            float d = Vector3.Distance(point, goalPoint);
+            if (d < distance || d == distance && node.FirstVisit < visit)
+                (nearest, visit, distance) = (i, node.FirstVisit, d);
+        }
+
+        // The start polygon itself can be the nearest: a large one runs up to the wall between the walker and the goal, so it walks across it unless
+        // it stands there already.
+        var face = scratch.At(nearest).Ref;
+        var near = NavWorld.ClosestPoint(World.Mesh(face.Zone), face.Polygon, goalPoint);
+        if (nearest == 0 && !(Vector3.Distance(near, startPoint) > PartialStandStill)) return null;
+
+        return TraceCorridor(scratch, startPoint, near, nearest);
+    }
+
+    /// <summary>
+    /// Follows the search tree from the final polygon back to its start.
+    /// </summary>
+    static Corridor TraceCorridor(SearchScratch scratch, Vector3 startPoint, Vector3 goalPoint, int last)
+    {
+        var path = new List<NavRef>();
+        for (int idx = last; idx >= 0;)
+        {
+            ref readonly var n = ref scratch.At(idx);
+            path.Add(n.Ref);
+            idx = n.Parent;
+        }
+
+        path.Reverse();
+        return new Corridor(path, startPoint, goalPoint, scratch.Iterations);
+    }
+
+    /// <summary>
+    /// The A* loop of <see cref="FindCorridor"/>: the goal's node index when reached (-1: none) and the iterations used.
+    /// </summary>
+    (int Last, int Iterations) Search(ref CorridorSearch search, NavRef goal, long deadline, GateSearchCache? cache)
+    {
+        var scratch = search.Scratch;
+        var open = scratch.Open;
         int iterations = 0;
-        Node? last = null, nearest = first;
-        float nearestDistance = float.MaxValue;
+        int last = -1;
         while (open.Count > 0 && iterations++ < MaxIterations)
         {
             if (deadline != 0 && (iterations & 63) == 0 && Stopwatch.GetTimestamp() >= deadline) break;
 
             SafePoint.Every(iterations);
-            var node = open.Dequeue();
+            int nodeIdx = open.Dequeue();
+            ref var node = ref scratch.At(nodeIdx);
             if (node.Closed) continue;
             node.Closed = true;
+            if (node.FirstVisit == 0) node.FirstVisit = iterations;
+
             if (node.Ref == goal)
             {
-                last = node;
+                last = nodeIdx;
                 break;
             }
 
             var mesh = World.Mesh(node.Ref.Zone);
-            int p = node.Ref.Polygon;
-            // Nearest in 3D, not on the X/Z plane: for a goal on a wall top the ground beside the wall is nearer on the plane than the walkway it
-            // lies on.
-            if (partial && Vector3.Distance(NavWorld.ClosestPoint(mesh, p, goalPoint), goalPoint) is var d && d < nearestDistance)
-                (nearest, nearestDistance) = (node, d);
-            Expand(ref search, node, mesh, p);
+            if (cache is null) Expand(ref search, nodeIdx, mesh, node.Ref.Polygon);
+            else ExpandGate(ref search, nodeIdx, mesh, cache);
+
             if (open.Count == 0) SqueezeOut(ref search);
         }
-        return (last, nearest, iterations);
+
+        return (last, iterations);
     }
 
     /// <summary>
@@ -507,48 +866,73 @@ public sealed class NavQuery(NavWorld world, NavDoors? doors = null)
     /// </summary>
     static void SqueezeOut(ref CorridorSearch search)
     {
-        var nodes = search.Scratch.Nodes;
-        if (nodes.Count > SqueezeCluster || nodes.Count == search.Squeezed) return;
+        var scratch = search.Scratch;
+        if (scratch.Count > SqueezeCluster || scratch.Count == search.Squeezed) return;
 
-        search.Squeezed = nodes.Count;
-        foreach (var node in nodes.Values)
+        search.Squeezed = scratch.Count;
+        for (int i = 0; i < scratch.Count; i++)
         {
+            ref var node = ref scratch.At(i);
             if (node.Squeezed) continue;
 
             node.Squeezed = true;
             node.Closed = false;
-            search.Scratch.Open.Enqueue(node, node.F);
+            scratch.Open.Enqueue(i, node.F);
         }
     }
 
     /// <summary>
     /// Relaxes every way out of polygon <paramref name="p"/>: its neighbours, its tile links and the world's links.
     /// </summary>
-    void Expand(ref CorridorSearch search, Node node, ZoneNavMesh mesh, int p)
+    void Expand(ref CorridorSearch search, int nodeIdx, ZoneNavMesh mesh, int p)
     {
+        var nodeRef = search.Scratch.At(nodeIdx).Ref;
         float factor = Factor(mesh.Areas[p], search.Agent);
-        var poly = mesh.Polygons[p];
-        for (int e = 0; e < poly.Length; e++)
+        var edges = mesh.EdgesOf(p);
+        while (edges.Next(out int edge, out int to))
         {
-            int q = mesh.Neighbours[p][e];
-            if (q >= 0) Relax(ref search, node, mesh, e, new NavRef(node.Ref.Zone, q), factor);
+            Relax(ref search, nodeIdx, mesh, edge, new NavRef(nodeRef.Zone, to), factor);
         }
-        var tl = mesh.LinksOf(p);
-        for (int i = 0; i < tl.Length; i += 2)
-            Relax(ref search, node, mesh, tl[i], new NavRef(node.Ref.Zone, tl[i + 1]), factor);
-        foreach (var link in World.LinksOf(node.Ref))
-            Relax(ref search, node, mesh, link.Edge, link.To, factor);
+
+        foreach (var link in World.LinksOf(nodeRef))
+            Relax(ref search, nodeIdx, mesh, link.Edge, link.To, factor);
     }
 
     /// <summary>
-    /// One A* edge: the way from <paramref name="from"/> through its edge <paramref name="edge"/> into <paramref name="to"/>, when open and wide
+    /// Walks the same exits as <see cref="Expand"/> in the same order with the gate filter and portal clearances already applied.
+    /// A squeezed polygon may use narrow portals just as in <see cref="Relax"/>.
+    /// </summary>
+    static void ExpandGate(ref CorridorSearch search, int nodeIdx, ZoneNavMesh mesh, GateSearchCache cache)
+    {
+        var scratch = search.Scratch;
+        ref readonly var from = ref scratch.At(nodeIdx);
+        float factor = Factor(mesh.Areas[from.Ref.Polygon], search.Agent);
+        foreach (ref readonly var exit in cache.Exits(from.Ref, mesh))
+        {
+            if (exit.Narrow && !from.Squeezed) continue;
+
+            int existing = cache.NodeAt(exit.To);
+            if (existing >= 0 && scratch.At(existing).Closed) continue;
+
+            RelaxPortal(ref search, nodeIdx, exit.To, factor, existing, exit.Area, exit.Left, exit.Right, cache);
+        }
+    }
+
+    /// <summary>
+    /// One A* edge: the way from <paramref name="fromIdx"/> through its edge <paramref name="edge"/> into <paramref name="to"/>, when open and wide
     /// enough, improves <paramref name="to"/>'s node.
     /// </summary>
-    void Relax(ref CorridorSearch search, Node from, ZoneNavMesh mesh, int edge, NavRef to, float factor)
+    void Relax(ref CorridorSearch search, int fromIdx, ZoneNavMesh mesh, int edge, NavRef to, float factor)
     {
-        var nodes = search.Scratch.Nodes;
-        if (nodes.TryGetValue(to.Key, out var node) && node.Closed) return;
+        var scratch = search.Scratch;
+        int nodeIdx = -1;
+        if (scratch.TryGetNode(to.Key, out int existing))
+        {
+            if (scratch.At(existing).Closed) return;
+            nodeIdx = existing;
+        }
 
+        ref readonly var from = ref scratch.At(fromIdx);
         var agent = search.Agent;
         var target = from.Ref.Zone == to.Zone ? mesh : World.Mesh(to.Zone);
         if (!target.Kept[to.Polygon]) return;
@@ -558,48 +942,63 @@ public sealed class NavQuery(NavWorld world, NavDoors? doors = null)
         if (area == NavArea.Door && IsDoorClosed(target, to.Polygon) && !OfStartDoor(in search, target, to.Polygon)) return;
 
         if (!Portal(from.Ref, edge, to, out var left, out var right, out bool leftWall, out bool rightWall)) return;
+        if (agent.Guide is { } guide && !guide.Allows(this, to, left, right)) return;
 
         // Only an end on a wall takes the radius off the portal (as Pull insets it); a tile-border, seam or area-change end has walkable ground
         // beyond.
         if (!Clears(from.Ref, to, left, right, leftWall, rightWall, agent.Radius) && !from.Squeezed) return;
 
+        RelaxPortal(ref search, fromIdx, to, factor, nodeIdx, area, left, right, null);
+    }
+
+    /// <summary>
+    /// Updates the search tree and queue across a usable portal. Gate and movement searches share all cost and tie decisions.
+    /// </summary>
+    static void RelaxPortal(ref CorridorSearch search, int fromIdx, NavRef to, float factor, int nodeIdx, byte area,
+        Vector3 left, Vector3 right, GateSearchCache? cache)
+    {
+        var scratch = search.Scratch;
+        ref readonly var from = ref scratch.At(fromIdx);
         var mid = BestCrossing(from.Position, left, right, search.GoalPoint);
         float g = CrossingCost(from.G, from.Position, mid, factor, area);
 
-        if (node is null)
+        if (nodeIdx < 0)
         {
-            node = search.Scratch.Take(to, mid, float.MaxValue, 0);
-            nodes[to.Key] = node;
+            nodeIdx = scratch.Take(to, mid, float.MaxValue, 0);
+            if (cache is null) scratch.AddNode(to.Key, nodeIdx);
+            else cache.AddNode(to, nodeIdx);
         }
+
+        ref var node = ref scratch.At(nodeIdx);
 
         // A polygon keeps one entry point. Of two, the cheaper so far is not the better one when it lies farther from the goal across a large
         // polygon of costly ground: the way on is counted at the polygon's own factor (docs/game/pathfinding.md, "Search cost").
         float toGoal = Vector3.Distance(mid, search.GoalPoint);
-        float through = g + toGoal * Factor(area, agent);
+        float through = g + toGoal * Factor(area, search.Agent);
         if (through >= node.Through) return;
 
         // A dead end's polygons are open again while nodes reached through them stand (SqueezeOut): entered from one of those, the two would be
         // each other's parent and the corridor's walk back to the start would never end.
-        if (node.Squeezed && Descends(nodes, from, node)) return;
+        if (node.Squeezed && Descends(scratch, fromIdx, nodeIdx)) return;
 
         node.Through = through;
         node.G = g;
         node.Position = mid;
-        node.Parent = from.Ref.Key;
+        node.Parent = fromIdx;
         node.F = g + toGoal * search.MinFactor;
-        search.Scratch.Open.Enqueue(node, node.F);
+        scratch.Open.Enqueue(nodeIdx, node.F);
     }
 
     /// <summary>
-    /// Whether <paramref name="node"/> is <paramref name="ancestor"/> or was reached through it.
+    /// Whether <paramref name="nodeIdx"/> is <paramref name="ancestorIdx"/> or was reached through it.
     /// </summary>
-    static bool Descends(Dictionary<long, Node> nodes, Node node, Node ancestor)
+    static bool Descends(SearchScratch scratch, int nodeIdx, int ancestorIdx)
     {
-        for (var n = node; ; n = nodes[n.Parent])
+        for (int idx = nodeIdx; idx >= 0; idx = scratch.At(idx).Parent)
         {
-            if (n == ancestor) return true;
-            if (n.Parent < 0) return false;
+            if (idx == ancestorIdx) return true;
         }
+        return false;
     }
 
     /// <summary>
@@ -638,11 +1037,19 @@ public sealed class NavQuery(NavWorld world, NavDoors? doors = null)
     /// Whether an agent of <paramref name="radius"/> passes from <paramref name="from"/> through its edge <paramref name="edge"/> into
     /// <paramref name="to"/>: the search's clearance rule (a portal end on a wall takes the radius off it).
     /// </summary>
-    internal bool Fits(NavRef from, int edge, NavRef to, float radius)
-    {
-        if (!Portal(from, edge, to, out var left, out var right, out bool leftWall, out bool rightWall)) return false;
+    internal bool Fits(NavRef from, int edge, NavRef to, float radius) =>
+        TryPortal(from, edge, to, radius, out _, out _, out bool narrow) && !narrow;
 
-        return Clears(from, to, left, right, leftWall, rightWall, radius);
+    /// <summary>
+    /// Resolves the crossing and the result of its clearance check together, including narrow exits for a squeezed start.
+    /// </summary>
+    internal bool TryPortal(NavRef from, int edge, NavRef to, float radius, out Vector3 left, out Vector3 right, out bool narrow)
+    {
+        narrow = false;
+        if (!Portal(from, edge, to, out left, out right, out bool leftWall, out bool rightWall)) return false;
+
+        narrow = !Clears(from, to, left, right, leftWall, rightWall, radius);
+        return true;
     }
 
     /// <summary>

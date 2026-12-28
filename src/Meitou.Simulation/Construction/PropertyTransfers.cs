@@ -15,7 +15,7 @@ namespace Meitou.Simulation.Construction;
 public sealed record PropertyListing(string Building, PropertyRef Property, string Name, PropertyPreview Preview);
 
 /// <summary>
-/// Giving a property to another human faction (<see cref="PropertyCommand"/>; docs/simulation.md "Property transfer", <b>Engine</b>): a seat of the
+/// Giving a property to another human faction (<see cref="PropertyCommand"/>; docs/simulation.md "Property transfer", <b>Engine</b>): a leader of the
 /// owning faction offers it to another human faction played by a seat, a seat of that faction accepts or declines, a seat of the offering faction
 /// may withdraw it, and it lapses. Acceptance checks again that the offering faction owns the property and that what it includes is what was
 /// offered, then gives all of it in one step (<see cref="Give"/>) or nothing. Inputs phase, in any mode; a refusal is posted to the seat's faction.
@@ -108,7 +108,8 @@ static class PropertyTransfers
     static void Offer(World world, PopulationData data, PlayerSeat seat, PropertyOfferCommand command)
     {
         var from = seat.Faction;
-        if (PropertyScope.Of(world, command.Property, from.Index) is not { } scope || world.Players.Locks(command.Property))
+        if (!Leadership.Leads(seat) || world.Players.Locks(command.Property)
+            || PropertyScope.Of(world, command.Property, from.Index) is not { } scope)
         {
             world.Post(command, Loc.Tr("Your faction cannot give that away."));
             return;
@@ -120,7 +121,7 @@ static class PropertyTransfers
             return;
         }
 
-        long expires = world.Tick + (long)(PropertyOffers.LifeSeconds / world.Settings.TickSeconds);
+        long expires = world.Tick + (long)(PropertyOffers.LifeSeconds / world.TickSeconds);
         var offers = world.Players.Offers;
         offers.Add(new PropertyOffer(offers.NextId(), command.Property, scope.Name, from.Index, IdOf(data, from), to.Index, IdOf(data, to), seat.Id,
             expires, scope.Preview(world), scope.Fingerprint));
@@ -285,7 +286,13 @@ static class PropertyTransfers
         if (HouseCap.Refuses(world, offer.Property.Building, offer.To, command)) return;
 
         offers.Remove(offer.Id);
-        if (!SameFactions(world, data, offer) || Current(world, offer) is not { } scope)
+        if (!Authorized(world, data, offer))
+        {
+            Tell(world, offer, Loc.Tr("The offer is no longer open."));
+            return;
+        }
+
+        if (Current(world, offer) is not { } scope)
         {
             Tell(world, offer, Loc.Tr("The offer of {1} is void: the property changed.", offer.Name));
             return;
@@ -296,10 +303,11 @@ static class PropertyTransfers
     }
 
     /// <summary>
-    /// Whether the offer's two factions are still the human factions it named (by index and string id).
+    /// Whether the factions are still the ones named and the offering player still leads the giver.
     /// </summary>
-    static bool SameFactions(World world, PopulationData data, PropertyOffer offer) =>
+    static bool Authorized(World world, PopulationData data, PropertyOffer offer) =>
         world.Players.Of(offer.From) is { } from && IdOf(data, from) == offer.FromId
+        && world.Players.Seat(offer.Seat) is { } giver && giver.Faction == from && Leadership.Leads(giver)
         && world.Players.Of(offer.To) is { Exists: true } to && IdOf(data, to) == offer.ToId;
 
     /// <summary>
@@ -397,27 +405,117 @@ static class PropertyTransfers
     #region Giving
 
     /// <summary>
+    /// Transfers all outposts, town houses, standalone buildings and claimed rocks owned by <paramref name="from"/> to <paramref name="to"/> (used
+    /// when a solo player joins another clan). Locked properties (under active reclaim or lease) are skipped. Returns the number of properties
+    /// (outposts and houses) transferred.
+    /// </summary>
+    internal static int TransferAll(World world, int from, int to)
+    {
+        if (from == to || from < 0 || to < 0) return 0;
+
+        int transferred = 0;
+        foreach (var town in world.Buildings.Towns.ToList())
+        {
+            if (town.Twin || town.Owner != from) continue;
+            if (PropertyScope.Of(world, PropertyRef.Outpost(town.Number), from) is not { } scope) continue;
+
+            Give(world, scope, to);
+            transferred++;
+        }
+
+        foreach (string house in world.Fixtures.OwnedHouses(from))
+        {
+            if (world.Players.Locked(house)) continue;
+            if (PropertyScope.Of(world, PropertyRef.House(house), from) is not { } scope) continue;
+
+            Give(world, scope, to);
+            transferred++;
+        }
+
+        bool movedExtras = false;
+        var extraIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var site in world.Buildings.All)
+        {
+            if (site.Owner != from || world.Players.Locked(site.Id)) continue;
+
+            GiveSite(world, site, to);
+            extraIds.Add(site.Id);
+            movedExtras = true;
+        }
+
+        if (movedExtras)
+        {
+            CloseWindows(world, from, extraIds);
+            ForgetHomes(world, extraIds);
+            world.Buildings.Changed();
+        }
+
+        return transferred;
+    }
+
+    /// <summary>
     /// Gives everything <paramref name="scope"/> includes to <paramref name="to"/> in one step: the sites, their fixtures and the rocks change
-    /// owner, a house's own fixtures and item slots, an outpost keeps its number and drops its save instance; the giver's open windows on them close,
-    /// a home among them is looked for again, and the other offers of it are void.
+    /// owner, a house's own fixtures, item slots and any leftover sites standing in or on a house or plot (<see cref="GiveContents"/>), an outpost
+    /// keeps its number and drops its save instance; the giver's open windows on them close, a home among them is looked for again, and the other
+    /// offers of it are void.
     /// </summary>
     internal static void Give(World world, PropertyScope scope, int to)
     {
         var ids = scope.Ids.ToHashSet(StringComparer.Ordinal);
         CloseWindows(world, scope.Owner, ids);
+        bool claimed = world.Players.Of(scope.Owner) is { Dissolved: true };
 
         foreach (var site in scope.Sites)
         {
-            site.Owner = to;
-            world.Fixtures.GiveFixtures(site.Id, to);
+            if (claimed)
+            {
+                site.ExpiryUnixSeconds = 0;
+                site.ExpiryGameHours = 0;
+            }
+
+            GiveSite(world, site, to);
         }
 
         foreach (var rock in scope.Rocks) rock.Owner = to;
-        if (scope.Property.IsHouse) world.Fixtures.GiveHouse(world, scope.Property.Building, to);
+        if (scope.Property.IsHouse)
+        {
+            world.Players.Reclaims.ForgetDeed(scope.Property.Building);
+            world.Fixtures.GiveHouse(world, scope.Property.Building, to);
+        }
+        if (scope.Property.IsHouse || scope.Property.IsPlot) GiveContents(world, scope.Property.Building, to);
         scope.Town?.GiveTo(to);
 
         ForgetHomes(world, ids);
         world.Buildings.Changed();
+    }
+
+    /// <summary>
+    /// Gives every site standing in or on house or plot <paramref name="building"/> to <paramref name="buyer"/>, whoever owned it: a city or
+    /// player transferring a house includes what an earlier owner left in it (docs/simulation.md "Town house purchases", "Property transfer").
+    /// </summary>
+    internal static void GiveContents(World world, string building, int buyer)
+    {
+        var sites = PropertyScope.ContentsOf(world, building).Where(s => s.Owner != buyer).ToList();
+        if (sites.Count == 0) return;
+
+        var ids = sites.Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
+        foreach (int owner in sites.Select(s => s.Owner).Distinct()) CloseWindows(world, owner, ids);
+        foreach (var site in sites) GiveSite(world, site, buyer);
+
+        ForgetHomes(world, ids);
+        world.Buildings.Changed();
+    }
+
+    /// <summary>
+    /// The one way a site given away changes its owner; never set <see cref="BuildSite.Owner"/> alone there: its fixtures go along, and a deed or an
+    /// offer of it is void. The caller closes the giver's windows and has the homes looked for again.
+    /// </summary>
+    static void GiveSite(World world, BuildSite site, int to)
+    {
+        site.Owner = to;
+        world.Players.Reclaims.ForgetDeed(site.Id);
+        world.Players.Exchange.ForgetSite(site);
+        world.Fixtures.GiveFixtures(site.Id, to);
     }
 
     /// <summary>

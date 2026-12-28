@@ -14,7 +14,7 @@ agree across colour/depth/velocity passes. Transparent layers do not overwrite o
 
 Faithful uses the game's FXAA, exposure, haze and flat ambient where selected. Meitou switches
 independently select SSAO, TAA/upscalers, tone/colour/night grading, particle quality and GI.
-Do not clamp before HDR lighting/composite. Texture mip bias log2(render/display)-1 with any temporal method.
+Do not clamp before HDR lighting/composite. Texture mip bias log2(render/display)-1 with any temporal method, but not on the lighting cubes ([lighting](formats/lighting.md)).
 Motion uses previous camera/depth plus moving-object/grass paths; near/far depth reconstruction
 must use the corresponding projection. `sun-motion` adds clock-driven sky motion near the sun.
 Reset temporal histories after cuts, target resize or incompatible setting changes.
@@ -23,8 +23,9 @@ DLSS off for the run and falls back to TAA. **Observed** (#2630): NGX can refuse
 `slEvaluateFeature` returns ok, only logging "[sl.dlss] NGX evaluate feature failed", and the unwritten output showed a stale picture
 under the interface; that log error counts as a failed call. TAA zeroes NaN/Inf
 in its inputs and output: GLSL `max` need not drop NaN (AMD keeps it), and one in the history spreads.
-For FSR/DLSS the merged velocity kernel zeroes them in the scene colour in place and in the motion
-(Observed: the FSR fallback on an RX 9070 XT still flickered without it).
+For FSR/DLSS the merged velocity kernel zeroes them in the scene colour in place
+(**Observed**: the FSR fallback on an RX 9070 XT still flickered without it).
+Every motion writer (camera, meshes, characters, grass and clouds) uses `MotionCamera.Glsl` to zero vectors with no valid previous projection or outside the finite half-float range before storage.
 
 Game/viewer builds and publishes copy the Streamline/DLSS DLLs and FSR's `amd_fidelityfx_vk.dll` that
 are present in `MEITOU_DLSS_PATH` (else the older `MEITOU_STREAMLINE_PATH`) or the git-ignored root `dlss-runtime/`;
@@ -69,22 +70,95 @@ The Display page's "DLSS preset" (under Anti-aliasing/upscaling, shown only whil
 on Streamline, `FlagAutoExposure` on NGX, matching FSR's `EnableAutoExposure`). **Verified** (2026-12-10, RTX 4090, title screen, 2560×1440,
 DLSS 310 Preset K): passing Meitou's arithmetic-mean HDR exposure (`0.55 / adapted`, ~0.72 under a bright sky) under-exposed dark surfaces and
 made Preset K/J accumulate static 1-pixel white dots over 15–60 s (lower scales worsened it monotonically), while DLSS auto-exposure stayed clean
-over 60 s.
+over 60 s. **Observed** (RTX 4090, 1920×1080 DLAA, untextured smooth matte walls in `--graphics-studio cornell` / `dynamic`, both with GI on and `--faithful gi`): DLSS Preset K (and faintly Preset J) introduces an 8-pixel horizontal patch-boundary stripe pattern on low-contrast smooth gradients, while DLSS Presets L, M, E and F, TAA, FSR and native rendering show none.
+
+## FSR 4
+
+The FSR upscaler (`--upscaler fsr`) runs FSR 4 or FSR 3.1 by `UpscaleOptions.FsrVersion`: the Display page's "FSR version" (under
+Anti-aliasing/upscaling, shown only while that is FSR; Auto, FSR 4 or FSR 3.1, `UpscaleOptions.FsrVersions`; Auto by default; Vulkan only),
+applied at once. Which of FSR 4's networks runs is `UpscaleOptions.Fsr4Variant`: the Display page's "FSR 4 variant" (shown only while the
+version is not FSR 3.1; Auto, FP8 (RX 9000), INT8 (RX 7000), INT8 (RX 6000), Lite; `UpscaleOptions.Fsr4Variants`; Auto by default; Vulkan
+only), applied at once as the version is. Both are carried in each frame's `UpscaleInputs` as the DLSS preset is and read by
+`Upscalers/FsrSelector.cs`, which makes the upscaler again when either changes. Auto is FSR 4 on an AMD GPU whose device has the features of
+FSR 4's FP8 network or of every INT8 network enabled (`VulkanDevice.HasFsr4Fp8Features`, `HasFsr4Int8Features`), else FSR 3.1; other
+vendors' GPUs get FSR 3.1 under Auto. An FSR 4 that cannot be had or fails (neither network's features enabled, library missing, no `4.`
+provider listed for the device, the context not made, a failed dispatch) gives FSR 3.1 in the same frame, logged as
+`upscaler  FSR 4 is not available (<reason>); using FSR 3.1`; without the features the library is not loaded. The FSR 4 is freed at the next
+dispatch, as a failed dispatch may have left its commands in the frame. FSR 3.1 failing gives TAA, and FSR is not tried again until another
+FSR version or variant is chosen (the chain remembers a failure by the version and variant chosen then, `PostProcess.UnavailableKey`). FSR is
+Vulkan only: the Metal chain runs MetalFX and never reads the choice (Metal: nothing to implement).
+**Verified** (`FsrVersionTests`): the Auto rule, the pick of the newest `4.` provider, the version kept by an options copy.
+**Observed** (2026-12-18, RX 9070 XT, RADV Mesa 26.3.2, Linux): Auto ran FSR 4 on the FP8 network, FSR 3.1 ran when chosen, a render scale
+change made the context again, and without FSR 4's library FSR 4 fell back to FSR 3.1 and without either library to TAA.
+**Observed** (2026-12-18, the same GPU and driver, the win-x64 build under Wine 11.23 with AMD's SDK 2.4.0 DLLs): FSR 4 4.1.2 ran on the
+RX 9070 XT; on an RDNA 2 integrated Radeon the loader listed no FSR 4, and Auto, like FSR 4 chosen, fell back to FSR 3.1. Under FSR 4, thin
+alpha-tested leaves in front of a dark background shimmer in a still frame, under AMD's DLL as under the Linux library; native, TAA and
+FSR 3.1 do not.
+
+- **Library:** the Windows release includes AMD's; on Linux the player supplies it. FSR SDK 2.4.0's API (`ffxCreateContext`, `ffxDestroyContext`, `ffxDispatch`,
+  `ffxQuery`, `ffxConfigure`). Windows: AMD's signed `amd_fidelityfx_loader_vk.dll`, which loads `amd_fidelityfx_upscaler_vk.dll` from the
+  executable's folder when one is there, else from its own; Linux: a library with the same API named `libamd_fidelityfx_upscaler_vk.so` (the
+  Linux observations here used fsr4up-vk, which names its provider `4.1.2 (fsr4up-vk)`). Looked for as FSR 3.1's (`MEITOU_FFX_PATH`, then the
+  executable's folder; `FfxApi.Candidates`): a file value is the library its name says (FSR 4's by its name, any other FSR 3.1's) and the other
+  one is looked for beside it, then in the executable's folder, so neither is loaded as the other. **Observed** (2026-12-18, RX 9070 XT, RADV
+  Mesa 26.3.2 on Linux and Wine 11.23, by the libraries the process mapped): every lookup case loaded what the rule names; under Wine the
+  loader took the upscaler DLL from the executable's folder over the one beside it. **Verified** (import tables of the SDK 2.4.0 and 1.1.4
+  DLLs): AMD's FSR 3.1 DLL and both FSR 4 DLLs import the Visual C++ 2015-2022 runtime and the UCRT, as the bundled `glfw3.dll` does; FSR 4's
+  add only `VERSION.dll`, part of Windows.
+- **Create chain** (`Upscalers/FfxUpscaleContext.cs`): `ffxCreateContextDescUpscale` (`0x00010000`) → the Vulkan backend `0x01000003`
+  (a `VkDeviceContext`; SDK 1.1.4's `0x3` is deprecated) → `ffxCreateContextDescUpscaleVersion` (`0x0001000b`, `FFX_UPSCALER_VERSION` =
+  4.1.2, required by AMD's loader since SDK 2.1) → `ffxOverrideVersion` (`5`) with the id of the newest provider whose name starts with `4.`
+  that GET_VERSIONS (`4`, given the device) lists (4.1.2: `0xf5a5ca1e01001002`). AMD's loader lists 4.1.2, 3.1.6 and 2.3.4, 4.1.2 only on a
+  device that can run it (**Observed** under Wine, above). Flags (HDR, auto exposure), the dispatch descriptor (the same as SDK 1.1.4's) and the
+  input conventions are FSR 3.1's; **Verified** (`FfxApiLayoutTests`): every descriptor's size and field offsets against the SDK 2.4.0 and
+  1.1.4 headers. The name in the log and the overlay is GET_PROVIDER_VERSION's (`6`) with the render size.
+- **Device:** the networks' shaders need their features enabled on the device, not only supported (a pipeline otherwise fails and create
+  returns `3`). FP8 (RDNA 4): `VK_KHR_cooperative_matrix`, `VK_EXT_shader_float8` (`shaderFloat8`, `shaderFloat8CooperativeMatrix`),
+  `shaderInt8`, `shaderInt16`, `shaderFloat16`, `storageBuffer16BitAccess`, `vulkanMemoryModel`, variable pointers, format-less and extended
+  storage images, 32-wide compute subgroups; auto exposure adds compute shader derivatives (`computeDerivativeGroupLinear`). INT8 (the library
+  picks `FSR4-i8`, `FSR4-i8-2` or `FSR4L-i8`, so `HasFsr4Int8Features` asks for what each needs): `shaderIntegerDotProduct`, `shaderFloat16`,
+  format-less and extended storage images, 32-wide compute subgroups; `FSR4-i8` adds `shaderInt8`; `FSR4-i8` and `FSR4L-i8` need compute shader
+  derivatives for their prepass, `FSR4-i8-2` for auto exposure only. **Verified** (the SPIR-V capabilities of each network's shaders as
+  fsr4up-vk's build at commit `bef0104` reads them). Only on an AMD GPU with the FSR 4 library there at start (`FfxApi.Fsr4LibraryThere`; one added later runs after a restart) does `VulkanDevice` look for these, and it
+  turns them on only where one of FSR 4's networks can run (`EnablesFsr4Features`)
+  (`Gpu/Core/UpscalerFeatures.cs` for the three extensions); on any other its device gets exactly the extensions and features it would get
+  without FSR 4, and both flags are false. **Observed** (2026-12-18, Mesa 26.3.2's lavapipe, a software device that offers these features):
+  `vkCreateDevice` got the extensions and feature values of a master build, and FSR 4 chosen fell back without its library loaded.
+  **Observed** (2026-12-18, RADV Mesa 26.3.2, Linux): on an RDNA 2 integrated Radeon (no FP8) Auto ran FSR 4 on `FSR4-i8`; on the RX 9070 XT
+  each INT8 network ran when the library was made to pick it, and FP8 otherwise.
+- **Network:** FSR 4.1.2's four networks, all reported as `4.1.2` with one version id: FP8 (`FSR4`, RDNA 4), INT8 `FSR4-i8` (RDNA 3, Strix
+  Halo), INT8 `FSR4-i8-2` (RDNA 2, Navi 21-24) and INT8 `FSR4L-i8` (FSR 4 Lite: Steam Deck's Van Gogh, Strix Point). AMD's DLL picks one by
+  the GPU's family and revision from its Windows kernel driver, so under Wine it offers no INT8 network on Linux; fsr4up-vk reads the same
+  two numbers from the amdgpu driver and picks as AMD's DLL does, offering `FSR4-i8` where AMD's table gives none. The "FSR 4 variant"
+  forces fsr4up-vk's pick through `FSR4UP_INT8`, set before the library is loaded and read when it makes a context and lists its versions:
+  unset its own choice, `0` FP8 only, `i8`, `navi2`, `lite` that network even where FP8 runs; AMD's DLL ignores the variable. **Verified**
+  (fsr4up-vk's README and `choose_net` in its `src/fsr4up.cpp`, commit `bef0104`).
+- **Protected memory:** RADV lists device-local protected memory types after the plain ones on some APUs (Radeon 780M / PHOENIX: types 7-10),
+  and FFX keeps the last match when it picks a memory type, so FSR's device-local allocations landed in protected memory, which an ordinary
+  command buffer reads as garbage: the picture was full-screen noise. FFX resolves its device functions through the `VkDeviceContext`'s
+  `vkGetDeviceProcAddr`; `FfxApi.GuardedDeviceProcAddr` returns the loader's, with `vkAllocateMemory` wrapped so a protected type index
+  becomes a non-protected type of the same heap offering everything else it offered (`FfxApi.PlainTypeOf`); every other allocation passes
+  through. **Observed** (2026-12-21, Radeon 780M, RADV Mesa 26.3.2, Linux): FSR's 22 device-local allocations were remapped from protected
+  memory, and the scene screenshotted clean at FSR 3.1 and render scale 0.5, where without the remap the picture was full-screen noise.
+- **Lifetime:** `ffxDestroyContext` does not wait for the GPU: the context is destroyed after the device is idle, as FSR 3.1's. A context is
+  single-threaded; it is made again when the render or display size changes.
+- **Frame generation** is independently selectable and takes the post chain's own depth and motion (`PostProcess.PrepareFrameGen`).
 
 ## Frame generation
 
-The `FrameGeneration` setting (off by default) picks whose by `FrameGenerationVendor` (FSR 3 by default, or DLSS: "DLSS frame
-generation" below). It is followed while the game runs, without a restart (`GameLoop.FollowFrameGeneration`, `VulkanDisplay.ApplyFrameGeneration`):
+The `FrameGeneration` setting (off by default; the launcher's hardware detection turns DLSS on for an RTX 40 or later and FSR 4 on for an AMD GPU with FSR 4 ML frame generation, [launcher](launcher.md))
+selects a provider using `FrameGenerationVendor` (FSR 3, DLSS or FSR 4; saved values 0, 1, 2 respectively).
+It is followed while the game runs (`GameLoop.FollowDisplayMode`, `VulkanDisplay.ApplyDisplayMode`):
 both vendors are made ready at start-up where they can be (Streamline with DLSS-G, Reflex and PCL; AMD's library loaded and its queues
-reserved after Streamline's), and a change of the setting, between two frames, drops the generator and the swapchain
-(`VulkanPresenter.DropSwapchain`), makes or destroys AMD's layer, loads or unloads DLSS-G (`Streamline.SetFrameGenerationLoaded`, Reflex on
-with it), and the next frame makes the swapchain anew through the right one. A method that cannot be had leaves the plain swapchain. HDR output
-(read at start-up) keeps frame generation off. **Verified** (2026-11-17, RTX 4090, a window, console `framegen`): off, FSR 3 and DLSS in every
+reserved after Streamline's), and a change of frame generation or HDR output, between two frames, drops the generator and the swapchain
+(`VulkanPresenter.DropSwapchain`), updates HDR, makes or destroys AMD's layer, loads or unloads DLSS-G (`Streamline.SetFrameGenerationLoaded`, Reflex on
+with it), and the next frame makes the swapchain anew through the right one. An unavailable FSR 4 provider falls back to FSR 3; an unavailable
+FSR 3 or DLSS provider leaves the plain swapchain. **Verified** (2026-11-17, RTX 4090, a window, console `framegen`): off, FSR 3 and DLSS in every
 order, each active at once (x2 shown); the picture with FSR 3 or DLSS against off at the same-state floor; FSR 3 for 96 s with the game running:
 no memory growth, frame time stable. FSR 3 presents through AMD's frame-interpolation swapchain
 (`Upscalers/FfxSwapchain.cs`) and interpolates one frame between each two rendered ones (`Upscalers/FrameGeneration.cs`), on top
 of TAA, FSR or DLSS. Library: `amd_fidelityfx_vk.dll` (AMD's prebuilt, Windows/Proton) or `libamd_fidelityfx_vk.so` (Linux:
-`tools/scripts/build-ffx-linux.sh`, AMD's SDK 1.1.4 source plus `tools/patches/fidelityfx-sdk-1.1.4-linux.patch`; AMD's
+`tools/scripts/build-ffx-linux.sh`, AMD's SDK 1.1.4 source plus the Linux and external-frame-generation patches in `tools/patches/`; AMD's
 swapchain code needs Vulkan headers 1.3.237+, so the script uses Khronos' 1.3.296). Struct layouts and type ids follow the SDK
 1.1.4 headers (`ffx_api.h`, `ffx_api_vk.h`, `ffx_framegeneration.h`).
 
@@ -102,12 +176,13 @@ swapchain code needs Vulkan headers 1.3.237+, so the script uses Khronos' 1.3.29
   Slow frames while the window is in the background (10-60 fps) so kept the rate low after the return (**Observed**, #2762, Linux, RTX
   5060 Ti: about 15 fps after 10 s away, until frame generation was turned off and on). When the window gets the focus back, one frame goes
   out without it, which turns AMD's off and on (`GameLoop.PrepareTargets`).
-- **Generation rect:** left zero, which the SDK's provider turns into the whole display (**Verified**, SDK 1.1.4
+- **FSR 3 generation rect:** left zero, which the SDK's provider turns into the whole display (**Verified**, SDK 1.1.4
   `ffx_provider_framegeneration.cpp`).
 - **Layouts:** at the end of the present the replacement back buffer is left in shader-read layout, which AMD's UI composition
   samples (**Observed**: validation VUID-vkCmdDraw-None-09600 otherwise).
 - **Teardown:** the frame-generation context is destroyed before the swapchain context, also when a failed swapchain remake falls
-  back to the plain swapchain.
+  back to the plain swapchain. SDK 2.4 Vulkan then destroys the replacement swapchain via its returned destroy function; SDK 1.1.4
+  destroys it with the context.
 - **Queues:** AMD's swapchain takes four roles (game, present, image acquire, async compute), each on its own queue: it rejects any two on one
   (FFX 1.1.4 `FrameInterpolationSwapchainVK.cpp`), and async compute may be left empty, as it is used only for asynchronous work, which we never
   allow. The game is the graphics queue; the others come from the graphics family's further queues, then from a compute family without graphics
@@ -115,7 +190,7 @@ swapchain code needs Vulkan headers 1.3.237+, so the script uses Khronos' 1.3.29
   window. RADV has one graphics queue, and its compute family has several that can present (Mesa `radv_physical_device.c`, `wsi_common.c`: any
   family with graphics, compute or transfer). `MEITOU_GRAPHICS_QUEUES=<n>` caps the graphics family's queues. **Observed** (RTX 4070, Linux,
   gamescope, 2026-11-25): capped at 2, image acquire and async compute on compute family 2, frame generation active, no errors; capped at 1 it
-  stays off with a log line, as NVIDIA's compute family cannot present. Present on a compute queue (RADV) is untested.
+  stays off with a log line, as NVIDIA's compute family cannot present. **Observed** (2026-12-24, RX 9070 XT, RADV 26.3.2): game on family 0 queue 0; present, image acquire and async compute on family 1 queues 0, 1, 2; FSR 3 and FSR 4 both presented continuously.
   **Observed** (Iris Xe, Windows, 2026-10-30, before compute queues were taken): one graphics queue, frame generation stayed off.
 - **DLSS:** on Windows DLSS goes through Streamline whichever frame generation runs (NGX, `meitou_ngx.dll`, only where Streamline does not
   load). Under AMD's swapchain Streamline does not see the presents: it logs once "presentCommon() was not observed", and DLSS goes on
@@ -138,6 +213,38 @@ swapchain code needs Vulkan headers 1.3.237+, so the script uses Khronos' 1.3.29
   **Observed** (#1683's log, GTX 960 2 GB, 1080p, FSR at 0.59, FSR 3 frame generation): the guard in pressure from each load on; three
   sessions ended in `ErrorDeviceLost` and one in `ErrorOutOfHostMemory` from the layer's present, at 97-100% of the driver's budget,
   180-240 MB over the guard's ceiling.
+
+### FSR 4 frame generation
+
+- **Verified** against the SDK 2.4.0 headers and provider query: the ML provider is selected by the frame-generation create type and its
+  4.x version id independently of upscaling. `PrepareV2` includes the camera position and three axes, explicit reset and the same depth,
+  motion and timing as FSR 3. Its version descriptor is 4.0.2. The engine warms the selected ML context under the loading screen.
+  ML must configure before PrepareV2, then generate, as required by the [AMD ML integration guide](https://gpuopen.com/manuals/fsr_sdk/techniques/frame-interpolation-ml/).
+- **Verified** by the requirements in the pinned [fsr4fg-vk](https://github.com/auz466/fsr4fg-vk/tree/d61d9bb748bf7c9bcbe4cd8ddee15f11a9ba8ddc)
+  provider and the device feature chain: AMD RX 9000 class GPU, cooperative matrices and FP8 cooperative matrices, 64-bit shader image
+  atomics and shader integers, int8 and float16, Vulkan memory model, variable pointers, formatless storage image writes and 32-wide
+  compute subgroups. The ML feature flag is independent of the upscaler capability.
+- On Linux the player supplies `amd_fidelityfx_framegeneration_vk.so` (AMD ships none; the observations here used fsr4fg-vk). Its swapchain is
+  the release's `libamd_fidelityfx_vk.so`, built by `tools/scripts/build-ffx-linux.sh` (the external-FG patch adds a callback configuration on the swapchain context, so ML does not
+  allocate the FSR 3 context). The libraries are beside the executable; `MEITOU_FFX_PATH` overrides their locations.
+  **Observed** (2026-12-24, RX 9070 XT, RADV 26.3.2): the standalone harness generated five 1920×1080 frames from 1280×720 inputs,
+  returned success for each, and had zero provider objects after destroy. The provider's 65 RX 9070 XT regression cases (720p
+  through 5K, camera motion, resets, depth and motion modes, formats, and API variants) matched AMD's reference DLL under Proton
+  bit for bit; the suite's separate unsupported-iGPU case requires another GPU. In the game, a 45 s windowed Wanderer run, TAA at 0.67 scale,
+  Potato tier and 1920×1080, activated 4.0.2 and exited cleanly. A separate 180 s run switched Off → FSR 3 → FSR 4 in the
+  Display menu, used FSR 4.1.2 upscaling with 4.0.2 frame generation, toggled VSync, and recreated its window at 1920×1006.
+  The compositor's window capture showed the HUD composed over the world; the run exited cleanly. Removing the ML provider
+  selected FSR 3 and removing both generation runtimes left the plain swapchain working. HDR and headless runs kept
+  generation off; a windowed screenshot run with FSR 4 active saved its real frame and exited.
+- Windows releases include AMD's signed SDK 2.4.0 `amd_fidelityfx_loader_vk.dll` and `amd_fidelityfx_framegeneration_vk.dll`. The SDK 2.4
+  replacement swapchain can use driver-assisted pacing on RX 9000 and later with Adrenalin 26.10.1 or later
+  ([AMD swapchain manual](https://gpuopen.com/manuals/fsr_sdk/techniques/frame-interpolation-swap-chain/)).
+- Shift+F9 shows the presented rate as `FPS: <n>` while frame generation is enabled. AMD's replacement swapchain supplies the
+  cumulative presentation count (including generated frames) through `pOutGetLastPresentCountFFXAPI`; the play bench records its
+  per-frame delta in `presented_frames`. These are presentations to the window system; the display refresh rate limits scanout.
+- **Observed** (same RX 9070 XT, three 60-frame timed samples of the native harness with 0.67 render scale): median prepare +
+  generate GPU time was 0.889 ms at 1080p and 1.354 ms at 1440p. Windowed Hub spin and Hub-to-Bad-Teeth play benches
+  (seed 0, TAA 0.67, Potato graphics, no VSync) counted 1.99–2.00 presentations per rendered frame for FSR 4 at both resolutions.
 
 ### DLSS frame generation
 
@@ -166,8 +273,10 @@ NVIDIA's DLSS-G through Streamline 2.14.16 (Windows; `Upscalers/DlssFrameGenerat
 - **Loaded with the mode off** (**Observed**, play bench idle/orbit/pan, 2560x1440 window at render scale 1.0, GPU-bound, RTX 4070, 3 interleaved pairs,
   2026-11-08): mean frame 11.2 / 12.7 / 11.6 ms not loaded against 11.4 / 13.0 / 10.8 loaded with the mode off: +0.2-0.3 ms at most, within noise;
   the render thread's `driver-wait` +0.14 ms (Reflex). Under CPU-bound frames (1920x1080 at 0.67) run-to-run noise (±50%) hid any difference.
-- **Pointer:** with any frame generation the game's pointer is the window's cursor (its image cropped from its sheet at the drawn size, hot spot
-  on the mouse; `FrameGenerationSetup.SystemPointer`), not drawn in the interface: there it reaches the screen a held-back frame late and is interpolated.
+- **Pointer:** with any frame generation the game's pointer is the window's cursor (each pointer's image cropped from its sheet at the drawn size,
+  hot spot on the mouse, its GLFW cursor handle cached once; `FrameGenerationSetup.SystemPointer`), not drawn in the interface: there it reaches
+  the screen a held-back frame late and is interpolated. While a locked camera orbit holds the pointer stationary, it is drawn in place on the
+  interface layer and hover repicking pauses so no OS cursor updates run during rotation.
 - **Observed** (headless device, RTX 4070, Streamline 2.14.16, 2026-11-08): DLSS-G, Reflex and PCL report supported; together with DLSS they ask
   for 1 graphics and 2 compute queues, 1.3 `synchronization2`, and device extensions including `VK_NV_optical_flow` and `VK_NV_low_latency2`.
   The list leaves out `VK_KHR_present_id`, which `VK_NV_low_latency2` requires (validation error): `VulkanDevice` adds it, with its feature, when
@@ -178,25 +287,27 @@ NVIDIA's DLSS-G through Streamline 2.14.16 (Windows; `Upscalers/DlssFrameGenerat
 ## SSAO, fog and layers
 
 SSAO reads the scene depth; character mask controls character occlusion (default strength0.25).
-`ssao-mask-skip` may omit a mask read only when no character was drawn. The taps read the mask from a half-size R8 copy of the scene colour's
-alpha (`SsaoMask`), not the scene colour: **Observed** (Nsight, 2560x1440) SSAO 0.35 ms, L2-bound, 0.2 ms of it the scattered scene-colour reads;
-GPU frame -0.15 ms, the picture within 4 levels. Sky/far-depth edges and
+`ssao-mask-skip` may omit a mask read only when no character was drawn. The taps read one half-size R16F map (`SsaoOccluders`: the view depth of one
+depth texel, negative on a character's pixel), not the full-size depth and a mask. **Observed** (RTX 4070, Vulkan, Medium, 3840x2160 at scale 1,
+`bench-bases-2026-10-27` paused, two views, 2-3 alternating runs a build): the gather with the map's pass 1.05-1.3 -> 0.4-0.5 ms, the picture as two
+runs of one build differ. Metal: the same passes, untested. Sky/far-depth edges and
 transparent water/particles require explicit exclusion/compositing rules. The water writes no depth, so a surface below the
 water plane fades out of the occlusion over the water's last 2 units along the ray, as the water's edge does
 ([water](render-water.md) "Edges"). Passes rebuild view depth through `DepthConvention.Glsl` (`depthViewZ`, `depthIsSky`):
 reversed on Vulkan, conventional on Metal; no shader hand-writes the mapping.
 SSAO: radius 6 units or 3 % of the distance, fade from 1600 to 6600 units, 8, 12 or 20 taps by the ambient occlusion quality (`PostOptions.SsaoTaps`,
 the same row as GTAO's, 12 at the default; the taps are a loop over the `uSsaoTaps` uniform, so one program serves all three, on Vulkan and Metal).
+Depth-rebuilt normals in SSAO and contact shadows orient toward the eye (`dot(n, -p) < 0`), not `+Z`: a wall parallel to the view axis has `n.z == 0`, so `n.z < 0` flipped the normal across Halton jitter phases and pulsed grazing wall creases every 8 render frames.
 `layer-merge`, `fog-half`, `shafts-half`, `layers-lean` combine shafts apply, placed fog and SSAO,
 using reduced targets plus depth-aware reconstruction/mask fallback. A texel that does not fit
-must use the full-resolution path. [Fog volumes](formats/fogfeatures.md), [shafts](render-shafts.md).
+must use the full-resolution path. Over water it must fit by both distances, the plane's (where the shafts end)
+and that of what lies behind it (where the fog volumes end). [Fog volumes](formats/fogfeatures.md), [shafts](render-shafts.md).
 `post-merge` fuses velocity/exposure compute groups while preserving ordering and dependencies.
 
 **Metal** (`PostComposite`, region "Merged scene layers"): the same merge, always on, with no `layers-lean` split. `RunLightShafts` builds the atlases and
 holds the apply back; `ApplyScene` then runs the SSAO gather (half size), and with fog volumes in view `LayersHalf` (fog and the shafts' apply at half size, one
 texel per 2 x 2 pixels), then `SceneLayers` over the scene colour (upsample by depth, full size where no texel fits, times the occlusion). Without fog
-volumes the shafts and the occlusion share the full-size pass; with neither, only the occlusion's multiply runs. The SSAO taps read a half-size R8 mask of the scene
-alpha (`SsaoMask`) as on Vulkan; before 2026-11-13 the Metal chain bound the RGBA16F scene colour there, and the shader read its red channel.
+volumes the shafts and the occlusion share the full-size pass; with neither, only the occlusion's multiply runs. The SSAO taps read `SsaoOccluders` as on Vulkan.
 Row order: the Metal passes draw with `vUv` flipped (`flipY`), so a pass that rebuilds a ray from `vUv` or a pixel's row gets clip y negated; `PostComposite.UpAxis` gives
 those passes (SSAO, the shafts' atlases, the merged layers) the negated up axis, which makes `-up * -y` the true ray. Before, the rays were mirrored about the horizontal:
 sky pixels were pulled in to the water plane (`sceneDistance`) and the shafts' and fog's rays were wrong. **Observed** (owner, Metal, before: dark streaks and banded copies in the sky
@@ -229,9 +340,9 @@ halo round the character against the far ground; the rest of the picture is the 
 
 ## HDR output
 
-The Display page's `HDR output` row (the launcher and the in-game menu), `--hdr` or `hdr` in `meitou.user.json` (read at start-up, off by default; Vulkan only, frame generation stays off with it). `HDR white brightness` and `HDR peak brightness` (`hdrPaperNits` 80 to 500, below 80 automatic and the default: the white Windows shows SDR content at on its first display with HDR on, `WindowsHdr.SdrWhiteNits`, asked once a second, 200 where it cannot say; `hdrPeakNits` 200 to 4000) are read every frame. The swapchain takes HDR10
-(10-bit PQ) when the display lists it, else stays SDR. The backbuffer and LDR targets are then RGBA16F, the composite keeps the look's tone curve and lifts its highlights: the shoulder (and the game's clip) become `hdrShoulder` (the SDR picture below 0.8, then a roll-off to `PostOptions.HdrPeak`), ACES and the hybrid are multiplied by `hdrGain`, the HDR shoulder over the SDR one (1 below 0.8), and `UiLayer.CompositeHdr` decodes gamma 2.2, places white at
-`hdrPaperNits`, converts to BT.2020 and encodes PQ; `hdrPeakNits` (1000) sets the ceiling. Saved pictures use the SDR composite; save previews read the backbuffer directly, clamping RGBA16F values to RGBA8.
+The Display page's `HDR output` row (the launcher and the in-game menu), `--hdr` or `hdr` in `meitou.user.json` (followed while the game runs, off by default; Vulkan only, `VK_EXT_swapchain_colorspace` always enabled where offered so toggling HDR recreates the swapchain without restarting). `HDR white brightness` and `HDR peak brightness` (`hdrPaperNits` 80 to 500, below 80 automatic and the default: the white Windows shows SDR content at on its first display with HDR on, `WindowsHdr.SdrWhiteNits`, asked once a second, 200 where it cannot say; `hdrPeakNits` 200 to 4000) are read every frame. The swapchain takes HDR10
+(10-bit PQ, preferring `A2B10G10R10`) when the display lists it, else stays SDR (filtering SDR formats by `VK_COLOR_SPACE_SRGB_NONLINEAR_KHR` first). The backbuffer and LDR targets are then RGBA16F, the composite keeps the look's tone curve and lifts its highlights: the shoulder (and the game's clip) become `hdrShoulder` (the per-channel soft shoulder, matching SDR below 0.75, then rolling off to `PostOptions.HdrPeak`), ACES, Hybrid and AgX are multiplied by `hdrGain`, the HDR shoulder over the SDR one (1 below 0.75), and `UiLayer.CompositeHdr` decodes gamma 2.2, places white at
+`hdrPaperNits`, converts to BT.2020 and encodes PQ; `hdrPeakNits` (1000) sets the ceiling. With frame generation active in HDR10, `UiLayer.EncodeHdrWorld` encodes the world alone to top-down `Rgb10A2` PQ and `UiLayer.EncodeHdrUi` encodes the premultiplied interface to top-down `Rgba16F` PQ (keeping full alpha precision): AMD FSR 3 / FSR 4 presents the PQ world alone with `FFX_API_SURFACE_FORMAT_R10G10B10A2_UNORM` (17, **Verified** against SDK 1.1.4 `ffx_api_types.h`), `FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE` (`1 << 5`), `SetHdrMetadata` via `VK_EXT_hdr_metadata` where supported, and registers the `Rgba16F` PQ UI layer (`FrameInterpolationSwapChainVK` derives `FFX_BACKBUFFER_TRANSFER_FUNCTION_PQ` from `VK_COLOR_SPACE_HDR10_ST2084_EXT` and composites `Rgba16F` UI directly in swapchain space, **Verified** against SDK 1.1.4 source); DLSS-G tags the PQ world as `BufferHudlessColor`, the `Rgba16F` PQ UI as `BufferUiColorAndAlpha`, and presents `UiLayer.CompositeHdrPreencoded` so real and generated frames blend identically. Saved pictures use the SDR composite; save previews read the backbuffer directly, clamping RGBA16F values to RGBA8.
 Limits: no HDR metadata; pictures presented without the interface layer (the first loading screen) show gamma values as PQ. **Observed** (2026-11-12, AOC CQ27G2S over DisplayPort, Windows HDR on, RTX 4090): the swapchain takes `A2B10G10R10` HDR10 and the picture shows.
 ### GTAO
 
@@ -274,7 +385,8 @@ targets; the Metal panel's Ground-truth occlusion row. The Metal side of the blu
   deferred lighting shader: the occlusion scales the environment's diffuse light and its specular occlusion, the bounce through `ao_on_bounce`; the sun and
   emissive terms are added untouched). With the GI resolve the sun is written apart for GTAO (`OcclusionWantsSunApart`, the contact shadows' circuit when
   the sun is not traced); the traced or contact sun pass is drawn subtracted before the multiply and added after it, so the scene ends as
-  `(colour - sun) x occlusion + sun`. Without the GI resolve or with the sun shadows Off the sun stays in the colour and is occluded with it.
+  `(colour - sun) x occlusion + sun`. With the traced sun both backends draw that in one pass (`GtaoShaders.ApplyTracedSun`, blended
+  `sun x (1 - occlusion) + colour x occlusion`). Without the GI resolve or with the sun shadows Off the sun stays in the colour and is occluded with it.
   **Observed** (Howler Maze, 09:36, clear, same build with and without, run noise 1 / 255): under bushes and grass the sunlit ground brightens by up to
   30 / 255; open sand, whose occlusion is near 1, does not change.
 - **Quality** (`--gtao-quality`, the "Ambient occlusion quality" slider, also the SSAO's taps): 0 half size, 2 x 4; 1 half size, 3 x 6 (default); 2 render size, 3 x 6. Full size remakes the occlusion's targets at that size.
@@ -334,7 +446,9 @@ it, times pi; the sky's irradiance from above times the environment factor; the 
 light and the noon's (`SkyRenderer.NoonLight`: the sun's light at the zenith, the noon environment factor with the ambient slider) times the
 ambient map as the ground takes it, at most twice the noon's. Such a burst is no fire (its own reactive coverage, its size by the sprites'
 rule). **Observed** (the same scene, open ground, paired runs): at 12:00 the kicks unchanged to the eye, at 23:00 a faint puff the colour of the
-ground's light.
+ground's light. A mod's translucent burst (`EffectUnit.Translucent`, the anchor's `LitTranslucent()`; mod-only, the game's
+bursts never set it) keeps at least 0.6 of the sun through its shadows (`uDustLight.w`) and takes the light's luminance, not its hue: a shadow under spray
+thrown off a body turned it near black, and a low or dusty sun's hue made it look like sand beside the water's white foam. **Observed** in the game with a mod's spray beside a floating body.
 
 Fog shading rate (`FogShadingRate`): build tile rates from completed scene depth/fog; frame N's
 R8_UINT rate image drives frame N+1 opaque scene shading. Requires device fragment-shading-rate
@@ -369,7 +483,8 @@ the room's torches match the clamp; the picture outside the flames is unchanged 
 same with anti-aliasing off, FXAA, SMAA, TAA and TAA upscaling from two thirds. A gain on the fire draws cannot do this: the pale pixels
 are about (5.3, 3.4, 1.65) before the curve, which reaches white only from about 10 a channel, so a gain that whitens the core whitens the
 orange round it too. A plain mix `(1 - s) * curve(c) + s * clip(c)` left a flame in front of its lit bowl pale (21 such pixels in a frame).
-The hybrid tone map blends Narkowicz ACES (`0.7 * c`) with the game's clamp over `smoothstep(0, 0.25, c)` so ACES's linear-light toe does not crush dark values while mid-tones (`0.5 -> 0.495`) and highlight roll-off stay unchanged, and the grade's contrast uses a `0 -> 0, 1 -> 1` Hermite S-curve (`mix(t, 3t^2 - 2t^3, 2 * (uContrast - 1))`) instead of subtracting `(uContrast - 1) * 0.5` from black (the earlier curve and linear contrast crushed dark night terrain decals such as `Pool05.dds` human blood pools (`0x800000`) from `[6..16]`/255 dark red in the original game to solid `[0, 0, 0]`; **Observed** against the original game via `KenshiHarness` on a `Pool05.dds` pool on Shem sand at `(-21388, 312, 16283)` at `03:14`). Both backends share `PostProcessShaders.Composite` (`PostComposite` on Metal, untested).
+The default Meitou tone map is the hybrid curve (`ToneMapOperator.Hybrid`, choice 3, default ACES share 0.75; its ACES-share slider is shown only when Hybrid is selected): it blends Narkowicz ACES (`0.7 * c`) with the game's clamp over `smoothstep(0, 0.25, c)` so ACES's linear-light toe does not crush dark values while mid-tones (`0.5 -> 0.495`) and highlight roll-off stay unchanged, and the grade's contrast uses a `0 -> 0, 1 -> 1` Hermite S-curve (`mix(t, 3t^2 - 2t^3, 2 * (uContrast - 1))`) instead of subtracting `(uContrast - 1) * 0.5` from black (the earlier curve and linear contrast crushed dark night terrain decals such as `Pool05.dds` human blood pools (`0x800000`) from `[6..16]`/255 dark red in the original game to solid `[0, 0, 0]`; **Observed** against the original game via `KenshiHarness` on a `Pool05.dds` pool on Shem sand at `(-21388, 312, 16283)` at `03:14`). Both backends share `PostProcessShaders.Composite` (`PostComposite` on Metal, untested).
+The per-channel soft shoulder option (`ToneMapOperator.Shoulder`, choice 1, `PostProcessShaders.SoftShoulder`, shared by the composite and portraits on both Vulkan and Metal, Metal untested) is identity up to `K = 0.75` on each channel, then `K + (1 - K) * (1 - exp(-(c - K) / (1 - K)))` above it, so mid-tones stay faithful to the game's clamp while sunlit highlights roll off without hard clipping. **Observed** (Great Desert open dunes at 14:21, 1920x1080, clean defaults against original D3D11 Kenshi): mean sand RGB `(215.5, 105.1, 59.8)`, `R - G = 110.3`, saturation `0.723`, `0.45%` red clipped, against original D3D11 `(219.5, 106.3, 62.6)`, `R - G = 113.1`, saturation `0.714`, `19.72%` red clipped, while Hybrid 0.75 pulled red down to `(187.5, 107.1, 62.0)`, `R - G = 80.4`.
 The AgX tone map (tone map choice 4, `PostProcessShaders.AgX`, the composite and the portraits) is KenshiNative's `tonemap.operator = AgX`: the exposed scene decoded to light (gamma 2.2), scaled by 1.085, then Sobotka's AgX in its published polynomial fit (inset matrix, log2 clamped to -12.47..4.03 EV, the sixth-order sigmoid, outset) and clamped. KenshiNative exposes `lin = hdr^2.2 * 0.18 / adapted^2.2 * 2^exposure_ev` (its `knExposureEV`, grey target 0.18, `exposure_ev` 0.692 in the preset compared) over the same adapted luminance the game divides its key 0.55 by, so against the game's exposure its light is `0.18 * 2^0.692 / 0.55^2.2` = 1.085 times as bright (**Verified** against its source, `hdrfp4.knpatch` `knComposite` and `kn_grade.hlsl` `KN_TM_AgX`). The grade (saturation 1.06) stands in for its saturation 1.05. **Observed** (Howler Maze shore, day 1 09:35, the same eye as the original with KenshiNative, DLAA, traced sun and GTAO): red over blue of the sky 0.71 with the hybrid, 0.82 with AgX, 0.85 in the original; of the near sand 1.11, 1.22 and 1.27.
 Both auto-exposure ping-pong targets are seeded before smoothing starts, and the adaptation reads
 the previous frame's output rather than the target it is writing; either mistake flickers dark/bright.
@@ -507,7 +622,7 @@ and 3x3 tent ups `U_i = w_i L_i + tent(U_i+1)` into the 1/4 level. Weights for l
 0.41405, 0.21190, 0.10986, 0.10064, 0.04074, 0.12281 (sum 1; a missing level's weight goes to the
 coarsest). They are KenshiNative's fit to the eye's photopic PSF (Spencer et al. 1995) at a 45°
 fovY. The composite reads the 1/4 level through a 4-tap cubic B-spline (no square around small lights).
-R11G11B10 targets. **Observed** (Hub, 02:00, 1600x900, DLSS): a round halo centred on the lamp
+RGBA16F targets (10-bit mantissa prevents 5/6-bit R11G11B10F banding after gamma encoding and night exposure). **Observed** (Hub, 02:00, 1600x900, DLSS): a round halo centred on the lamp
 at 0.25, frame mean linear luminance within 2.5% of off; GPU 0.07 ms on the run's average.
 
 ## Camera effects order

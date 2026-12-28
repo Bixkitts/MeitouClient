@@ -66,6 +66,34 @@ On Metal the stages have their own binding tables, so the Vulkan scheme (the fra
 bindings at 32, to keep them apart from the vertex stage's) is not needed: the fragment stage's
 bindings start at 0.
 
+### Half precision
+
+A shader marks the values it may compute in 16 bits with `HALF` (a local, parameter, return type or struct field: `HALF vec3 colour`). The compiler
+defines it as `mediump` on Metal (`ShaderCompileOptions.HalfPrecision`) and as nothing on Vulkan, whose SPIR-V is then the same as without
+the mark. glslang decorates a `mediump` value, and every operation whose operands are all `mediump` or constants, `RelaxedPrecision`; an
+operation with an unmarked operand stays 32-bit, so the 16-bit set is exactly what is marked (an unmarked value converts on assignment).
+spirv-cross ignores the decoration (it writes `float`). `RelaxedToHalf` runs SPIRV-Tools' `--eliminate-local-single-store`,
+`--eliminate-local-multi-store` and `--convert-relaxed-to-half` (the optimizer in the shipped shaderc library) on the module straight from
+shaderc, which makes the relaxed values `half` in the MSL. A module without the mark is not touched. **Verified**: the SPIR-V and the MSL
+of a test shader compiled both ways, and the Meitou water's MSL.
+
+- Mark only values that tolerate 16 bits (an 11-bit significand, at most 65504): colours, light terms, weights, blend factors, foam
+  patterns. Never world positions or distances, depths, texture coordinates, times and phases, noise inputs, shadow coordinates, normals
+  that feed a sharp specular, or a specular term that can exceed 65504 (a GGX peak at gloss 1).
+- Never mark interface variables or uniforms (`InterfaceLocations` and the native port parse their declarations).
+- The optimizer takes the module before the backend's binding patches (`SpirvPatch`): a patched module uses a type before its definition,
+  which SPIRV-Tools does not take.
+- **Observed** (Apple M6, High, 1920x1080, the bench's sea, coast and lake views, two interleaved pairs each): the Meitou water's colour,
+  light, weight and foam values marked (`WaterRenderer`) took its stage from 9.14 / 7.85 / 5.69 ms to 8.90 / 7.62 / 5.52 and the frame
+  0.2 ms down at sea and lake. Marking the shared sky, haze and shadow-filter helpers too took the water stage another 0.1 ms down and the
+  terrain stage 0.08 ms up (the frame unchanged), so they are not marked.
+- The terrain layers' colours, weights and shade are marked because Metal's compiler rejects the meshes' marching program without it.
+  **Observed** (Apple M4 Max, macOS 27.3.1, a new game at High): once the layers' coordinates added `uWorldOrigin`, making the pipeline
+  `terrain meshes solid` (parallax on, no probes, Meitou's shadows) failed with "Internal compiler error"; the MSL library itself builds. No
+  single construct is at fault: with one function's body emptied at a time, 25 of 178 copies still failed, 11 of 178 from before the origin,
+  and 2 of 178 with the marks. All 216 mesh variants then compile with each set of attachments a pass can have. A probe of a pipeline must use
+  the pass's own attachment formats: the program that failed in the game compiled with others.
+
 **Observed**, macOS Metal with `Haircut08-hobo`: the shaded, depth-tested editor loses hair layers while an unlit mask agrees with native Kenshi 1.0.68 D3D11.
 Writing the unchanged `gl_FragCoord.z` to `gl_FragDepth` restores 98.9% mask overlap at matched cameras, with depth testing and writes enabled;
 the source alpha in mip levels 0–3, channel selection, threshold and bone transforms agree. `MetalShaders.DiscardNeedsLateDepth` requests this output
@@ -120,6 +148,10 @@ The verified model (the MSL that spirv-cross makes, the pipeline reflection, and
   textures, once per encoder and table version (the residency stays for the encoder's life); `ReleaseTexture` drops the residency of every entry
     naming the released images (`MetalBindlessTable.Forget`), since an owner may free its index late (the motion meshes' depth is freed only when it
     next draws, which a Disabled upscaler never does): without it a resize left a freed texture in the resident list;
+- a released texture's views keep their handles until its Metal objects go (`ReleaseTextureNow`), as on Vulkan: a pass recorded later in the frame may
+  still draw with one. The interface's queued glyphs do when their atlas grows. **Observed** on Linux with Vulkan, with a test
+  program that draws the New game window with made-up start texts, at 3840x2160 with Font size 20: choosing a second start grows a 512² atlas while
+  queued runs still use the old one;
 - **every** descriptor set of a program translated with argument buffers becomes one (spirv-cross's
   `MslArgumentBuffers` is global). A set's buffer members are `constant T*` pointers, so the
   runtime fills them with the buffers' **GPU addresses** (`MTLBuffer.gpuAddress` + offset; the CPU
@@ -167,7 +199,7 @@ table (terrain layers, objects, foliage, characters) sample at the unbiased leve
 
 - `src/Meitou.Game/Rendering/Metal/` - the backend (macOS only, outside the solution so the Windows build never
   sees it): `MslTranslator` (SPIR-V -> MSL), `MetalUniformBlock` (the engine's uniform block on
-  the CPU), `MetalSky` (the spike's hand-driven sky), `MetalDisplay` (the window, the layer, the present).
+  the CPU), `MetalSky` (the spike's hand-driven sky), `MetalDisplay` (the layer, the present; the window itself: `MacWindow`).
 - `tools/Meitou.MetalHost/` - the host: the sky in a window of its own.
 - The game: `--renderer metal` (macOS only). The game boots without the Vulkan renderer, the
   simulation runs, and the sky is drawn by Metal. The sky is the game's **simple** sky (the
@@ -349,6 +381,20 @@ silicon tracks the hazards inside one. <code>FillBuffer</code> clears only (Meta
 byte; no caller asks for another value). Verified with an 8x8 dispatch into an RGBA8UI storage
 image through set 0's argument buffer, read back as (2, 3, 99, 255).
 
+A compute program whose set 0 has a combined image sampler keeps that set as plain bindings
+(`MetalProgram.PlainBindings`): this spirv-cross fails on a combined sampler in an argument buffer
+("could not compile the module: nullptr", in a fragment stage too), so the translation
+(`MetalShaderLayout.TranslateCompute`) picks the form from the module's reflection and `BindProgramResources` binds each texture and buffer on
+the encoder at its binding's index, a sampler at its dense slot (`MslTranslator.DenseSamplers`). A
+kernel written for Vulkan with `sampler2D` inputs therefore needs no Metal variant. Plain bindings
+live in Metal's fixed tables: a texture or buffer binding past 30, a buffer on the push constants'
+index (30) or the bindless table's (28), or more than 16 samplers throws when the program is made.
+`MetalComputeKernelTests` translates every kernel the game keeps as a static string, on every
+platform: the translation (`MslTranslator`, `MetalShaderLayout`) uses no Metal API and is compiled
+where the rest of the backend is left out. **Verified**
+with the puddle hollow kernel (two `sampler2D` heights, one R16 storage image) in forced swamp
+rain: the table is written and the puddles lie in the hollows.
+
 **Shadows (step 4's first slice).** The seam now carries the host-pass handoff and the device capabilities
 the shadow pass needs (`BeginHostPass`/`SetPassViewport`/`EndHostPass`, `DepthClamp`, `RecordsSecondaries`), so
 `ShadowPass` and `TerrainShadowMap` run on `IGpuContext`; Metal opens no secondaries and clamps depth. The Metal
@@ -519,12 +565,12 @@ Ctrl+/ writes one frame's Metal capture (`.gputrace`), Alt+Enter toggles full sc
 ([ui-input](game/ui-input.md) "Screenshots"), `ToggleStats` (F11) lists the frame, `CycleProfiler` (F12) cycles the profiler chart (gpu, cpu, off;
 [metal-performance-memory](metal-performance-memory.md#metal-profiler)), `ToggleFps` (unbound; Shift+F9) the fps counter. Insert or Ctrl+` opens the dev console ([ui-input](game/ui-input.md)
 "Dev console"), and the F10 menu's Tools rows open the pick & collision inspector's menu (its hulls drawn by the shared frame) and the interior
-editor. The agent control channel (`--control-dir`, `--exec`, `--screenshot-after`, `screenshot`, `state`, `hud`) is polled each frame; its `mouse`
+editor. The agent control channel (`--control-port`, `--exec`, `--screenshot-after`, `screenshot`, `state`, `hud`) is polled each frame; its `mouse`
 and `click` need the window's pointer path and are not done. The window, full screen and the main thread's duty to its events: [The window on macOS](#the-window-on-macos).
 The shared settings menu is now wired on Metal too (F10; Display, Graphics, Interface, Controls, Advanced and Audio),
 including the MetalFX preset (which owns the render scale), VSync, frame limit and full screen, persisted in
 `meitou.user.json`. **Observed** (reported): a window that is not the key window or is not visible (another app or Space active, covered,
-minimised) is no longer paced by AppKit, display sync on as well, so the frame rate ran unbounded. `MetalDisplay.InBackground`
+minimised) is no longer paced by AppKit, display sync on as well, so the frame rate ran unbounded. `MacWindow.InBackground`
 (`isKeyWindow`, `occlusionState`) detects it and `BackgroundPacing` sets the loop's pace then: 30 fps without vsync (the frame limit when
 lower), with vsync a whole number of refreshes nearest 30 (60 Hz: 30, 120 Hz: 30, 144 Hz: 28.8; the screen's `maximumFramesPerSecond`).
 Stills and benchmarks keep their normal pacing ([Present pacing](#present-pacing)). The frontend shell is in: the staged Meitou title (or the faithful title image), New Game with the
@@ -653,16 +699,15 @@ Keep `RecordsSecondaries` false: Metal records inline into one list.
    the TAA output; the scene depth carries `Sampled`. MetalFX is behind `IUpscaler`: temporal at the preset scales
    0.77/0.67/0.59/0.50/0.40, with spatial as an explicit 0.50/0.40 alternative; the saved Metal settings choose it,
    balanced by default. Object motion (grass and characters) is shared through the post-chain seam. MetalFX gets a
-   reactive mask from the water's analytic coverage only: weather-particle coverage made distant objects shimmer, so
-   it is TAA-only (full- and low-resolution particle alpha). MEP-1 also added the shared sun-motion term and the Metal
+   reactive mask (from macOS 14.4 on, where the scaler has one) from the water's analytic coverage only: weather-particle coverage made distant
+   objects shimmer, so it is TAA-only (full- and low-resolution particle alpha). MEP-1 also added the shared sun-motion term and the Metal
    0..1 depth convention in the velocity shader. TAA also resets on a camera cut. Still to do: the remaining
    `PostProcess` passes (FogRate, GI resolve); FogRate is a performance-only difference on Metal (no VRS
    attachment).
 2. **Fog volumes and light shafts.** The **fog volumes are now drawn on Metal** by `PostComposite` over the scene
    (`uFogVolumeData`, `uFogVolumeEye` and `uFogVolumeInfo` are published by `FogVolumes`). SSAO, FXAA, the heat haze
    and the light shafts (`LightShaftShaders` inject/integrate/scatter/apply) run there too. The shafts' integrate and
-   scatter run as the compute scan (`ScanImages`: no samplers, which spirv-cross cannot put in a compute argument buffer; the
-   sky's ambient term from a 1 x 1 fragment pass, `ScanSky`). Still to do: the fog-rate target
+   scatter run as the compute scan (`Scan`, the Vulkan chain's kernel, its set 0 as plain bindings). Still to do: the fog-rate target
    (`FogRateImage`), which the shafts and the volumetric fog read. Metal has no fragment-shading-rate
    attachment, so the FogRate path stays Vulkan-only unless a non-VRS fallback is added.
 3. **The HiZ pyramid and the GPU culls** (`HizPyramid`, `FoliageGpuCull`, `FoliageGrassGpu`): `FoliageGpuCull`
@@ -673,14 +718,16 @@ Keep `RecordsSecondaries` false: Metal records inline into one list.
 
 ### 3. Water (plan step 6)
 
-**Meitou water is on Metal:** `WaterRenderer` takes `IGpuContext`; `OceanWaves`, `ShoreField` and the shared
+**Meitou water is on Metal:** `WaterRenderer` takes `IGpuContext`; `WindWaveMaps`, `ShoreField` and the shared
 `ReflectionPass` are seam-neutral. Water uses the native model on both backends: its own `WaterConstants` block (set 2)
 and the bindless table for the atmosphere, heights, biome maps, ocean/shore/river fields, reflection and refraction.
 There are no direct fragment samplers, so the full shared `AtmosphereShaders.Functions` path is compiled; foam reads
 `kenshiShadow` and the cloud-shadow tile. The reflection pass draws the mirrored sky, terrain, characters, objects and
 foliage with the same 4x (device-capped) MSAA colour+depth targets and colour resolve as Vulkan; `--reflection-samples 1`
-disables the path for an A/B. Refraction uses the shared half-res scene copy into a colour+sampled target; the faithful
-surface remains the fallback when the Meitou switch is off. Swamp and desert water were accepted on 2026-10-24 (MEP-5).
+disables the path for an A/B. Refraction uses the shared half-res scene copy into a colour+sampled target. Both waters are made on
+both backends and the panel has the `water` switch's row, so the Faithful look and the Potato and Low tiers draw the game's flat water and the
+switch changes it while the game runs (**Observed**, an M6, a new game looking at the sea: the row off, the Faithful look picked in the
+settings window, and a start at Low each drew the flat water; the row on drew the waves again). Swamp and desert water were accepted on 2026-10-24 (MEP-5).
 
 ### 4. Characters and skinning (plan step 7)
 
@@ -758,7 +805,7 @@ faithful and Meitou look.
 
 ### 7. The full game loop (plan step 10)
 
-The interactive host: input and camera controls (`MetalDisplay` events), the title/New Game/save/load and audio
+The interactive host: input and camera controls (`MacWindow` events), the title/New Game/save/load and audio
 paths, resize, HDR/EDR and the present details, warm-up frames, `--screenshot`/`--ui` parity. The shared
 `WorldFrame.CreateGpu`, `SceneHost` and `WorldFrame.Draw` run on `IGpuContext`; what remains is runtime acceptance
 of the shared frame on Metal (title, editor, overlays, resize, settings) and removing the now-duplicated host
@@ -988,8 +1035,9 @@ plumbing, profiling, docs) need no Vulkan run.
 
 ## The window on macOS
 
-How the Metal path's window must behave, and why. Code: `MetalDisplay` ("Window and layer", "Events"), `MetalGameLoop.OpenDisplay`,
-`WindowKeepAlive`. Change these only with a Mac to test on; the log lines below show a regression.
+How the game's window must behave with either renderer, and why. Code: `MacWindow` (shared; `IMacWindow` to the Vulkan loop, which is compiled
+on every system), `MetalGameLoop.OpenDisplay`, `GameLoop.ShowOnMac`, `WindowKeepAlive`. Only the layer on the window's content view differs: the
+Metal path's own, or the one GLFW makes for the Vulkan surface. Change these only with a Mac to test on; the log lines below show a regression.
 
 **AppKit's rules (the reasons):**
 
@@ -998,47 +1046,53 @@ How the Metal path's window must behave, and why. Code: `MetalDisplay` ("Window 
   the window cannot be moved, focused or switched away from cleanly meanwhile.
 - Full screen is native (`NSWindow toggleFullScreen:`, the window has `FullScreenPrimary`): a Space of its own, so Cmd+Tab and
   Ctrl+Left/Right switch away and AppKit hides the menu bar and the Dock. There is no borderless or exclusive mode here.
+  `FullScreenTransitions` adds `window:willUseFullScreenPresentationOptions:` to GLFW's delegate class (re-binding `setDelegate:` to refresh
+  `NSWindow`'s selector cache) returning `HideDock | HideMenuBar | FullScreen` (`0x40A`), so the menu bar and `NSToolbarFullScreenWindow` stay
+  hidden even when system menu-bar auto-hide overrides `AutoHideMenuBar` (**Observed**, Apple Silicon, macOS 27.3.1, via
+  `CGWindowListCopyWindowInfo`); edge hover does not reveal them, while Cmd+Tab, Ctrl+Left/Right, Option+Return and Ctrl+Cmd+F still work.
 - The change into or out of the Space is an animation (~0.6 s) that runs only while events are handled; a held thread leaves the Space showing
-  the window's last picture. AppKit ignores the request for a window that is not on screen. `NSWindowDidEnterFullScreenNotification` /
-  `...DidExit...` say when it ended (`FullScreenTransitions`).
+  the window's last picture. AppKit ignores the request for a window that is not on screen. `FullScreenTransitions` observes
+  `NSWindowWillEnterFullScreenNotification` / `...WillExit...` and `NSWindowDidEnterFullScreenNotification` / `...DidExit...`, so
+  `MacWindow.SetFullScreen` ignores requests while any transition (including the green button or Ctrl+Cmd+F) is in flight and `MacWindow.FullScreen`
+  reads `styleMask` as soon as the transition ends.
 - The Space is made from a window that is on screen: the transition is window to Space, and there is no way to open in the Space directly.
 - A window not on screen gives no drawable, nor does the first `nextDrawable` after it shows; the window's black background fills that moment.
 - Activating the app is taking the focus from whatever the user is doing.
 
 **Contract:**
 
-1. **The window is on screen in its final state before anything loads.** `OpenDisplay` creates it and calls `MetalDisplay.Show` at once:
+1. **The window is on screen in its final state before anything loads.** The loop creates it and calls `MacWindow.Show` at once:
    in front, and with the Full screen setting (not `--windowed`; always for the launcher benchmark) into its Space as soon as it is on screen
    as an ordinary window (the key window, visible: ~50 ms of handled events), the events handled until the animation ended. macOS takes a
    window into a Space, not an app that starts in one: do not ask for full screen in the same turn that shows the window. The window is still black, so no stale picture rides the animation and every frame after it is drawn at
    the final size. Never move the full-screen request to the end of the load or into the game loop.
 2. **The game takes the focus once, at that moment.** Nothing later activates the app or re-enters full screen by itself. `--background` shows
    the window behind the others without activating; full screen is then owed and entered when the user activates the game
-   (`MetalDisplay.ComeForward`, checked whenever events are handled, during the load as well).
+   (`MacWindow.ComeForward`, checked whenever events are handled, during the load as well).
 3. **The loading screen comes next, before the slow set-up**: the overlay and the loading screen are made and drawn first, then the post chain
    (over a second of shader work), then the world's steps with loading frames between them.
-4. **Events are handled in one place, `MetalDisplay.HandleEvents`**, from the loading frames and the game loop. Never call the window's
-   `DoEvents` elsewhere on this path, and never wait on the main thread without it.
+4. **Events are handled in one place, `MacWindow.HandleEvents`**, from the loading frames and the game loop. Never call the window's
+   `DoEvents` elsewhere on macOS, and never wait on the main thread without it.
 5. **Nothing holds the main thread for more than about a second.** Work that can run off it goes to a worker and is awaited with
    `LoadingHost.AwaitLoading` (loading frames meanwhile). Work that must stay on it is split by `LoadingHost.LoadingStep` / `LoadingFrame`
    calls. A loop that waits on the main thread (a streamer's `Settle`) calls `WindowKeepAlive.Tick()` every round, and the shared frame draw
    calls it between its pre-draw stages (`WorldFrame.StageDone`): the first game frame builds what it shows for
-   seconds. The tick handles events at most every 50 ms and draws nothing; it does nothing on Vulkan (no handler is set).
+   seconds. The tick handles events at most every 50 ms and draws nothing; it does nothing on other systems (no handler is set).
 6. **A long wait shows a moving loading screen where it can.** The streamers upload into an open frame, so the start's objects and foliage
    settle inside loading frames (`MetalGameLoop.SettleStartObjects`, `LoadingHost.OpenLoadingFrame` / `CloseLoadingFrame`): every 33 ms the
    wait's tick presents the open frame with the loading screen and begins the next. The first game frame still builds what it shows in one
    frame; the loading screen stays over it and slides away from the second (`EndStartLoading`, `RevealStart`).
 7. **`--windowed` and `--background` are the run's alone**: the Full screen setting is saved only when the player changed the state the run
-   started in (`MetalDisplay.FullScreenChosen`).
+   started in (`MacWindow.FullScreenChosen`).
 
 **The Dock icon** shows a load's progress (`DockProgress`: the icon with a bar, as the Dock tile's content view, fed the loading bar's
-fraction from `MetalDisplay.HandleEvents` at most four times a second), for the start and for a load between scenes, so it can be followed
+fraction from `MacWindow.HandleEvents` at most four times a second), for the start and for a load between scenes, so it can be followed
 from another app or Space. When the load ends while the game is not the active app the icon bounces once (`requestUserAttention:`); never for
 a run started with `--background`, which asked not to draw attention. Not for a still or the launcher benchmark. **Observed** (2026-12-14,
 macOS 27.2, a `--background` run): the bar drawn by a stock `NSProgressIndicator` shows on the icon and goes when the world is up.
 
-**Log lines:** `window    on screen after N ms`, `window    entering native full screen` and `full-screen transition over after N ms` belong at the top of the log, before
-`game data`. `window    events not handled for N ms during <what>` reports every gap over 1 s between two `HandleEvents` calls: a new one, or
+**Log lines:** `window    on screen after N ms`, `window    entering native full screen` and `full-screen transition over after N ms` (or
+`did not complete`) belong at the top of the log, before `game data`. `window    events not handled for N ms during <what>` reports every gap over 1 s between two `HandleEvents` calls: a new one, or
 one near 2000 ms, is a regression to fix by rule 5. `loading   no frame for N ms in the step <step>` is the loading frames' own gap (over 250 ms).
 
 **Observed** (2026-12-14, Apple silicon, macOS 27.2, a 3840x2160 Retina screen, a save loaded at start, from the run's log): the window on

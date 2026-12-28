@@ -1,5 +1,6 @@
 using System.Numerics;
 using System.Runtime.InteropServices;
+using Meitou.Data.World;
 using Meitou.Game.Rendering.Foliage;
 using Meitou.Game.Rendering.Frame;
 using Meitou.Game.Rendering.Gi;
@@ -39,12 +40,17 @@ internal sealed unsafe class MetalGiScene : IDisposable
     /// <summary>
     /// The most bottom levels built in a frame; a structure unused this many updates is dropped.
     /// </summary>
-    const int MaxBuildsPerFrame = 32, KeepFrames = 600;
+    const int MaxBuildsPerFrame = 32, LiveBuildsPerFrame = 4, KeepFrames = 600;
 
     /// <summary>
-    /// The foliage the probes see: at least this radius, within this range.
+    /// Shared per-frame GPU BLAS build cost budget (weighted triangle-equivalents across terrain, objects, foliage, grass, and characters).
     /// </summary>
-    const float FoliageMinSize = 150, FoliageRange = 4000;
+    const int FrameBlasCostBudget = 65_000;
+
+    /// <summary>
+    /// The foliage the probes see: at least this radius (aligned with <see cref="FoliageSizes.LargeFrom"/>), within this range.
+    /// </summary>
+    const float FoliageMinSize = FoliageSizes.LargeFrom, FoliageRange = 4000;
 
     /// <summary>
     /// The top level is built again this many updates after its last build even when its instances are the same.
@@ -66,12 +72,12 @@ internal sealed unsafe class MetalGiScene : IDisposable
     /// <summary>
     /// See <see cref="SmallFoliageMinSize"/>.
     /// </summary>
-    const int SmallFoliageInstances = 5000;
+    const int SmallFoliageInstances = 10000;
 
     /// <summary>
     /// The instances kept for the foliage block.
     /// </summary>
-    const int FoliageReserve = 14336;
+    const int FoliageReserve = 32768;
 
     /// <summary>
     /// The objects' share of the instances: the rest is the foliage's, small foliage included.
@@ -159,6 +165,16 @@ internal sealed unsafe class MetalGiScene : IDisposable
     long _frame;
 
     /// <summary>
+    /// Remaining weighted BLAS build cost for the current frame, prior frame's character BLAS cost, and whether any BLAS built this frame.
+    /// </summary>
+    int _blasCostRemaining, _lastCharacterBlasCost;
+
+    /// <summary>
+    /// See <see cref="_blasCostRemaining"/>.
+    /// </summary>
+    bool _blasBuiltAny;
+
+    /// <summary>
     /// Whether <see cref="Origin"/> was placed.
     /// </summary>
     bool _originSet;
@@ -212,7 +228,8 @@ internal sealed unsafe class MetalGiScene : IDisposable
         _ctx = ctx;
         _builds = new MetalBuilds(ctx);
         var fine = new MetalTerrainGrid(ctx, "metal gi terrain fine", TracedSunShaders.FineTerrainCells, 8);
-        var mid = new MetalTerrainGrid(ctx, "metal gi terrain mid", TracedSunShaders.MidTerrainCells, TracedSunShaders.MidTerrainSpacing);
+        var mid = new MetalTerrainGrid(ctx, "metal gi terrain mid", TracedSunShaders.MidTerrainCells, TracedSunShaders.MidTerrainSpacing,
+            slack: 1f / 6f);
         _terrain = [fine, mid, new MetalTerrainGrid(ctx, "metal gi terrain coarse", TracedSunShaders.CoarseTerrainCells,
             TracedSunShaders.CoarseTerrainSpacing, mid)];
         _slots = new Slot[MetalContext.FrameRingDepth];
@@ -224,9 +241,12 @@ internal sealed unsafe class MetalGiScene : IDisposable
     /// and the slot's top level when its instances changed.
     /// </summary>
     public void Update(Vector3 eye, HeightSnapshot heights, WorldObjectRenderer? objects, FoliageRenderer? foliage, WorldLamps? lamps,
-        Characters.CharacterRenderer? characters)
+        Characters.CharacterRenderer? characters, Vector3? focus = null)
     {
         _frame++;
+        _blasBuiltAny = false;
+        _blasCostRemaining = _frame <= 2 ? int.MaxValue / 4
+            : Math.Max(TerrainTiles.TileBuildCost, FrameBlasCostBudget - _lastCharacterBlasCost);
         FoliageLodParams = (foliage?.RayLodParams ?? default) with { Z = Terrain.RockSmoothing.RayDeviation };
         _builds.Begin();
         MoveOrigin(eye);
@@ -239,7 +259,7 @@ internal sealed unsafe class MetalGiScene : IDisposable
         AddTerrain(eye, heights);
         GroundHash = HashGround();
         if (objects is not null) AddObjects(eye, objects, lamps);
-        if (foliage is not null) AddFoliageBlock(eye, foliage);
+        if (foliage is not null) AddFoliageBlock(eye, focus, foliage);
         SunChanges.Finish();
         UpdateGrass(eye, foliage);
         UpdateCharacters(eye, characters);
@@ -275,6 +295,12 @@ internal sealed unsafe class MetalGiScene : IDisposable
         foreach (var grid in _terrain)
         {
             grid.Update(_builds, eye, heights);
+            if (grid.Built)
+            {
+                _movedFrame = _frame;
+                _blasBuiltAny = true;
+                _blasCostRemaining = Math.Max(0, _blasCostRemaining - TerrainTiles.TileBuildCost);
+            }
             if (grid.Bottom is not { } bottom) continue;
 
             var mask = grid.Mask;
@@ -282,6 +308,16 @@ internal sealed unsafe class MetalGiScene : IDisposable
             _records.Add(bottom.Records[0]);
         }
     }
+
+    /// <summary>
+    /// Reused buffer for <see cref="WorldObjectRenderer.RayInstances"/>.
+    /// </summary>
+    readonly List<ObjectStreamer.Instance> _nearObjects = [];
+
+    /// <summary>
+    /// Reused sort buffer for <see cref="AddObjects"/> when object candidates exceed <see cref="ObjectInstances"/>.
+    /// </summary>
+    readonly List<(ObjectStreamer.Instance Instance, float Key)> _sortedObjects = [];
 
     /// <summary>
     /// The objects within <see cref="GiScene.ProbeRange"/> of the eye snapped to <see cref="SelectionSnap"/>, while instances and records last.
@@ -292,17 +328,40 @@ internal sealed unsafe class MetalGiScene : IDisposable
             * SelectionSnap;
 
         float range = Casters ? MathF.Max(Range, GiScene.ProbeRange) : GiScene.ProbeRange;
-        foreach (var inst in objects.RayInstances(snapped, range + SelectionSnap * 0.87f))
+        objects.RayInstances(snapped, range + SelectionSnap * 0.87f, _nearObjects);
+        if (_nearObjects.Count > ObjectInstances)
         {
-            if (_instances.Count >= ObjectInstances) break;
-
-            var entry = ObjectEntry(inst.Gpu!);
-            if (entry is null) continue;
-            if (_records.Count + entry.Records.Length > MaxRecords) break;
-
-            entry.LastUsed = _frame;
-            AddObject(inst, entry, objects, lamps);
+            _sortedObjects.Clear();
+            foreach (var inst in _nearObjects)
+            {
+                float surfaceDist = MathF.Max(Vector3.Distance(inst.Centre, snapped) - inst.Radius, 0f);
+                float key = surfaceDist <= GiScene.ProbeRange + SelectionSnap ? surfaceDist * 1e-6f : surfaceDist / MathF.Max(inst.Radius, 1f);
+                _sortedObjects.Add((inst, key));
+            }
+            _sortedObjects.Sort(static (a, b) => a.Key.CompareTo(b.Key));
+            foreach (var (inst, _) in _sortedObjects)
+                if (!TryAddMetalObject(inst, objects, lamps)) break;
+            return;
         }
+
+        foreach (var inst in _nearObjects)
+            if (!TryAddMetalObject(inst, objects, lamps)) break;
+    }
+
+    /// <summary>
+    /// Adds one object instance to the Metal scene while instances and records remain; false when full.
+    /// </summary>
+    bool TryAddMetalObject(ObjectStreamer.Instance inst, WorldObjectRenderer objects, WorldLamps? lamps)
+    {
+        if (_instances.Count >= ObjectInstances) return false;
+
+        var entry = ObjectEntry(inst.Gpu!);
+        if (entry is null) return true;
+        if (_records.Count + entry.Records.Length > MaxRecords) return false;
+
+        entry.LastUsed = _frame;
+        AddObject(inst, entry, objects, lamps);
+        return true;
     }
 
     /// <summary>
@@ -314,7 +373,8 @@ internal sealed unsafe class MetalGiScene : IDisposable
         var world = inst.Transform;
         world.Translation -= Origin;
         uint first = (uint)_records.Count;
-        uint interior = (objects.RayInterior(inst) ? 1u : 0u) | (objects.RayHidden(inst) ? 2u : 0u);
+        bool hidden = objects.RayHidden(inst);
+        uint interior = (objects.RayInterior(inst) ? 1u : 0u) | (hidden ? 2u : 0u);
         uint emitter = lamps?.Emitter(inst.Placed.PlacementId) ?? 0;
         bool cut = false;
 
@@ -329,8 +389,8 @@ internal sealed unsafe class MetalGiScene : IDisposable
             _records.Add(record);
         }
 
-        // A part its material cuts makes the instance report candidates, whose records hold the map for the sun and the GI's rays.
-        Add(entry, world, TracedSunShaders.Objects, cut ? NoCulling | NotOpaque : NoCulling, first);
+        // Cut-out and floor-view-hidden instances report candidates so sun and lamp queries can test or skip them without forcing every visible caster non-opaque.
+        Add(entry, world, TracedSunShaders.Objects, cut || hidden ? NoCulling | NotOpaque : NoCulling, first);
         if (Casters) NoteStill(entry, (int)first, inst.Centre, inst.Radius);
     }
 
@@ -365,7 +425,8 @@ internal sealed unsafe class MetalGiScene : IDisposable
             Drop(gpu, entry);
         }
 
-        if (_builds.Count >= MaxBuildsPerFrame) return null;
+        int meshBudget = _frame <= 2 ? MaxBuildsPerFrame : LiveBuildsPerFrame;
+        if (_builds.Count >= meshBudget) return null;
 
         return BuildObject(gpu, source, sourceLevel);
     }
@@ -379,16 +440,19 @@ internal sealed unsafe class MetalGiScene : IDisposable
         var records = new List<GeometryRecord>();
         var parts = new List<int>();
         var resident = new List<nint>();
+        int triangles = 0;
 
         for (int p = 0; p < source.Parts.Count; p++)
         {
             var part = source.Parts[p];
             if (part.Count.Length <= level || part.Count[level] < 3) continue;
 
+            int partTris = part.Count[level] / 3;
+            triangles += partTris;
             var vertices = _ctx.BufferAt(part.Vertices.Handle);
             var indices = _ctx.BufferAt(part.Indices.Handle);
             ulong offset = (ulong)part.Offset[level] * 4;
-            geometries.Add(Geometry(vertices, (ulong)part.Stride, indices, offset, part.Count[level] / 3, opaque: true));
+            geometries.Add(Geometry(vertices, (ulong)part.Stride, indices, offset, partTris, opaque: true));
             records.Add(new GeometryRecord
             {
                 Vertices = vertices.GpuAddress, Indices = indices.GpuAddress + offset, Stride = (uint)part.Stride, Kind = GeometryRecord.Object,
@@ -398,8 +462,20 @@ internal sealed unsafe class MetalGiScene : IDisposable
             resident.Add(indices.NativePtr);
         }
 
+        int cost = triangles * 2 + geometries.Count * 2_500;
+        if (_frame > 2 && _blasBuiltAny && cost > _blasCostRemaining)
+        {
+            foreach (var g in geometries) g.Dispose();
+            return null;
+        }
         var sources = source.Parts.Select(p => (object)p.Vertices).Prepend(source).ToArray();
-        return Keep(gpu, "metal gi object", geometries, records, parts, resident, sources);
+        var built = Keep(gpu, "metal gi object", geometries, records, parts, resident, sources);
+        if (built is not null)
+        {
+            _blasBuiltAny = true;
+            _blasCostRemaining = Math.Max(0, _blasCostRemaining - cost);
+        }
+        return built;
     }
 
     /// <summary>
@@ -505,10 +581,33 @@ internal sealed unsafe class MetalGiScene : IDisposable
     (bool Casters, float Angle, float Range) _foliageCasters;
 
     /// <summary>
-    /// How far the eye may move from where the block was gathered for <paramref name="gatherRange"/> before it is gathered again; small foliage is
-    /// gathered as seen from anywhere that close (<see cref="GiScene"/>'s travel slack, without its commit cells).
+    /// Anchors the foliage gather centre to <paramref name="focus"/> clamped within <see cref="Data.World.KenshiCamera.MaxDistance"/> of
+    /// <paramref name="eye"/>.
     /// </summary>
-    static float FoliageMoveLimitFor(float gatherRange) => MathF.Min(1024f, MathF.Max(512f, gatherRange * 0.10f));
+    static Vector3 FoliageAnchor(Vector3 eye, Vector3? focus, out float gap)
+    {
+        if (focus is not { } target)
+        {
+            gap = 0f;
+            return eye;
+        }
+
+        float dist = Vector3.Distance(eye, target);
+        if (dist > Data.World.KenshiCamera.MaxDistance)
+        {
+            gap = Data.World.KenshiCamera.MaxDistance;
+            return eye + (target - eye) * (Data.World.KenshiCamera.MaxDistance / dist);
+        }
+
+        gap = dist;
+        return target;
+    }
+
+    /// <summary>
+    /// How far the anchor may move from where the block was gathered for <paramref name="gatherRange"/> before it is gathered again; small
+    /// foliage is gathered as seen from anywhere that close (<see cref="GiScene"/>'s travel slack, without its commit cells).
+    /// </summary>
+    static float FoliageMoveLimitFor(float gatherRange) => MathF.Min(2048f, MathF.Max(512f, gatherRange * 0.12f));
 
     /// <summary>
     /// Clamped foliage gather distance for <paramref name="casters"/> and <paramref name="range"/>, capped to <paramref name="foliage"/>'s actual
@@ -528,21 +627,32 @@ internal sealed unsafe class MetalGiScene : IDisposable
     }
 
     /// <summary>
+    /// Whether a structure the cached foliage block still names is no longer in <see cref="_meshes"/>.
+    /// </summary>
+    bool HasMissingFoliageStructures()
+    {
+        foreach (var mesh in _foliageMeshes)
+            if (!_meshes.ContainsKey(mesh.Key)) return true;
+        return false;
+    }
+
+    /// <summary>
     /// The foliage block's instances, with this frame's textures in their records (rebuilt when stale: on the first update, when the eye moved past
     /// the hysteresis threshold, when a mesh in the block was unloaded, when plants in range became resident, soon after a block that lacked meshes).
     /// </summary>
-    void AddFoliageBlock(Vector3 eye, FoliageRenderer foliage)
+    void AddFoliageBlock(Vector3 eye, Vector3? focus, FoliageRenderer foliage)
     {
+        var anchor = FoliageAnchor(eye, focus, out float anchorGap);
         var s = _foliageState;
         float gatherRange = FoliageGatherRange(Casters, Range, foliage);
         float moveLimit = FoliageMoveLimitFor(_foliageCasters.Range);
         bool stale = s.Frame < 0
             || MathF.Abs(gatherRange - _foliageCasters.Range) > MathF.Max(1000f, 0.10f * _foliageCasters.Range)
-            || Vector3.DistanceSquared(eye, s.Eye) > moveLimit * moveLimit
-            || HasDisposedFoliage() || !s.Complete && _frame - s.Frame >= 2 || _foliageCasters.Casters != Casters
+            || Vector3.DistanceSquared(anchor, s.Eye) > moveLimit * moveLimit
+            || HasDisposedFoliage() || HasMissingFoliageStructures() || !s.Complete && _frame - s.Frame >= 2 || _foliageCasters.Casters != Casters
             || _frame - s.Frame >= AppearRebuildFrames && foliage.RayStamp(s.Eye, _foliageCasters.Range) != s.Stamp
             || Casters && MathF.Abs(CasterAngle - _foliageCasters.Angle) > 0.15f * _foliageCasters.Angle;
-        if (stale) RebuildFoliage(eye, foliage);
+        if (stale) RebuildFoliage(anchor, anchorGap, foliage);
 
         foreach (var mesh in _foliageMeshes) foliage.RefreshRayTextures(mesh);
 
@@ -581,7 +691,7 @@ internal sealed unsafe class MetalGiScene : IDisposable
     /// <summary>
     /// Trees, bushes and rocks big enough to matter for the probes, nearest first while the budget lasts.
     /// </summary>
-    void RebuildFoliage(Vector3 eye, FoliageRenderer foliage)
+    void RebuildFoliage(Vector3 anchor, float anchorGap, FoliageRenderer foliage)
     {
         bool sortTop = !_foliageState.Complete;
         int extra = sortTop ? 2048 : 0;
@@ -591,21 +701,21 @@ internal sealed unsafe class MetalGiScene : IDisposable
 
         // The traced sun's trees reach as far as its shadows (clamped to draw reach), nearest first while the budget lasts; the probes' rays are shorter than either.
         float range = FoliageGatherRange(Casters, Range, foliage);
-        ulong stamp = foliage.RayStamp(eye, range);
+        ulong stamp = foliage.RayStamp(anchor, range);
         _raySmallFoliage.Clear();
         if (Casters)
         {
-            foliage.RayInstancesPair(eye, range, FoliageMinSize, SmallFoliageMinSize, CasterAngle,
-                _rayFoliage, FoliageReserve + extra, _raySmallFoliage, SmallFoliageInstances + extra, FoliageMoveLimitFor(range), sortTop);
+            foliage.RayInstancesPair(anchor, range, FoliageMinSize, SmallFoliageMinSize, CasterAngle,
+                _rayFoliage, FoliageReserve + extra, _raySmallFoliage, SmallFoliageInstances + extra, FoliageMoveLimitFor(range) + anchorGap, sortTop);
         }
-        else foliage.RayInstances(eye, range, FoliageMinSize, _rayFoliage, limit: FoliageReserve + extra, sortTop: sortTop);
+        else foliage.RayInstances(anchor, range, FoliageMinSize, _rayFoliage, limit: FoliageReserve + extra, sortTop: sortTop);
 
         bool complete = GatherFoliage(_rayFoliage, TracedSunShaders.Foliage, FoliageReserve);
 
         // The foliage the probes leave out, for the sun alone (a bush casts a shadow as a tree does): the largest on screen first.
         if (Casters) complete &= GatherFoliage(_raySmallFoliage, TracedSunShaders.SmallFoliage, FoliageReserve + SmallFoliageInstances);
 
-        _foliageState = (eye, _frame, stamp, complete);
+        _foliageState = (anchor, _frame, stamp, complete);
         _foliageCasters = (Casters, CasterAngle, range);
     }
 
@@ -644,22 +754,26 @@ internal sealed unsafe class MetalGiScene : IDisposable
     MetalBottomLevel? FoliageEntry(FoliageRayMesh mesh)
     {
         if (_meshes.TryGetValue(mesh.Key, out var entry)) return entry;
-        if (_builds.Count >= MaxBuildsPerFrame) return null;
+        int meshBudget = _frame <= 2 ? MaxBuildsPerFrame : LiveBuildsPerFrame;
+        if (_builds.Count >= meshBudget) return null;
 
         var geometries = new List<MTLAccelerationStructureTriangleGeometryDescriptor>();
         var records = new List<GeometryRecord>();
         var parts = new List<int>();
         var resident = new List<nint>();
+        int triangles = 0;
 
         for (int p = 0; p < mesh.Parts.Length; p++)
         {
             var part = mesh.Parts[p];
             if (part.IndexCount < 3) continue;
 
+            int partTris = part.IndexCount / 3;
+            triangles += partTris;
             var vertices = _ctx.BufferAt(part.Vertices.Handle);
             var indices = _ctx.BufferAt(part.Indices.Handle);
             ulong first = (ulong)part.FirstIndex * 4;
-            geometries.Add(Geometry(vertices, GpuVertex.ObjectSize, indices, first, part.IndexCount / 3, part.AlphaThreshold <= 0));
+            geometries.Add(Geometry(vertices, GpuVertex.ObjectSize, indices, first, partTris, part.AlphaThreshold <= 0));
             records.Add(new GeometryRecord
             {
                 Vertices = vertices.GpuAddress, Indices = indices.GpuAddress + first, Stride = GpuVertex.ObjectSize, AlphaThreshold = part.AlphaThreshold,
@@ -670,7 +784,19 @@ internal sealed unsafe class MetalGiScene : IDisposable
             resident.Add(indices.NativePtr);
         }
 
-        return Keep(mesh.Key, "metal gi foliage", geometries, records, parts, resident, [mesh.Key]);
+        int cost = triangles * 2 + geometries.Count * 2_500;
+        if (_frame > 2 && _blasBuiltAny && cost > _blasCostRemaining)
+        {
+            foreach (var g in geometries) g.Dispose();
+            return null;
+        }
+        var built = Keep(mesh.Key, "metal gi foliage", geometries, records, parts, resident, [mesh.Key]);
+        if (built is not null)
+        {
+            _blasBuiltAny = true;
+            _blasCostRemaining = Math.Max(0, _blasCostRemaining - cost);
+        }
+        return built;
     }
 
     #endregion
@@ -732,7 +858,16 @@ internal sealed unsafe class MetalGiScene : IDisposable
         }
 
         _grass ??= new MetalTracedGrass(_ctx);
-        _grass.Update(_builds, foliage, eye, InteriorCuts, GrassReach);
+        int grassCostBudget = _frame <= 2 ? TracedGrass.MaxBuildTriangles : _blasCostRemaining;
+        int grassCountBudget = _frame <= 2 ? TracedGrass.MaxBuilds
+            : Math.Clamp(_blasCostRemaining / 6000 + (!_blasBuiltAny ? 1 : 0), 0, TracedGrass.MaxBuilds);
+        int spent = _grass.Update(_builds, foliage, eye, InteriorCuts, GrassReach, grassCountBudget, grassCostBudget,
+            allowUrgentOne: !_blasBuiltAny);
+        if (spent > 0)
+        {
+            _blasBuiltAny = true;
+            _blasCostRemaining = Math.Max(0, _blasCostRemaining - spent);
+        }
         _grass.Emit((level, world, mask, options) => Add(level, world, mask, options), _records, Origin, MaxInstances, MaxRecords,
             () => _instances.Count, NoCulling | NotOpaque);
     }
@@ -770,11 +905,15 @@ internal sealed unsafe class MetalGiScene : IDisposable
         if (!(Casters || Characters) || characters is null)
         {
             _people?.Release();
+            _lastCharacterBlasCost = 0;
             return;
         }
 
         _people ??= new MetalTracedCharacters(_ctx);
         _people.Update(_builds, characters, eye, Range, CasterAngle);
+        _lastCharacterBlasCost = _people.Shown > 0
+            ? Math.Min(_people.Shown * 1_500 + (_people.Moved ? 8_000 : 0), 45_000)
+            : 0;
         _people.Emit((level, world, mask, options) => Add(level, world, mask, options), _records, Origin, MaxInstances, MaxRecords,
             () => _instances.Count);
     }
@@ -784,14 +923,22 @@ internal sealed unsafe class MetalGiScene : IDisposable
     #region Top level
 
     /// <summary>
+    /// Last frame in which a character or swaying grass bottom-level structure moved, so every frame-ring slot's top level rebuilds at least once
+    /// after any motion rather than reusing stale bounds on alternate slots.
+    /// </summary>
+    long _movedFrame = -1;
+
+    /// <summary>
     /// The slot's top level over this frame's instances, built again only when they differ from its last build's (or every
     /// <see cref="TopRebuildEvery"/> updates).
     /// </summary>
     void BuildTop(Slot slot)
     {
+        if ((_people?.Moved ?? false) || (_grass?.Moved ?? false)) _movedFrame = _frame;
         var bytes = MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(_instances));
-        bool unchanged = slot.Built is { } built && built.Length == bytes.Length && bytes.SequenceEqual(built);
-        bool same = unchanged && _frame - slot.BuiltFrame < TopRebuildEvery && !(_people?.Moved ?? false) && !(_grass?.Moved ?? false);
+        bool unchanged = slot.Built is { } built && built.Length == bytes.Length && bytes.SequenceEqual(built)
+            && SameBottoms(slot.BuiltBottoms);
+        bool same = unchanged && _frame - slot.BuiltFrame < TopRebuildEvery && slot.BuiltFrame >= _movedFrame;
         if (same) return;
 
         bytes.CopyTo(new Span<byte>((void*)slot.Instances.Contents, MaxInstances * InstanceBytes));
@@ -809,7 +956,31 @@ internal sealed unsafe class MetalGiScene : IDisposable
         _builds.Top(slot.Top, descriptor, slot.Scratch);
         descriptor.Dispose();   // it holds every bottom level it lists: one never released kept the dropped ones allocated
         slot.Built = bytes.ToArray();
+        RememberBottoms(ref slot.BuiltBottoms);
         slot.BuiltFrame = _frame;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="built"/> holds the same bottom-level handles as <see cref="_bottoms"/> in the same order.
+    /// </summary>
+    bool SameBottoms(nint[]? built)
+    {
+        if (built is null || built.Length != _bottoms.Count) return false;
+
+        for (int i = 0; i < built.Length; i++)
+            if (built[i] != _bottoms[i].NativePtr) return false;
+
+        return true;
+    }
+
+    /// <summary>
+    /// Copies this frame's bottom-level handles into <paramref name="built"/> so later frames detect any replaced structure at the same index.
+    /// </summary>
+    void RememberBottoms(ref nint[]? built)
+    {
+        if (built is null || built.Length != _bottoms.Count) built = new nint[_bottoms.Count];
+
+        for (int i = 0; i < _bottoms.Count; i++) built[i] = _bottoms[i].NativePtr;
     }
 
     /// <summary>
@@ -877,6 +1048,11 @@ internal sealed unsafe class MetalGiScene : IDisposable
         public byte[]? Built;
 
         /// <summary>
+        /// The bottom-level handles the top level was last built over, in index order.
+        /// </summary>
+        public nint[]? BuiltBottoms;
+
+        /// <summary>
         /// See <see cref="Built"/>.
         /// </summary>
         public long BuiltFrame;
@@ -922,11 +1098,15 @@ internal sealed unsafe class MetalGiScene : IDisposable
     #region Eviction
 
     /// <summary>
-    /// Drops the structures not in the scene for <see cref="KeepFrames"/> updates (after the frames in flight).
+    /// Drops the structures not in the scene for <see cref="KeepFrames"/> updates (after the frames in flight). A structure the cached foliage
+    /// block still names stays, even on frames that leave the world foliage out.
     /// </summary>
     void Evict()
     {
-        var stale = _meshes.Where(e => _frame - e.Value.LastUsed > KeepFrames).Select(e => e.Key).ToList();
+        var held = new HashSet<MetalBottomLevel>();
+        foreach (var item in _foliage) held.Add(item.Entry);
+
+        var stale = _meshes.Where(e => _frame - e.Value.LastUsed > KeepFrames && !held.Contains(e.Value)).Select(e => e.Key).ToList();
         foreach (var key in stale) Drop(key, _meshes[key]);
     }
 
@@ -935,6 +1115,7 @@ internal sealed unsafe class MetalGiScene : IDisposable
     /// </summary>
     void Drop(object key, MetalBottomLevel entry)
     {
+        _movedFrame = _frame;
         _meshes.Remove(key);
         _ctx.DeferDelete(entry.Dispose);
     }

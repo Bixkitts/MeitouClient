@@ -1,5 +1,7 @@
 using System.Globalization;
 using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Text;
 using Meitou.Data.Ui;
 using Meitou.Game.Building;
 using Meitou.Game.Host;
@@ -7,11 +9,13 @@ using Meitou.Game.Ui.Kit;
 using Meitou.Localisation;
 using Meitou.Simulation;
 using Meitou.Simulation.Bodies;
+using Meitou.Simulation.Movement;
 
 namespace Meitou.Game.Ui.Hud;
 
 /// <summary>
-/// Bottom-left native Meitou HUD Inspector dock (<c>428 x 248</c> logical units).
+/// Bottom-left native Meitou HUD Inspector dock (<c>428 x 248</c> logical units, taller when its placement sets a
+/// <see cref="HudDockPlacement.Height"/>: the body plate takes the extra height, so more stat, mod and medical rows show without scrolling).
 /// Renders Character mode (bounty/status badge, expandable Stats &amp; Vitals drawer, parchment header with optional katana ornament,
 /// left state/stats with two-lane deltas and XP hairlines, right Rib Cage or Clean Bars medical rows)
 /// and, while a building is selected, its panel instead (<see cref="BuildingInspector"/>).
@@ -30,6 +34,11 @@ internal sealed class InspectorDock
     /// Logical height of the inspector dock when the Stats &amp; Vitals drawer is collapsed (<c>38 + 6 + 204</c>).
     /// </summary>
     public const float LogicalHeight = 248f;
+
+    /// <summary>
+    /// Tallest logical height HUD Edit Mode lets the player drag the dock to.
+    /// </summary>
+    public const float MaxLogicalHeight = 1000f;
 
     /// <summary>
     /// Logical height of the parchment header card.
@@ -72,6 +81,78 @@ internal sealed class InspectorDock
     /// The Building / World-Object mode, drawn instead of the character's while a building is selected.
     /// </summary>
     readonly BuildingInspector _building = new();
+
+    /// <summary>
+    /// Cached formatted speed text for <see cref="DrawAdvancedStatsButton"/>.
+    /// </summary>
+    ((int Rounded, SpeedUnit Unit) Key, string Text) _speedCache;
+
+    /// <summary>
+    /// Pre-formatted non-negative integers (<c>0..999</c>) so per-frame stat rows avoid <see cref="int.ToString"/> allocations.
+    /// </summary>
+    static readonly string[] IntStrings = CreateIntStrings(1000);
+
+    /// <summary>
+    /// Pre-formatted positive modifier deltas (<c>+1..+299</c>) so stat rows avoid interpolated string allocations.
+    /// </summary>
+    static readonly string[] PlusDeltaStrings = CreateDeltaStrings("+", 300);
+
+    /// <summary>
+    /// Pre-formatted negative modifier deltas (<c>-1..-299</c>) so stat rows avoid interpolated string allocations.
+    /// </summary>
+    static readonly string[] MinusDeltaStrings = CreateDeltaStrings("-", 300);
+
+    /// <summary>
+    /// Cached formatted tooltip entry paired with its optional header text.
+    /// </summary>
+    sealed record TooltipCacheEntry(string? Text, string Formatted);
+
+    /// <summary>
+    /// Weak-keyed cache mapping immutable snapshot/line tooltip row lists to their formatted multiline strings.
+    /// </summary>
+    static readonly ConditionalWeakTable<IReadOnlyList<(string Key, string Value)>, TooltipCacheEntry> TooltipCache = new();
+
+    /// <summary>
+    /// Reusable tooltip builder used on cache misses in <see cref="FormatTooltip"/>.
+    /// </summary>
+    [ThreadStatic]
+    static StringBuilder? s_tooltipBuilder;
+
+    /// <summary>
+    /// Builds the pre-formatted <c>0..count-1</c> string lookup table.
+    /// </summary>
+    static string[] CreateIntStrings(int count)
+    {
+        var arr = new string[count];
+        for (int i = 0; i < count; i++) arr[i] = i.ToString(CultureInfo.InvariantCulture);
+        return arr;
+    }
+
+    /// <summary>
+    /// Builds the pre-formatted signed delta lookup table (<c>prefix + 1..count-1</c>).
+    /// </summary>
+    static string[] CreateDeltaStrings(string prefix, int count)
+    {
+        var arr = new string[count];
+        arr[0] = "";
+        for (int i = 1; i < count; i++) arr[i] = prefix + i.ToString(CultureInfo.InvariantCulture);
+        return arr;
+    }
+
+    /// <summary>
+    /// Formats an integer value using cached strings for small non-negative values.
+    /// </summary>
+    static string FormatStatInt(int value) =>
+        (uint)value < (uint)IntStrings.Length ? IntStrings[value] : value.ToString(CultureInfo.InvariantCulture);
+
+    /// <summary>
+    /// Formats a stat delta string (<c>+N</c> / <c>-N</c>) using cached strings for common deltas.
+    /// </summary>
+    static string? FormatDelta(int delta) => delta > 0
+        ? (delta < PlusDeltaStrings.Length ? PlusDeltaStrings[delta] : "+" + delta.ToString(CultureInfo.InvariantCulture))
+        : delta < 0
+            ? (-delta < MinusDeltaStrings.Length ? MinusDeltaStrings[-delta] : delta.ToString(CultureInfo.InvariantCulture))
+            : null;
 
     /// <summary>
     /// Live top Y coordinate (framebuffer pixels) of the inspector stack, including open drawer or bounty badge.
@@ -137,7 +218,8 @@ internal sealed class InspectorDock
         float s = baseScale * placement.Scale;
         canvas.Scale = s;
 
-        var bounds = placement.ResolveRect(viewportW, viewportH, LogicalWidth, LogicalHeight, baseScale);
+        float logicalH = ResolvedHeight(placement, viewportH, baseScale);
+        var bounds = placement.ResolveRect(viewportW, viewportH, LogicalWidth, logicalH, baseScale);
         LastBounds = bounds;
         LiveTopY = bounds.Y;
         canvas.Input.RegisterHitArea(bounds);
@@ -147,12 +229,12 @@ internal sealed class InspectorDock
         bool canCache = cacheAllowed && building is null && lead is not null && !player.InfoExpanded && _lastDrawerOpen <= 0.02f
             && drawModSections is null && !hoverGuard.Contains(ptr.X, ptr.Y);
         bool recording = false;
-        if (canCache)
+        if (canCache && lead is not null)
         {
             ulong hash = (uint)HashCode.Combine(
                 System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(player.Session.CurrentSnapshot),
-                lead!.Id,
-                (cleanBars, katanaDecor, statHairlines, colourBars, effectiveStats),
+                lead.Id,
+                (cleanBars, katanaDecor, statHairlines, colourBars, effectiveStats, lead.RunSpeed, player.SpeedUnit),
                 bounds, s, themeHash);
             if (canvas.Renderer.TryReplayOrBeginDock(DockCacheId, hash))
             {
@@ -167,7 +249,7 @@ internal sealed class InspectorDock
         float headH = HeadHeight * s;
         float gap = 6f * s;
         var headR = new UiRect(bounds.X, bounds.Y, bounds.Width, headH);
-        var bodyR = new UiRect(bounds.X, bounds.Y + headH + gap, bounds.Width, BodyHeight * s);
+        var bodyR = new UiRect(bounds.X, bounds.Y + headH + gap, bounds.Width, (BodyHeight + logicalH - LogicalHeight) * s);
 
         using (canvas.Motion.SnapBars(fresh))
         {
@@ -183,6 +265,21 @@ internal sealed class InspectorDock
         }
 
         canvas.Scale = prevScale;
+    }
+
+    /// <summary>
+    /// The dock's logical height at <paramref name="placement"/> in a viewport <paramref name="viewportH"/> tall at base HUD scale
+    /// <paramref name="baseScale"/>: its custom <see cref="HudDockPlacement.Height"/> held to <see cref="LogicalHeight"/>..<see cref="MaxLogicalHeight"/>
+    /// and to the viewport less <see cref="HudDockPlacement.ViewportMargin"/> (as HUD Edit Mode's resize is), so a height saved on a taller screen or at a smaller
+    /// scale still fits; else <see cref="LogicalHeight"/>.
+    /// </summary>
+    public static float ResolvedHeight(HudDockPlacement placement, float viewportH, float baseScale)
+    {
+        if (placement.Height is not { } h) return LogicalHeight;
+
+        float dockScale = MathF.Max(0.1f, baseScale * placement.Scale);
+        float fits = (viewportH - HudDockPlacement.ViewportMargin * baseScale) / dockScale;
+        return Math.Clamp(h, LogicalHeight, MathF.Max(LogicalHeight, MathF.Min(MaxLogicalHeight, fits)));
     }
 
     #endregion
@@ -282,6 +379,27 @@ internal sealed class InspectorDock
     }
 
     /// <summary>
+    /// Shows the faction's visible players alongside the drawer title, with the full list on hover.
+    /// </summary>
+    static void DrawPlayers(KitCanvas canvas, PlayerInterface player, int faction, UiRect row, float titleW, float s)
+    {
+        var (names, count, _) = player.StealthView.FactionPlayers(faction);
+        if (count == 0) return;
+
+        float available = row.Width - titleW - 12f * s;
+        if (available <= 0f) return;
+
+        string text = count == 1 ? Loc.Tr("Player: {1}", names) : Loc.Tr("Players: {1}", names);
+        float px = 12f * s;
+        string shown = canvas.Renderer.FitText(text, available, px);
+        float width = canvas.Renderer.MeasureText(shown, px);
+        var bounds = new UiRect(row.X + row.Width - width, row.Y, width, row.Height);
+        canvas.Renderer.DrawText(shown, bounds.X, bounds.Y, px, canvas.Tokens.PaperLight);
+
+        if (shown != text) canvas.Input.Interact(KitMotion.Id(0x13D1u), bounds, text);
+    }
+
+    /// <summary>
     /// Draws the expandable <c>Stats &amp; Vitals</c> (<c>xp-popout</c>) content: 4 XP rate bars + 3-column vitals strip.
     /// </summary>
     void DrawVitalsDrawerContent(KitCanvas canvas, PlayerInterface player, CharacterSnapshot lead, ExtendedStats ext, UiRect r, float s)
@@ -291,7 +409,10 @@ internal sealed class InspectorDock
         float innerW = r.Width - padX * 2f;
 
         var headRow = new UiRect(r.X + padX, y, innerW, 15f * s);
-        canvas.Renderer.DrawText(Loc.Tr("Stats & Vitals"), headRow.X, headRow.Y, 12f * s, canvas.Tokens.BrassLight, 0.8f * s, uppercase: true);
+        float titleW = canvas.Renderer.DrawText(Loc.Tr("Stats & Vitals"), headRow.X, headRow.Y, 12f * s, canvas.Tokens.BrassLight,
+            0.8f * s, uppercase: true);
+        if (lead.IsPlayer) DrawPlayers(canvas, player, lead.Faction, headRow, titleW, s);
+
         y += 19f * s;
 
         var extLines = HudPanels.ExtendedLines(lead, player.SpeedUnit);
@@ -313,7 +434,7 @@ internal sealed class InspectorDock
         y += cellH + 7f * s;
 
         // 3-column vitals strip
-        float runDisplay = ConvertSpeed(ext.RunSpeed, player.SpeedUnit);
+        float runDisplay = ConvertSpeed(ShownSpeed(lead, ext), player.SpeedUnit);
         string unitLbl = player.SpeedUnit == SpeedUnit.Kmh ? "km/h" : "mph";
         canvas.Rule(r.X + padX, y, innerW, soft: true);
         y += 5f * s;
@@ -341,7 +462,11 @@ internal sealed class InspectorDock
 
         var line = HudPanels.SkillLine(skill, player.SpeedUnit);
         float progress = MeitouStatsWindow.ReadStat(lead, skill.Stat).XpFrac;
-        string value = ((int)skill.Value).ToString(CultureInfo.InvariantCulture);
+
+        // The Faithful line's value is the sim's level rounded as the original does; this cell sits above the trained level's progress bar
+        // and the tooltip's Total (truncated), so a stat's level shows truncated as the stat rows do (23.6 reads 23, not 24).
+        float level = skill.Terms is { } terms ? terms.Total : skill.Value;
+        string value = ((int)level).ToString(CultureInfo.InvariantCulture);
         DrawXpCell(canvas, id, r, HudPanels.WithoutColon(line.Label), value, progress, s, FormatTooltip(line.Tooltip, line.TooltipRows));
     }
 
@@ -368,8 +493,10 @@ internal sealed class InspectorDock
             : ("", null, "");
         bool isBadHealth = healthCol == PlayerInterface.BadColour;
 
-        DrawHeaderCard(canvas, headR, s, player.ShownName(lead, ShownPlace.Panel), player.ShownFactionName(lead.Faction),
+        string? faction = player.ShownFactionName(lead.Faction);
+        var link = DrawHeaderCard(canvas, headR, s, player.ShownName(lead, ShownPlace.Panel), faction,
             healthText, isBadHealth, healthTip, katanaDecor);
+        if (link.Width > 0 && lead.Faction >= 0) DrawFactionLink(canvas, player, lead.Faction, faction, link, s);
 
         // Unified rust body plate
         canvas.Plate(bodyR, tileOffset: new Vector2(-280f, -270f));
@@ -449,7 +576,7 @@ internal sealed class InspectorDock
         {
             var st = stats![i];
             var (valueStr, delta, xpFrac) = StatRow(lead, st, effectiveStats);
-            string? deltaStr = delta > 0 ? $"+{delta}" : delta < 0 ? $"{delta}" : null;
+            string? deltaStr = FormatDelta(delta);
             canvas.TwoLaneStatRow(new UiRect(x, rowY, w, rowDrawH), HudPanels.WithoutColon(Loc.Tr(st.Label)), valueStr,
                 deltaStr, delta > 0, hasAnyDelta, xpFrac, FormatTooltip(null, st.Tip), statHairlines, colourValue: effectiveStats);
             rowY += rowStep;
@@ -514,28 +641,34 @@ internal sealed class InspectorDock
             int value = (int)line.Value;
             int delta = value - (int)line.Base;
             float xp = line.Stat is { } effStat ? MeitouStatsWindow.ReadStat(lead, effStat).XpFrac : line.Base - MathF.Floor(line.Base);
-            return (value.ToString(CultureInfo.InvariantCulture), delta, xp);
+            return (FormatStatInt(value), delta, xp);
         }
 
         if (line.Stat is not { } stat)
-            return (((int)line.Base).ToString(CultureInfo.InvariantCulture), (int)line.Value - (int)line.Base, line.Base - MathF.Floor(line.Base));
+            return (FormatStatInt((int)line.Base), (int)line.Value - (int)line.Base, line.Base - MathF.Floor(line.Base));
 
         var (_, baseInt, statDelta, xpFrac, _) = MeitouStatsWindow.ReadStat(lead, stat);
-        return (baseInt.ToString(CultureInfo.InvariantCulture), statDelta, xpFrac);
+        return (FormatStatInt(baseInt), statDelta, xpFrac);
     }
 
     /// <summary>
     /// Draws the bottom speed / Advanced stats toggle button with a left-aligned speed readout,
     /// centered "Advanced stats" label, and the right-aligned vanilla expand icon.
     /// </summary>
-    static void DrawAdvancedStatsButton(KitCanvas canvas, PlayerInterface player, CharacterSnapshot lead, UiRect btnR, float s, bool dropDown)
+    void DrawAdvancedStatsButton(KitCanvas canvas, PlayerInterface player, CharacterSnapshot lead, UiRect btnR, float s, bool dropDown)
     {
         var (clicked, hovered, pressed, drawR, textCol) = canvas.ForgedButtonFrame(
             KitMotion.Id(0x130u), btnR, selected: player.InfoExpanded, tooltip: Loc.Tr("Toggle Stats & Vitals drawer"));
 
-        float spd = lead.Hud?.Extended is { } ext ? ConvertSpeed(ext.RunSpeed, player.SpeedUnit) : 0f;
-        string unit = player.SpeedUnit == SpeedUnit.Kmh ? "km/h" : "mph";
-        string speedText = string.Format(CultureInfo.InvariantCulture, "{0} {1}", (int)MathF.Round(spd), unit);
+        float spd = lead.Hud?.Extended is { } ext ? ConvertSpeed(ShownSpeed(lead, ext), player.SpeedUnit) : 0f;
+        int roundedSpd = (int)MathF.Round(spd);
+        var speedKey = (roundedSpd, player.SpeedUnit);
+        if (_speedCache.Text is null || _speedCache.Key != speedKey)
+        {
+            string unit = player.SpeedUnit == SpeedUnit.Kmh ? "km/h" : "mph";
+            _speedCache = (speedKey, string.Format(CultureInfo.InvariantCulture, "{0} {1}", roundedSpd, unit));
+        }
+        string speedText = _speedCache.Text;
 
         float fontPx = 10.5f * s;
         float marginX = 7f * s;
@@ -590,7 +723,9 @@ internal sealed class InspectorDock
             var ribHoles = canvas.Renderer.Atlas.RibHoles ?? RibHoles;
             float ribPadLeft = 6f * s, ribPadRight = 14f * s, ribPadY = 5f * s;
             float ribValW = 34f * s;
-            var ribR = new UiRect(r.X + ribPadLeft, r.Y + ribPadY, r.Width - ribPadLeft - ribPadRight - ribValW - 4f * s, r.Height - ribPadY * 2f);
+            // The rib cage keeps its drawn height in a taller dock: stretched, its bars and bones would no longer match.
+            float ribH = MathF.Min(r.Height, BodyHeight * s) - ribPadY * 2f;
+            var ribR = new UiRect(r.X + ribPadLeft, r.Y + ribPadY, r.Width - ribPadLeft - ribPadRight - ribValW - 4f * s, ribH);
             float ribTrackX = ribR.X + ribR.Width * (16f / 285f);
             float ribTrackW = ribR.Width * (258f / 285f);
             float ribValX = ribR.X + ribR.Width + 4f * s;
@@ -629,7 +764,9 @@ internal sealed class InspectorDock
         var listR = new UiRect(r.X + padLeft, r.Y + padY, r.Width - padLeft - padRight, r.Height - padY * 2f);
         var medScrollArea = listR with { Width = listR.Width + padRight };
         float rowH = 17f * s;
-        float gap = _medicalRows.Count <= 9 ? (listR.Height - _medicalRows.Count * rowH) / Math.Max(1, _medicalRows.Count - 1) : 3f * s;
+        // Up to 9 rows spread over the default body's height; a taller dock shows more rows at the same spacing instead of spreading them further.
+        float spreadH = MathF.Min(listR.Height, BodyHeight * s - padY * 2f);
+        float gap = _medicalRows.Count <= 9 ? (spreadH - _medicalRows.Count * rowH) / Math.Max(1, _medicalRows.Count - 1) : 3f * s;
         float contentH = _medicalRows.Count * (rowH + MathF.Max(gap, 3f * s));
         ulong medScrollId = KitMotion.Id(0x145u);
         float scroll = canvas.Input.Scroll(medScrollId, medScrollArea, contentH, barPadY: 2f * s, barHitW: padRight);
@@ -659,7 +796,7 @@ internal sealed class InspectorDock
     /// Draws the inspector parchment header card (optional katana ornament, name, owner/faction subtitle, and right-aligned status text with tooltip),
     /// shared between character mode and building mode.
     /// </summary>
-    internal static void DrawHeaderCard(KitCanvas canvas, UiRect headR, float s, string titleText, string? subtitle,
+    internal static UiRect DrawHeaderCard(KitCanvas canvas, UiRect headR, float s, string titleText, string? subtitle,
         string statusText, bool statusBad, string? statusTooltip, bool katanaDecor = false)
     {
         canvas.PaperCard(headR);
@@ -681,6 +818,7 @@ internal sealed class InspectorDock
         float nameY = headR.Y + (headR.Height - canvas.Renderer.LineHeight(namePx)) * 0.5f;
         float nameW = canvas.Renderer.DrawText(name, headR.X + padX, nameY, namePx, ink);
 
+        UiRect subtitleBounds = default;
         if (!string.IsNullOrEmpty(subtitle))
         {
             float subMaxW = nameMaxW - nameW - 8f * s;
@@ -688,7 +826,9 @@ internal sealed class InspectorDock
             {
                 string fittedSub = canvas.Renderer.FitText(subtitle, subMaxW, subPx);
                 float subY = headR.Y + (headR.Height - canvas.Renderer.LineHeight(subPx)) * 0.5f + 1f * s;
-                canvas.Renderer.DrawText(fittedSub, headR.X + padX + nameW + 8f * s, subY, subPx, ink with { W = 0.72f });
+                float subX = headR.X + padX + nameW + 8f * s;
+                float subW = canvas.Renderer.DrawText(fittedSub, subX, subY, subPx, ink with { W = 0.72f });
+                subtitleBounds = new UiRect(subX, subY, subW, canvas.Renderer.LineHeight(subPx));
             }
         }
 
@@ -703,6 +843,23 @@ internal sealed class InspectorDock
                 canvas.Input.HoveredRect = statusR;
             }
         }
+
+        return subtitleBounds;
+    }
+
+    /// <summary>
+    /// Underlines the displayed faction in parchment ink and opens its relation row.
+    /// </summary>
+    static void DrawFactionLink(KitCanvas canvas, PlayerInterface player, int faction, string? name, UiRect link, float s)
+    {
+        var hit = canvas.Input.Interact(KitMotion.Id(0x13D0u, faction), link, name);
+        var ink = canvas.Tokens.Secondary with { W = hit.Hovered ? 1f : 0.72f };
+        canvas.Renderer.Rect(new UiRect(link.X, link.Y + link.Height - s, link.Width, MathF.Max(1f, s)), ink);
+
+        if (!hit.Clicked) return;
+
+        player.FactionWindow.InspectorTarget = faction;
+        CommandDock.OpenOverviewTab(player, FactionWindow.FactionTab);
     }
 
     /// <summary>
@@ -718,16 +875,20 @@ internal sealed class InspectorDock
     }
 
     /// <summary>
-    /// Converts a <see cref="PlayerInterface.MedicalRow"/> into a <see cref="MedicalBarSpec"/>.
+    /// Converts a <see cref="PlayerInterface.MedicalRow"/> into a <see cref="MedicalBarSpec"/>, its value without the colour tags the kit draws as
+    /// text. The stunned cap fills the bar past the red, on a row whose red is above 0.001 (Hunger while below 1, a character mod meter with a red).
+    /// A row with a red at or below 0.001 (Blood, a building's row, a building mod's bar, a mod object's Condition bar) gets none, except a body
+    /// part, which always does: a part stunned to or past its maximum (a negative red) shows the stunned skin across the whole bar, as the
+    /// original's Grey layer (docs/game/ui-screens.md), not an empty track.
     /// </summary>
     internal static MedicalBarSpec ToSpec(PlayerInterface.MedicalRow row)
     {
-        float wearCap = row.Red > 0.001f ? Math.Clamp(1f - row.Red, 0f, 1f) : 0f;
+        float wearCap = row.BodyPart || row.Red > 0.001f ? Math.Clamp(1f - row.Red, 0f, 1f) : 0f;
         string rate = row.Arrows.Trim();
         bool badRate = rate.Contains('<') || rate.Contains('!');
         return new MedicalBarSpec(
             Label: row.Robot ? $"{row.Name} [R]" : row.Name,
-            ValueText: row.Value,
+            ValueText: MeitouControlPainter.StripTags(row.Value),
             LifeFrac: Math.Clamp(row.Green, 0f, 1f),
             HealedFrac: Math.Clamp(row.Yellow, 0f, 1f),
             HurtFrac: Math.Clamp(row.Red, 0f, 1f),
@@ -742,6 +903,18 @@ internal sealed class InspectorDock
     }
 
     /// <summary>
+    /// The speed shown for <paramref name="lead"/> in world units per second: the top run speed (<see cref="ExtendedStats.RunSpeed"/>), capped by the
+    /// active Walk or Jog movement mode (<see cref="SpeedMode.Cap"/>) for player and selected characters.
+    /// </summary>
+    static float ShownSpeed(CharacterSnapshot lead, ExtendedStats ext)
+    {
+        if (!lead.IsPlayer && !lead.Selected) return ext.RunSpeed;
+
+        float walkSpeed = CharacterAssembly.WalkSpeed(lead.DrawnLook()?.Race);
+        return MathF.Min(ext.RunSpeed, SpeedMode.Cap(lead.RunSpeed, walkSpeed));
+    }
+
+    /// <summary>
     /// Converts simulation run speed to player-chosen units (<c>mph</c> or <c>km/h</c>).
     /// </summary>
     static float ConvertSpeed(float raw, SpeedUnit unit) => raw * (unit == SpeedUnit.Kmh ? 0.36f : 0.22369362f);
@@ -753,7 +926,10 @@ internal sealed class InspectorDock
     {
         if (rows is { Count: > 0 })
         {
-            var sb = new System.Text.StringBuilder();
+            if (TooltipCache.TryGetValue(rows, out var cached) && cached.Text == text) return cached.Formatted;
+
+            var sb = s_tooltipBuilder ??= new StringBuilder();
+            sb.Clear();
             if (!string.IsNullOrEmpty(text)) sb.Append(text).Append('\n');
             for (int i = 0; i < rows.Count; i++)
             {
@@ -762,7 +938,10 @@ internal sealed class InspectorDock
                 if (!string.IsNullOrEmpty(rows[i].Value)) sb.Append('\t').Append(rows[i].Value);
             }
 
-            return sb.ToString();
+            string formatted = sb.ToString();
+            sb.Clear();
+            TooltipCache.AddOrUpdate(rows, new TooltipCacheEntry(text, formatted));
+            return formatted;
         }
 
         return string.IsNullOrEmpty(text) ? null : text;

@@ -3,8 +3,10 @@ using Meitou.Data.World;
 using Meitou.Game.Building;
 using Meitou.Game.Host.WorldSync;
 using Meitou.Game.Rendering.Objects;
+using Meitou.Localisation;
 using Meitou.Simulation;
 using Meitou.Simulation.Construction;
+using Meitou.Simulation.Population;
 
 namespace Meitou.Game.Editor;
 
@@ -30,6 +32,10 @@ sealed class LevelEditorHost(GameHost host)
     /// </summary>
     internal IReadOnlyDictionary<ZoneCoordinate, byte[]>? PendingLevelEdits;
     /// <summary>
+    /// The editor's other files of the game save just loaded (<see cref="SaveGame.LevelEditorFiles"/>), until then too.
+    /// </summary>
+    internal IReadOnlyDictionary<string, byte[]>? PendingEditorFiles;
+    /// <summary>
     /// The level data's buildings by key (for the level data and revision they were read from), to find one to clear.
     /// </summary>
     (WorldLevelData Levels, int Revision, Dictionary<string, BuildingPlacement> ByKey)? _levelPlacements;
@@ -42,6 +48,85 @@ sealed class LevelEditorHost(GameHost host)
     /// The level editor's moves of buildings (the Transform window's).
     /// </summary>
     internal LevelEditorMoves Moves => _moves ??= new(host, this);
+
+    /// <summary>
+    /// The level editor's "Fix stuff" (made on first use).
+    /// </summary>
+    LevelEditorFixes? _fixes;
+
+    /// <summary>
+    /// The level editor's "Fix stuff".
+    /// </summary>
+    internal LevelEditorFixes Fixes => _fixes ??= new(host, this);
+
+    /// <summary>
+    /// The mod the level editor saves into (made on first use).
+    /// </summary>
+    LevelEditorMod? _mod;
+
+    /// <summary>
+    /// The mod the level editor saves into.
+    /// </summary>
+    internal LevelEditorMod Mod => _mod ??= new(host, this);
+
+    /// <summary>
+    /// The level editor's Terrain Features (made on first use).
+    /// </summary>
+    LevelEditorFeatures? _features;
+
+    /// <summary>
+    /// The level editor's Terrain Features.
+    /// </summary>
+    internal LevelEditorFeatures Features => _features ??= new(host, this);
+
+    /// <summary>
+    /// The level editor's Terrain Fog (made on first use).
+    /// </summary>
+    LevelEditorFog? _fog;
+
+    /// <summary>
+    /// The level editor's Terrain Fog.
+    /// </summary>
+    internal LevelEditorFog Fog => _fog ??= new(host, this);
+
+    /// <summary>
+    /// The level editor's Town Placement (made on first use).
+    /// </summary>
+    LevelEditorTowns? _towns;
+
+    /// <summary>
+    /// The level editor's Town Placement.
+    /// </summary>
+    internal LevelEditorTowns Towns => _towns ??= new(host, this);
+
+    /// <summary>
+    /// The level editor's building layouts (made on first use).
+    /// </summary>
+    LevelEditorLayouts? _layouts;
+
+    /// <summary>
+    /// The level editor's building layouts.
+    /// </summary>
+    internal LevelEditorLayouts Layouts => _layouts ??= new(host, this);
+
+    /// <summary>
+    /// The level editor's Navmesh Tools (made on first use).
+    /// </summary>
+    LevelEditorRoads? _roads;
+
+    /// <summary>
+    /// The level editor's Navmesh Tools (sector rebuild, roads and foliage removal).
+    /// </summary>
+    internal LevelEditorRoads Roads => _roads ??= new(host, this);
+
+    /// <summary>
+    /// The population data of the next world: the game's with the towns, roads and layouts of the save it is loaded from (null: a new game). The
+    /// running world keeps its own.
+    /// </summary>
+    internal PopulationData ForNextWorld(PopulationData data, SaveGame? save) =>
+        Layouts.ForNextWorld(
+            Roads.ForNextWorld(Towns.ForNextWorld(data, save?.LevelEditorFiles), save?.LevelEditorFiles),
+            save?.LevelEdits, save?.LevelEditorFiles);
 
     /// <summary>
     /// Opens the level editor's top bar from the F10 menu's Tools, closing the menu. On a server replica, only admins
@@ -61,11 +146,37 @@ sealed class LevelEditorHost(GameHost host)
     }
 
     /// <summary>
+    /// First-time Shift+F12 notice explaining where to open the level editor (<paramref name="debugMenuKey"/> -&gt; Tools) and recommending the
+    /// Meitou UI for player-built buildings; dismissed with Enter or Ok. Returns <see langword="true"/> when shown.
+    /// </summary>
+    internal bool ShowShiftF12Hint(string debugMenuKey)
+    {
+        if (host.Config.LevelEditorShortcutHintSeen || !host.Player.UiVisible || host.Player.TitleOpen || host.Player.ModalOpen)
+            return false;
+
+        host.Config.LevelEditorShortcutHintSeen = true;
+        host.Config.Save();
+
+        string text = Loc.Tr(
+            "The level editor is now in {1} -> Tools -> Level editor.\n\n"
+            + "For player-built buildings, try using the Meitou UI first for the 3D move/rotate gizmo in Buildings mode, "
+            + "or click any building with the editor bar open for the Transform window.\n\n"
+            + "Press Enter to close.",
+            debugMenuKey);
+        host.Player.PlainMessageBox(Loc.Mark("Level editor"), text, large: true);
+        host.Player.UpdateMenuPause();
+        return true;
+    }
+
+    /// <summary>
     /// The services the level editor's bar runs on: placing, the edits so far, clearing, the cleared test and the save, all on this world's edits.
     /// </summary>
     internal LevelEditorServices MakeLevelEditorServices() => new()
     {
         ModName = LevelEdits.ModName,
+        ChosenMod = () => Mod.Name,
+        ModNames = () => Mod.Names,
+        ChooseMod = Mod.Choose,
         Place = LevelPlace,
         Added = () =>
         {
@@ -75,12 +186,70 @@ sealed class LevelEditorHost(GameHost host)
         Clear = key => LevelClear(key),
         ClearPlayerBuilding = LevelClearPlayerBuilding,
         IsCleared = key => _levelEditsWorld == host.Session.Epoch && LevelEdits.IsCleared(key),
-        Save = LevelSave,
-        Inspect = key => host.Replica is null ? Moves.Inspect(key) : null,
-        Move = (key, position, rotation) => host.Replica is null ? Moves.Move(key, position, rotation) : null,
-        Revert = key => host.Replica is null ? Moves.Revert(key) : null,
+        Save = Mod.Save,
+        Fix = host.Replica is null ? Fixes.Run : null,
+        Inspect = InspectObject,
+        Move = MoveObject,
+        PlaceRecord = (_, record, at) => Features.Place(record, at),
+        RecordParts = Features.Parts,
+        PickFeature = Features.Pick,
+        CopyFeature = Features.Copy,
+        DeleteFeature = Features.Delete,
+        FeatureScale = Features.ScaleOf,
+        MoveFeature = (key, pos, rot, scale) => Features.Move(key, pos, rot, scale),
+        FeatureOf = Features.SnapshotOf,
+        RestoreFeature = Features.PlaceExact,
+        DuplicateFeature = Features.Duplicate,
+        FeatureOutline = Features.OutlineOf,
+        PreviewBuilding = (key, to) => host.Replica is null ? Moves.PreviewParts(key, to) : null,
+        ParentRotation = ParentRotationOf,
+        Fog = Fog,
+        Towns = host.Replica is null ? Towns : null,
+        Layouts = host.Replica is null ? Layouts : null,
+        Roads = host.Replica is null ? Roads : null,
+        Revert = key => LevelEditorFeatures.IsFeature(key) ? Features.Revert(key) : host.Replica is null ? Moves.Revert(key) : null,
         Ground = (x, z) => host.ActiveGround(x, z),
     };
+
+    /// <summary>
+    /// The world rotation of a level building matching <paramref name="parentId"/> near <paramref name="near"/> (for <c>PARENT</c> axis mode on
+    /// furniture inside purchased or town buildings); null when none matches.
+    /// </summary>
+    System.Numerics.Quaternion? ParentRotationOf(string parentId, System.Numerics.Vector3 near)
+    {
+        if (host.Scene.Objects is not { } objects) return null;
+
+        var byKey = LevelBuildingsByKey(objects);
+        if (byKey.TryGetValue(parentId, out var direct)) return direct.Rotation;
+
+        return byKey.Values.Where(b => b.InstanceId == parentId).MinBy(b => ConstructionSystem.DistanceXz(b.Position, near))?.Rotation;
+    }
+
+    /// <summary>
+    /// A building, map feature or fog handle for the Transform window; null when there is none.
+    /// </summary>
+    LevelTransform? InspectObject(string key)
+    {
+        if (LevelEditorFeatures.IsFeature(key)) return Features.Inspect(key);
+        if (LevelEditorFog.IsFog(key)) return Fog.Inspect();
+        if (host.Replica is not null) return null;
+        if (LevelEditorLayouts.IsPiece(key)) return Layouts.Inspect(key);
+
+        return Moves.Inspect(key);
+    }
+
+    /// <summary>
+    /// Stands a building, map feature or fog handle elsewhere for the Transform window; its key afterwards, null when there is none.
+    /// </summary>
+    string? MoveObject(string key, System.Numerics.Vector3 position, System.Numerics.Quaternion rotation)
+    {
+        if (LevelEditorFeatures.IsFeature(key)) return Features.Move(key, position, rotation);
+        if (LevelEditorFog.IsFog(key)) return Fog.Move(position, rotation) ? key : null;
+        if (host.Replica is not null) return null;
+        if (LevelEditorLayouts.IsPiece(key)) return Layouts.Move(key, position, rotation) ? key : null;
+
+        return Moves.Move(key, position, rotation);
+    }
 
     /// <summary>
     /// A loaded save or a new game replaces the world: the edits of the old one are taken out of the level data, the renderer, the navmesh and the
@@ -92,6 +261,16 @@ sealed class LevelEditorHost(GameHost host)
     {
         if (_levelEditsWorld == host.Session.Epoch) return;
         _levelEditsWorld = host.Session.Epoch;
+        host.Player.LevelEditorPanel.WorldReplaced();
+
+        // First of all: the buildings put back below go to the towns the new world has.
+        var levelFile = PendingEditorFiles?.GetValueOrDefault(LevelEditorTowns.FileName);
+        Towns.FollowWorld(levelFile);
+        Roads.FollowWorld(levelFile);
+
+        // Then the layouts, whose names the buildings put back below are laid out by.
+        Layouts.FollowWorld(PendingLevelEdits, PendingEditorFiles?.GetValueOrDefault(LevelEditorLayouts.FileName));
+
         // The level data (and the town lists of the shared population data) outlive the world: take the edits back out of them.
         if (host.Scene.Objects is { } objects)
         {
@@ -112,7 +291,10 @@ sealed class LevelEditorHost(GameHost host)
                 TownPlaced(townBuilder, cleared);
             }
             Moves.Forget(objects, townBuilder);
+            Fixes.Forget(objects);
         }
+        Features.ClearKeys();
+        Fog.ClearHandle();
         foreach (var cleared in LevelEdits.Cleared) host.ObjectSpace?.SetCleared(cleared, false);
         LevelEdits.Forget();
     }
@@ -152,21 +334,55 @@ sealed class LevelEditorHost(GameHost host)
                 if (LevelClear(key)) cleared++;
             foreach (var move in moves)
                 if (Moves.Replay(move)) moved++;
+            Fixes.Replay(objects, zone, bytes);
         }
         Console.WriteLine($"level     replayed {placed} placed, {cleared} cleared and {moved} moved buildings from the save");
     }
 
     /// <summary>
+    /// The edits a loaded game save holds, the zones' and the other files', put back once the host has met the new world. Map feature and fog
+    /// overrides are loaded by <c>SaveLoader</c> into <c>World</c> and synchronized through <c>BuildingSync</c>.
+    /// </summary>
+    internal void ReplayPending()
+    {
+        if (PendingLevelEdits is { Count: > 0 } edits) ReplayLevelEdits(edits);
+        PendingLevelEdits = null;
+        PendingEditorFiles = null;
+    }
+
+    /// <summary>
     /// Puts the session's edits into a game save being captured (the world they belong to is the one saved); a save of a session with none holds
-    /// none.
+    /// none. Preserves <c>features.dat</c> and <c>fogfeatures.dat</c> written from <c>World</c> by <c>SaveCapture</c>.
     /// </summary>
     internal void WriteLevelEdits(SaveGame game)
     {
+        var savedFeatures = game.LevelEditorFiles.GetValueOrDefault(LevelEditorFeatures.FileName);
+        var savedFog = game.LevelEditorFiles.GetValueOrDefault(LevelEditorFog.FileName);
         game.LevelEdits.Clear();
-        if (_levelEditsWorld != host.Session.Epoch || LevelEdits.IsEmpty || host.Scene.Objects is not { } objects) return;
+        game.LevelEditorFiles.Clear();
+        if (savedFeatures is not null) game.LevelEditorFiles[LevelEditorFeatures.FileName] = savedFeatures;
+        if (savedFog is not null) game.LevelEditorFiles[LevelEditorFog.FileName] = savedFog;
+        if (_levelEditsWorld != host.Session.Epoch || host.Scene.Objects is not { } objects) return;
+
+        if (savedFeatures is null && Features.Edited) game.LevelEditorFiles[LevelEditorFeatures.FileName] = Features.Snapshot();
+        if (savedFog is null && Fog.Edited) game.LevelEditorFiles[LevelEditorFog.FileName] = Fog.Snapshot();
+        if (Towns.Edited || Roads.Edited) game.LevelEditorFiles[LevelEditorTowns.FileName] = WriteLevelData(null);
+        if (Layouts.Edits.HasWorking) game.LevelEditorFiles[LevelEditorLayouts.FileName] = Layouts.Edits.Write();
+        if (LevelEdits.IsEmpty) return;
+
         foreach (var (zone, bytes) in LevelEdits.Snapshot(objects.Levels, id => host.Scene.Database?.Find(id)?.Name ?? id, host.Scene.Database))
             game.LevelEdits[zone] = bytes;
     }
+
+    /// <summary>
+    /// Writes edited towns and roads together into one <c>leveldata.level</c> over <paramref name="earlier"/> (a mod's own; null: none).
+    /// </summary>
+    internal byte[] WriteLevelData(Data.Fcs.FcsFile? earlier) =>
+        LevelTownEdits.WriteLevelData(earlier, host.SaveLevels!, (file, containers) =>
+        {
+            if (Towns.Edited) Towns.PutInto(file, containers);
+            if (Roads.Edited) Roads.PutInto(file);
+        });
 
     /// <summary>
     /// The level data's buildings by key (made again when the level data changed).
@@ -194,6 +410,12 @@ sealed class LevelEditorHost(GameHost host)
     internal void LevelPlace(IReadOnlyList<QueuedGhost> ghosts)
     {
         if (ghosts.Count == 0) return;
+
+        if (host.Player.LevelEditorPanel.Layout.EditedBuilding is { } edited)
+        {
+            Layouts.Add(edited, ghosts);
+            return;
+        }
 
         bool ruin = host.Player.LevelEditorPanel.PlaceAsRuin;
         bool townOwned = host.Player.LevelEditorPanel.PlaceTownOwned;
@@ -312,36 +534,20 @@ sealed class LevelEditorHost(GameHost host)
         foreach (var b in snapshot.Buildings)
             if (b.Id == parent && b.Owner == playerFaction) return true;
 
-        var zone = WorldLayout.ZoneOf(near.X, near.Z);
-        if (snapshot.OwnedTownBuildings.Contains(parent) || snapshot.OwnedTownBuildings.Contains(BuildingKey.Of(zone, parent)))
-            return true;
+        if (snapshot.OwnedTownBuildings.Contains(parent)) return true;
 
-        if (host.PopData is not { } pop) return false;
+        var pop = host.PopData;
+        if (pop?.NearestBuilding(parent, near)?.Building is not { } house)
+            return snapshot.OwnedTownBuildings.Contains(BuildingKey.Of(WorldLayout.ZoneOf(near.X, near.Z), parent));
 
-        string playerFactionId = playerFaction < pop.Factions.Count ? pop.Factions[playerFaction].Id : "";
-        string? nearestKey = null;
-        string? nearestOwner = null;
-        float bestDist = float.MaxValue;
-        foreach (var site in pop.Sites)
-        {
-            string? townOwner = pop.FactionOfSite(site.Index) is >= 0 and var f && f < pop.Factions.Count
-                ? pop.Factions[f].Id : null;
-            foreach (var b in site.Buildings)
-            {
-                if (b.InstanceId != parent) continue;
-                float d = ConstructionSystem.DistanceXz(b.Position, near);
-                if (d < bestDist)
-                {
-                    bestDist = d;
-                    nearestKey = b.Key;
-                    nearestOwner = b.OwnerFactionId ?? townOwner;
-                }
-            }
-        }
+        if (snapshot.OwnedTownBuildings.Contains(house.Key)) return true;
+        if (playerFaction < 0 || playerFaction >= pop.Factions.Count) return false;
 
-        return nearestKey is not null
-            && (snapshot.OwnedTownBuildings.Contains(nearestKey)
-                || (playerFactionId.Length > 0 && nearestOwner == playerFactionId));
+        string player = pop.Factions[playerFaction].Id;
+        if (house.OwnerFactionId is { } owner) return owner == player;
+
+        var town = pop.Sites.First(s => s.Buildings.Any(b => b.Key == house.Key));
+        return pop.FactionOfSite(town.Index) is >= 0 and var f && f < pop.Factions.Count && pop.Factions[f].Id == player;
     }
 
     /// <summary>
@@ -390,13 +596,15 @@ sealed class LevelEditorHost(GameHost host)
     /// The simulation side of a placed building: made a <see cref="TownBuilding"/> as the boot pass makes every level building and handed to the
     /// simulation, which adds it to its town's list and registers its doors, beds, fixtures, item slots and sight like a loaded one's. A building no
     /// town takes is in no list, as a loaded one outside every town is not. A building the editor moved names its key before (<paramref
-    /// name="movedFrom"/>): the simulation replaces that one with it, its containers keeping their contents. Returns whether a town took it.
+    /// name="movedFrom"/>): the simulation replaces that one with it, its containers keeping their contents, those of <paramref name="pieces"/> when its
+    /// layouts changed. Returns whether a town took it.
     /// </summary>
-    internal bool TownPlaced(TownBuildingBuilder? builder, BuildingPlacement placement, string? movedFrom = null)
+    internal bool TownPlaced(TownBuildingBuilder? builder, BuildingPlacement placement, string? movedFrom = null,
+        IReadOnlyDictionary<string, string>? pieces = null)
     {
         if (builder?.Build(placement) is not var (town, building)) return false;
 
-        host.Session.Enqueue(new DebugPlaceBuilding(town, building) { Tick = host.Session.CommandTick, MovedFrom = movedFrom });
+        host.Session.Enqueue(new DebugPlaceBuilding(town, building) { Tick = host.Session.CommandTick, MovedFrom = movedFrom, Pieces = pieces });
         return true;
     }
 
@@ -454,42 +662,6 @@ sealed class LevelEditorHost(GameHost host)
                 return true;
             default:
                 return false;
-        }
-    }
-
-    /// <summary>
-    /// Save Mod: the zone files go into <c>mods/&lt;LevelEdits.ModName&gt;/leveldata/</c>, a folder Meitou made (it carries <see
-    /// cref="LevelEdits.MarkerFile"/>).
-    /// </summary>
-    string LevelSave()
-    {
-        if (host.Replica is not null) return "MP town edits are saved automatically with the server save";
-        if (host.Scene.Objects is not { } objects) return "Level editor: no level data loaded";
-        LevelEditsFollowWorld();
-        if (LevelEdits.IsEmpty) return "Level editor: nothing to save";
-        string mod = Path.Combine(host.Install.ModsDirectory, LevelEdits.ModName);
-        string marker = Path.Combine(mod, LevelEdits.MarkerFile);
-        if (Directory.Exists(mod) && !File.Exists(marker))
-            return $"Level editor: mods/{LevelEdits.ModName} exists and is not Meitou's; nothing saved";
-        try
-        {
-            Directory.CreateDirectory(mod);
-            if (!File.Exists(marker)) File.WriteAllText(marker,
-                "Written by Meitou's level editor (docs/game/level-editor.md). Meitou only writes into this folder while this file is here.\n");
-            // The mod's own game-data file, empty, so the launcher lists it and the game loads its leveldata/ once it is active.
-            string data = Path.Combine(mod, LevelEdits.ModName + ".mod");
-            if (!File.Exists(data))
-                Data.Fcs.FcsWriter.WriteFile(new Data.Fcs.FcsFile { Author = "Meitou", Description = "Buildings placed with Meitou's level editor" },
-                    data);
-            var zones = LevelEdits.Save(Path.Combine(mod, "leveldata"), objects.Levels, id => host.Scene.Database?.Find(id)?.Name ?? id,
-                host.Scene.Database);
-            Console.WriteLine($"level     saved {LevelEdits.Added.Count} placed, {LevelEdits.Cleared.Count} cleared and "
-                + $"{LevelEdits.MovedEntries.Count} moved buildings in {zones.Count} zones to {mod}");
-            return $"Saved mod {LevelEdits.ModName}";
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            return $"Level editor: saving failed: {e.Message}";
         }
     }
 }

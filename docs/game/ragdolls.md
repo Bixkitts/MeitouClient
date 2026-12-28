@@ -32,14 +32,14 @@ the file allows).
   (`param_3` x `DAT_14167e8d8`) is on the scaled dt.
 - Meitou: Bepu does not check its inputs, and one body with a NaN or infinite pose, velocity or inverse inertia corrupts its memory (a later step crashes
   in the island sleeper or the tree refit; **Verified** by a stress run of Bepu 2.4.0). `RagdollSystem.DropUnfinite` checks every body just before and just
-  after each step and removes a ragdoll with such a body that tick (logged once per character); a step makes bounds only at the start of the next, so
+  after each step (a frozen one only once until something moves it: a step leaves it as it is) and removes a ragdoll with such a body that tick (logged once per character); a step makes bounds only at the start of the next, so
   that is before any are made from it. A file shape of zero size (no finite inertia) is simulated as a sphere of the body's reach, at least 0.05.
 
 ## Collision groups
 
-A ragdoll's shapes get group **3**, or **4** while character slot 103 (`0x338`, `FUN_1405c8740`:
-true roughly when inside a building) is true; `FUN_1407d3c00` swaps it as that changes (not in carry
-mode). Groups 3/4 are also items ([collision](../formats/collision.md#collision-groups-observed-fun_14055f6e0-and-the-loaders)).
+A ragdoll's shapes get group **3**, or **4** while character slot 103 (`0x338`, `FUN_1405c8740`, below) is true;
+`FUN_1407d3c00` swaps it as that changes (not in carry mode). Groups 3/4 are also items
+([collision](../formats/collision.md#collision-groups-observed-fun_14055f6e0-and-the-loaders)).
 Pairs disabled in `FUN_1407dbee0` (third argument hidden on a few calls, assumed 0 like the rest):
 
 | Group | Does not collide with |
@@ -52,12 +52,24 @@ Pairs disabled in `FUN_1407dbee0` (third argument hidden on a few calls, assumed
 | 7 | every group 0–31 |
 | 28–31 | 0, 1, 3, 4, 14, 23–26, 6 (last pair's group assumed) |
 
-So ragdolls hit each other, items, building floors/stairs/furniture/roofs (9–22, 27), but not doors,
-foliage group 6 or passable parts. Meitou separates building statics from exterior map-feature statics
-(`StaticTiles`, `ZoneGeometryGatherer.FeatureTriangles`) and sets `BodyTag.Indoors` (group 4) while a
-non-carried ragdoll's root is inside an intact room (`SightMap.PlaceAt >= 0`), so indoor ragdolls and
-`RootProxies` collide only with building statics and skip terrain and exterior map features poking
-through the interior. A living character's only PhysX shape is its click hull in group 0, which ragdolls skip, and a ragdolled, carried or dead
+So ragdolls hit each other, items, building floors/stairs/furniture/roofs (9-22, 27), and (when outdoors, group 3) group 14: map features
+(`features.dat`), walkable foliage (`FOLIAGE_MESH` `walkable` true) and foliage-placed resource buildings (`building type`, **Verified** in
+`FUN_1406d2410` and `FUN_1407dbee0`), but not doors, non-walkable foliage group 6 or passable parts. Meitou separates building statics from
+exterior group-14 statics (`StaticTiles`, `ZoneGeometryGatherer.FeatureTriangles` and `ZoneGeometryGatherer.WalkableFoliageTriangles`) and sets
+`BodyTag.Indoors` (group 4) while a non-carried ragdoll's root is inside an intact room of a building with a real interior
+(`RagdollSystem.IsIndoors`), so indoor ragdolls and `RootProxies` collide only with building statics and skip terrain and exterior group-14 shapes
+poking through the interior.
+
+Slot 103 (**Verified**, decompile of `FUN_1405c8740`): true when the character's building (slot `0x1d8`) is no door (`+0x1a0`), stands in no other
+building (`+0x80`, `+0x238` and its own slot `0x1d8` empty) and has an interior object (`+0x1f0`) whose blank flag `+0x2c` is clear
+([interior object](pathfinding.md#generator-runtime-and-tool-time-navmesh-building)). So the terrain counts in a building with a blank interior.
+**Verified** (merged base game records with an `interior mask`): blank are the Ash Dome Ruin, the Ancient Factory and the Metal Warehouse
+(`interior terrain`: the terrain is their floor), the Dome Ruin and the Cannibal Shack, and the Ancient Lab Ramp has no `interior` list. The Ash
+Dome's `interior` part ("dummy interior to fix terrain collision inside building") draws nothing but has a `parts` entry, so its interior is real,
+and a body in it ignores the terrain that runs through its rooms (about 40 over the ground floor of the one at 94562, 94388). Meitou:
+`InteriorVolume.BlankInterior`; a building that stands in another is not modelled.
+
+A living character's only PhysX shape is its click hull in group 0, which ragdolls skip, and a ragdolled, carried or dead
 body is left out of the movement avoidance list, so it blocks no walker
 ([pathfinding](pathfinding.md#bodies-in-the-way)).
 
@@ -175,7 +187,10 @@ and keeps those leg ragdoll bits on; the character tick `FUN_1405d00b0` sets pos
 - Standing (not WHOLE): crippled (vfunc 0x360) gives 2; otherwise 1 is kept, anything else becomes 0, and 1 becomes 0
   too while `_isLiterallyUnderMeleeAttackRightNowForSure` (`+0x2b0`). So the forced crawl ends a voluntary one.
 - Standing orders: run, jog, walk, group speed (0, 1, 2, 16) on a posture-1 uncrippled character set 0 instead (the speed arrows do not step while anyone selected is in posture 1, **Verified** `FUN_1407f3a20`, [ui-screens](ui-screens.md)); stealth
-  off (4) sets 0 and ends sneaking. A theft witness (`ImStealingDoYouNotice`) in posture 1 or 3 gets 0.
+  off (4) sets 0 and ends sneaking. The setter writes the posture at once and only pushes 65 with the clear flag (**Verified** `FUN_1405caa50`,
+  `FUN_1405c7e20`): 65 starts at the character's next AI update (`FUN_1405d00b0`, on its periodic turn), and a player order given before that clears
+  the queue, so the character goes off with no get-up clip and no hold (**Observed**, video in #3877: upright within 0.2 s). Meitou:
+  `BodyOrders.StandByOrder`, `CharacterCold.GetUpWait`. A theft witness (`ImStealingDoYouNotice`) in posture 1 or 3 gets 0.
 - Effects are those of posture ≠ 0: grounded clips, prone techniques only, stealth ×2, sight ×0.5, target-score terms; the crippled task repertoire 0x40, which the
   posture setter `FUN_1405c7e20` sets for posture 1 and 2 only (**Verified**; [planner](ai-tasks.md#planner)); run
   speed S = 7 (5 with a leg down, [pathfinding](pathfinding.md#speed-and-orders)).
@@ -207,7 +222,7 @@ and keeps those leg ragdoll bits on; the character tick `FUN_1405d00b0` sets pos
 - The posture is not saved: neither the character writer (`FUN_1406280a0`) nor the medical writer (`FUN_14064ea50`) has a
   key for it; the health panel (`MedicalSystem::getMedicalGUIData`) shows "Staying low" for 1 and "Playing dead..." for 3.
 - Meitou: `MedicalState.StayingLow` (not saved), `MedicalState.Prone` (posture ≠ 0) read wherever posture ≠ 0 is; set on
-  waking in `CombatSystem.Act`, cleared by a leg down, a speed order, sneak off, Stand Up (`StandUpCommand`, `CharacterCold.StandingUp`: `squat T` backwards, see below), the melee alert (`Fighting`, `AI::underMeleeAttack`) and a caught thief's watcher (`CrimeSystem.Steal`).
+  waking in `CombatSystem.Act`, cleared by a leg down, a speed order, sneak off, Stand Up (`StandUpCommand`, `CharacterCold.StandingUp`: `squat T` backwards, see below), an immediate melee threat within 40 (`CombatSystem.StandFromThreat` over `ImmediateThreat`, matching `FUN_1405d00b0` reading `+0x2b0`; **Verified**: `AI::underMeleeAttack` `FUN_140999f00` calls `Character::setStealthMode(false)` `FUN_1405ca9a0`, which leaves posture 1 alone) and a caught thief's watcher (`CrimeSystem.Steal`).
 
 ### Playing dead
 
@@ -310,7 +325,9 @@ pose exists only as pinned kinematic bones.
   holds the tail), `flesh_insect.phs`, `cage_beast.phs` and `hu_m_ragdoll_nolimits.phs` one actor each, `beakthing.phs` five; `hu_m_ragdoll`'s has both -1.
 - **Verified** (decompile of AnimationClass slot 10 `FUN_1405b9a10`): the ragdoll object (`FUN_1407e4ed0`) is made only when the character has none and deleted only when its
   part mask becomes 0; a carry request or a set-down adds or removes a bit while the body stays a ragdoll, so the world side stays where the ragdoll began and a carried
-  skimmer's tail stays behind there.
+  skimmer's tail stays behind there. **Observed** (original 1.0.68, #4008's save, a carried cage beast, whose `Bip01 Tail2` is joined to the world): where the carry began it
+  hangs limp and still; walked away from there, it thrashes without end in the arms of a carrier who stands still. A carried Garru (`pack_beast.phs`, no such joint) walked away
+  hangs limp and still. Meitou does the same with the cage beast.
 - Meitou (`RagdollDefinition.WorldJoints`, `RagdollSystem.SideOf`): the world side is a kinematic body with no shape at the character's placement (position and turn) when the
   ragdoll came into the scene, raised with the body by the start lift; it stays through mask changes, freezing and carrying until the ragdoll leaves the scene.
   **Observed** (#1705's save headless with ragdolls, a skimmer knocked out where it slept on a slope): without the joint the free tail started under the ground and its two
@@ -428,7 +445,7 @@ Driver `FUN_1405b8180` (AnimationClass), update `FUN_1407d3c00`:
 
 ## Water state of a ragdolled body
 
-**Verified** (decompile, `FUN_1405d00b0` Character::threadedUpdatePeriodic, `FUN_1405c7fd0`): every update, a ragdolled or carried character whose movement position differs from the body position (Character `+0x48`) casts a ray straight down from the body (raised by a constant) against the physics world; a hit above 0 is stored as the stand height `+0x698` (a miss keeps the last) and the body position is pushed into the movement. `FUN_1405c7fd0` reads `+0x698` for the water state (ground + 2 at or under the water level 100: 15 x size deep, 6 x size waist) and a carried body follows its carrier. Ray mask: `0x7de04` outdoors (location type 0xb) or when the building test passes (groups 2 terrain, 9-12 floors, 14 walkable foliage, 15-18 stairs), else `0x7f9e00` (groups 9-12 and 15-22: no terrain or foliage, furniture 19-22 included); ragdoll bodies (groups 28-31) collide with neither 6 nor 14. Meitou: `RagdollSystem.StandOn` takes the ragdoll environment's ground height (terrain or the building floor near the body) as the probe, `CharacterCold.StandHeight`, and sets `WaterState` for a non-carried whole-body ragdoll; the carried body's state is its carrier's in `WeatherSystem`. **Observed**: the two masks are folded into `IRagdollEnvironment.GroundHeight`; walkable foliage is not probed.
+**Verified** (decompile, `FUN_1405d00b0` Character::threadedUpdatePeriodic, `FUN_1405c7fd0`): every update, a ragdolled or carried character whose movement position differs from the body position (Character `+0x48`) casts a ray straight down from the body (raised by a constant) against the physics world; a hit above 0 is stored as the stand height `+0x698` (a miss keeps the last) and the body position is pushed into the movement. `FUN_1405c7fd0` reads `+0x698` for the water state (ground + 2 at or under the water level 100: 15 x size deep, 6 x size waist) and a carried body follows its carrier. Ray mask: `0x7de04` outdoors (location type 0xb) or when the building test passes (groups 2 terrain, 9-12 floors, 14 walkable foliage, 15-18 stairs), else `0x7f9e00` (groups 9-12 and 15-22: no terrain or foliage, furniture 19-22 included); placed items (groups 28-31) collide with neither 6 nor 14, whereas outdoor ragdolls (group 3) collide with group 14 (`FUN_1407dbee0`). Meitou: `RagdollSystem.StandOn` takes the ragdoll environment's ground height (terrain or the building floor near the body) as the probe, `CharacterCold.StandHeight`, and sets `WaterState` for a non-carried whole-body ragdoll; the carried body's state is its carrier's in `WeatherSystem`. **Observed**: the two masks are folded into `IRagdollEnvironment.GroundHeight`; walkable foliage is not probed.
 
 ## Sleep and limits
 

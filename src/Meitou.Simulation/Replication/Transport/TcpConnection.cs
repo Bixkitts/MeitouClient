@@ -12,7 +12,7 @@ public sealed record TcpOptions
     /// <summary>
     /// The bytes a connection queues for sending before <see cref="IConnection.TrySend"/> refuses (a peer that reads slower than the sender writes).
     /// </summary>
-    public int MaxOutboundBytes { get; init; } = 1024 * 1024;
+    public int MaxOutboundBytes { get; init; } = IConnection.DefaultOutboundBytes;
 
     /// <summary>
     /// The bytes of received messages waiting to be taken before the connection stops reading its socket (TCP's own flow control then slows the peer).
@@ -54,6 +54,11 @@ public sealed class TcpConnection : IConnection
     static readonly TimeSpan ThrottlePoll = TimeSpan.FromMilliseconds(2);
 
     /// <summary>
+    /// Time to finish one message after its first byte, even if a peer keeps sending small pieces.
+    /// </summary>
+    static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(60);
+
+    /// <summary>
     /// The connected socket.
     /// </summary>
     readonly Socket _socket;
@@ -92,6 +97,11 @@ public sealed class TcpConnection : IConnection
     /// Message bytes written to the socket.
     /// </summary>
     long _bytesSent;
+
+    /// <summary>
+    /// Message bytes queued since the start.
+    /// </summary>
+    long _bytesAccepted;
 
     /// <summary>
     /// Message bytes read from the socket and taken from <see cref="_inbound"/>.
@@ -179,7 +189,7 @@ public sealed class TcpConnection : IConnection
     /// <summary>
     /// The bytes queued for the socket.
     /// </summary>
-    public int QueuedBytes => _outbound.Bytes;
+    public int QueuedBytes => (int)Math.Max(0, Interlocked.Read(ref _bytesAccepted) - Interlocked.Read(ref _bytesSent));
 
     /// <summary>
     /// How long the queued bytes have waited without the socket taking any.
@@ -200,13 +210,24 @@ public sealed class TcpConnection : IConnection
     /// Queues a copy of <paramref name="message"/>; false when the link is closed, the message is over <see cref="IConnection.MaxMessageBytes"/> or
     /// the queue is full.
     /// </summary>
-    public bool TrySend(ReadOnlySpan<byte> message) => IsOpen && message.Length <= IConnection.MaxMessageBytes && _outbound.TryWrite(message);
+    public bool TrySend(ReadOnlySpan<byte> message) => IsOpen && message.Length <= IConnection.MaxMessageBytes && Accept(message);
 
     /// <summary>
     /// Queues a small unreliable message over TCP only when the outbound queue is light, so voice never adds latency to a congested stream.
     /// </summary>
     public bool TrySendUnreliable(ReadOnlySpan<byte> message) =>
-        IsOpen && message.Length <= IConnection.MaxUnreliableBytes && QueuedBytes <= 64 * 1024 && _outbound.TryWrite(message);
+        IsOpen && message.Length <= IConnection.MaxUnreliableBytes && QueuedBytes <= 64 * 1024 && Accept(message);
+
+    /// <summary>
+    /// Queues a copy of <paramref name="message"/> for the writer and counts its bytes; false when the queue is full or closed.
+    /// </summary>
+    bool Accept(ReadOnlySpan<byte> message)
+    {
+        if (!_outbound.TryWrite(message)) return false;
+
+        Interlocked.Add(ref _bytesAccepted, message.Length);
+        return true;
+    }
 
     /// <summary>
     /// Takes the oldest message read.
@@ -250,18 +271,18 @@ public sealed class TcpConnection : IConnection
     async Task ReadLoop()
     {
         var header = new byte[HeaderBytes];
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
         try
         {
             while (!_stop.IsCancellationRequested)
             {
-                await ReadExactly(header).ConfigureAwait(false);
-                int length = BinaryPrimitives.ReadInt32LittleEndian(header);
-                if ((uint)length > IConnection.MaxMessageBytes) throw new InvalidDataException($"message of {length} bytes");
-
                 await WaitForRoom().ConfigureAwait(false);
-                var message = PooledMessage.Rent(length);
-                await ReadExactly(message.Fill).ConfigureAwait(false);
-                if (!_inbound.TryAdopt(message)) message.Dispose();
+                int read = await Receive(header, _stop.Token).ConfigureAwait(false);
+                deadline.CancelAfter(ReadTimeout);
+                if (read < HeaderBytes) await ReadExactly(header.AsMemory(read), deadline.Token).ConfigureAwait(false);
+
+                await ReadMessage(BinaryPrimitives.ReadInt32LittleEndian(header), deadline.Token).ConfigureAwait(false);
+                deadline.CancelAfter(Timeout.InfiniteTimeSpan);
             }
         }
         catch (Exception e) when (e is not OutOfMemoryException)
@@ -274,17 +295,46 @@ public sealed class TcpConnection : IConnection
     }
 
     /// <summary>
+    /// Gives ownership to the queue only on success. A partial read, cancellation or closed queue returns the rental here.
+    /// </summary>
+    async Task ReadMessage(int length, CancellationToken cancel)
+    {
+        if ((uint)length > IConnection.MaxMessageBytes) throw new InvalidDataException($"message of {length} bytes");
+
+        var message = PooledMessage.Rent(length);
+        try
+        {
+            await ReadExactly(message.Fill, cancel).ConfigureAwait(false);
+            if (!_inbound.TryAdopt(message)) throw new InvalidDataException("receive queue full");
+
+            message = default;
+        }
+        finally
+        {
+            message.Dispose();
+        }
+    }
+
+    /// <summary>
     /// Fills <paramref name="buffer"/> from the socket; the peer closing first is an <see cref="EndOfStreamException"/>.
     /// </summary>
-    async Task ReadExactly(Memory<byte> buffer)
+    async Task ReadExactly(Memory<byte> buffer, CancellationToken cancel)
     {
         while (buffer.Length > 0)
         {
-            int n = await _socket.ReceiveAsync(buffer, SocketFlags.None, _stop.Token).ConfigureAwait(false);
-            if (n == 0) throw new EndOfStreamException("closed by the peer");
-
+            int n = await Receive(buffer, cancel).ConfigureAwait(false);
             buffer = buffer[n..];
         }
+    }
+
+    /// <summary>
+    /// Receives the next bytes or signals that the peer closed its end.
+    /// </summary>
+    async ValueTask<int> Receive(Memory<byte> buffer, CancellationToken cancel)
+    {
+        int n = await _socket.ReceiveAsync(buffer, SocketFlags.None, cancel).ConfigureAwait(false);
+
+        return n > 0 ? n : throw new EndOfStreamException("closed by the peer");
     }
 
     /// <summary>

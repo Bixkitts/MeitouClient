@@ -57,6 +57,7 @@ sealed class GameBoot(GameHost host, NewGameStart? start) : IDisposable
         // made here, a step at a time with a loading frame between the steps (docs/engine.md "Loading").
         var simulation = Task.Run(() => BootSimulation(StartHeights(), interactive));
         CreateRenderer(display, interactive);
+        if (host.GameOptions.GraphicsStudio is not null) Scenarios.GraphicsStudio.Setup(host);
 
         host.Loader.LoadingStep("people");
         var (walkability, systems, constants) = host.Loader.AwaitLoading(simulation);
@@ -133,7 +134,9 @@ sealed class GameBoot(GameHost host, NewGameStart? start) : IDisposable
             // A replica has no world: the server runs the population and the systems, the game keeps the content and the navmesh for its own picks.
             if (host.Replica is null)
             {
-                var built = host.Saves.BuildSystems(interactive);
+                var difficulty = StartDifficulty();
+                host.Saves.Difficulty = difficulty;
+                var built = host.Saves.BuildSystems(interactive, boot.Data, difficulty);
                 host.Population = built.Population;
                 if (host.Nav is not null) host.Population!.ZoneGate = zone => host.Nav.Walkability.World.Contains(zone);
 
@@ -250,6 +253,9 @@ sealed class GameBoot(GameHost host, NewGameStart? start) : IDisposable
             Sunset = (float)clock.Sunset,
             FarTickPeriod = FarTickPeriod,
             Server = server,
+            ChatLocalRadius = host.GameOptions.ChatLocalRadius,
+            ChristmasParts = host.Config.ChristmasMask,
+            ChristmasSchedule = () => host.Config.ChristmasMask,
         };
         host.Duel.WorldSettings = settings;
 
@@ -259,12 +265,20 @@ sealed class GameBoot(GameHost host, NewGameStart? start) : IDisposable
     }
 
     /// <summary>
-    /// Applies the world switches, action log, terrain patch ground and fast speeds before the shared session setup.
+    /// Applies the world switches, ground item limit, action log, terrain patch ground and fast speeds before the shared session setup.
     /// </summary>
     internal void ConfigureWorldSession()
     {
         WorldSwitch.ApplyAll(host.Config, host.LocalSession.World);
+        host.FrameRunner.SyncAutoSlowshift();
+        host.LocalSession.GroundItemLimit = host.Config.GroundItemLimit;
+        host.LocalSession.World.GroupTravel = host.Config.GroupTravel;
         host.LocalSession.World.ActionLog = host.ActionLogs.Log;
+        if (host.ServerHub?.Economy is { } economy)
+        {
+            host.LocalSession.World.Economy = economy;
+            economy.Attach(host.LocalSession.World);
+        }
         FollowTerrainGround();
         host.Session.Simulation.SetFastSpeeds(host.Config.FastSpeed, host.Config.FastestSpeed);
         ConfigureSession();
@@ -301,6 +315,8 @@ sealed class GameBoot(GameHost host, NewGameStart? start) : IDisposable
 
         float? rendererlessRange = host.Gpu is null ? GameplaySettings.NpcRange(host.Install) : null;
         host.Session.NearReach = () => NearReach(rendererlessRange);
+        host.Session.ChristmasMask = () => host.Config.ChristmasMask;
+        host.SyncGearDyeMode();
     }
 
     /// <summary>
@@ -332,7 +348,13 @@ sealed class GameBoot(GameHost host, NewGameStart? start) : IDisposable
     void KeepWorldContent(WorldBoot boot, WorldLevelData? levels)
     {
         host.Nav = boot.Nav;
-        if (host.Nav is not null) host.Nav.Walkability.StreamsZones = true;   // LoadWantedZones streams in the zones routes ask for
+        if (host.Nav is { } nav)
+        {
+            nav.Walkability.StreamsZones = true;   // LoadWantedZones streams in the zones routes ask for
+            if (host.GameOptions is { Server: true, StopWithHost: false, NavBackgroundRebuild: true })
+                nav.EnableBackgroundRebuild();
+        }
+
         host.RagdollGeometry = boot.RagdollGeometry;
         host.CharacterRigs = boot.Rigs;
         host.AnimationLengths = boot.AnimationLengths;
@@ -343,6 +365,14 @@ sealed class GameBoot(GameHost host, NewGameStart? start) : IDisposable
     }
 
     /// <summary>
+    /// The per-world difficulty settings for a <c>--new-game</c> boot (<c>--world-setting</c>); defaults otherwise.
+    /// </summary>
+    Title.NewGameSettings StartDifficulty() =>
+        host.GameOptions.NewGame && host.GameOptions.WorldSettings.Count > 0
+            ? Title.NewGameSettings.FromArguments(host.GameOptions.WorldSettings)
+            : new();
+
+    /// <summary>
     /// The world's content as this scene loads it: its levels and the renderer's layouts, the body settings, and the nav zones reported to the host.
     /// </summary>
     WorldBootOptions BootOptions(GameDatabase gameDb, GroundHeights heights, WorldLevelData? levels) =>
@@ -350,12 +380,12 @@ sealed class GameBoot(GameHost host, NewGameStart? start) : IDisposable
         {
             Levels = levels,
             Layouts = host.Scene.Objects?.Layouts,
-            Bodies = BodyRates.Apply(host.Config, BodyOptions.Default with
+            Bodies = BodyRates.Apply(host.Config, StartDifficulty().ApplyTo(BodyOptions.Default with
             {
                 Dismemberment = host.Saves.Gameplay.Dismemberment,
                 Decapitation = host.Config.Decapitation,
                 AdvancedRagdolls = host.Config.AdvancedRagdolls,
-            }, includeLimits: !host.GameOptions.Server),
+            }), includeLimits: !host.GameOptions.Server),
             ZoneReady = ready => host.NavStreamer.NoteZoneReady(ready.Zone),
         };
 
@@ -374,6 +404,7 @@ sealed class GameBoot(GameHost host, NewGameStart? start) : IDisposable
 
         host.Loader.LoadingStep("interface");
         CreatePlayer();
+        host.Player.AdvancedOptions.NewGameOptions = host.Saves.Difficulty;
         if (context is not null) CreatePlayerOverlays(context);
         ConnectPicking();
         host.InterfaceServices.Configure(host.Player);
@@ -404,10 +435,6 @@ sealed class GameBoot(GameHost host, NewGameStart? start) : IDisposable
     {
         var bindings = host.Session.Bindings;
         UseSavedBindings(bindings, host.Install, host.Config, host.Modding.KeyActions);
-
-        // Right is the command button by default; older saved configs bound it to orbit (kept when Command has moved off it).
-        if (bindings.Get(InputAction.Command).Contains(Binding.Of(EngineButton.Right)))
-            bindings.Set(InputAction.Orbit, [.. bindings.Get(InputAction.Orbit).Where(b => !(b.IsMouse && b.Button == EngineButton.Right))]);
 
         // Left Control orbits as the middle button does (mouse_rotate, FUN_1403636c0: only code 0x1d); older saved configs had the middle
         // button alone.
@@ -452,7 +479,14 @@ sealed class GameBoot(GameHost host, NewGameStart? start) : IDisposable
         host.Player.MeitouMainMenu = host.GameOptions.MeitouMainMenu ?? host.Config.MeitouMainMenu;
         host.Player.SpeedUnit = host.Config.SpeedUnit;
         host.Player.ShowNames = host.Config.ShowNames;
+        host.Player.ShowModInformation = host.Config.ShowModInformation;
+        host.Player.ItemComparison = host.Config.ItemComparison;
+        host.Player.ItemComparisonDeltas = host.Config.ItemComparisonDeltas;
+        host.Player.ShowWorldRoads = host.Config.ShowWorldRoads;
+        host.Player.ShowTownLimits = host.Config.ShowTownLimits;
+        host.Player.WorldMap.SingleplayerMapPins = host.Config.SingleplayerMapPins;
         host.Player.PlayerTagRange = host.Config.PlayerTagRange;
+        host.Player.PlayerTagDots = host.Config.PlayerTagDots;
         host.Player.PortraitBar.HighlightIdlePortraits = host.Config.HighlightIdlePortraits;
         host.Player.Floaters = host.Config.Floaters;
         host.Player.GreyUnavailableVerbs = host.Config.GreyUnavailableVerbs;
@@ -466,6 +500,8 @@ sealed class GameBoot(GameHost host, NewGameStart? start) : IDisposable
         host.Player.FixFloaterRange = host.Config.FixFloaterRange;
         host.Player.FixReplaceTargetWindow = host.Config.FixReplaceTargetWindow;
         host.Player.FeedbackButtonInPlay = host.Config.FeedbackButton;
+        host.Player.AdminHelpButtonInPlay = host.Config.AdminHelpButton;
+        host.Player.FeedbackCheckActivity = host.Config.FeedbackCheckActivity;
         host.Player.MemoryWarning.GuardActive = () => host.Gpu?.Guard?.Active == true;
         host.Player.MemoryWarning.Enabled = host.Config.MemoryWarning;
         host.Player.Chat.Pings.Enabled = host.Config.ChatPings;
@@ -473,7 +509,6 @@ sealed class GameBoot(GameHost host, NewGameStart? start) : IDisposable
         host.Player.BuildingSelection.DeselectBuildings = host.Config.DeselectBuildings;
         host.Player.BoxSelectInspects = host.Config.BoxSelectInspects;
         host.Player.AttackMove = host.Config.AttackMove;
-        host.Player.InventoryWindows.RotateItems = host.Config.RotateItems;
         host.Player.InventoryWindows.AutoOpenBags = host.Config.AutoOpenBags;
         GearBlood.KeptStains = host.Config.KeptStains;
         BigHeadMode.Enabled = host.Config.BigHeadMode;
@@ -486,6 +521,7 @@ sealed class GameBoot(GameHost host, NewGameStart? start) : IDisposable
     void CreatePlayerOverlays(GpuContext context)
     {
         host.Player.Markers = host.Gpu.Markers ??= MarkerRenderer.Create(context, host.Assets.Find);
+        if (host.Player.Markers is { } markers) markers.Christmas = new ChristmasScene(host, markers.Models);
         host.BloodDecals.SetUpBlood(context);
         host.Trails.SetUpTrails(context);
         host.Gpu.HoverOutline ??= new HoverOutlineRenderer(context);
@@ -510,11 +546,11 @@ sealed class GameBoot(GameHost host, NewGameStart? start) : IDisposable
             host.ObjectSpace?.FaceHit(origin, direction, host.Interiors.ViewedFloorValue, distance);
         host.Player.Picking.HasRooms = key => host.ObjectSpace?.InteriorFor(key) is not null;
         host.Player.Picking.SurfaceBelow = host.Interiors.SurfaceBelow;
-        host.Player.Picking.ClosedBuildingHit = (origin, direction, distance, drawn) =>
-            host.ActiveObjects?.ClosedBuildingHit(origin, direction, distance, drawn);
+        host.Player.Picking.ClosedBuildingHit = (origin, direction, distance, drawn, ownInside) =>
+            host.ActiveObjects?.ClosedBuildingHit(origin, direction, distance, drawn, ownInside);
         host.Player.Picking.ShownInteriorHit = (origin, direction, distance) => host.ObjectSpace?.ShownInteriorHit(origin, direction, distance);
 
-        host.Player.Floor = (() => host.Interiors.ViewedFloorValue, host.Interiors.StepFloor);
+        host.Player.Floor = (() => host.Interiors.ViewedFloorValue, host.Interiors.StepFloor, () => host.Interiors.FloorBounds);
         host.Player.StealthView.HiddenInWorld = host.Interiors.HiddenIndoors.Contains;
         host.Player.StealthView.InClosedBuilding = host.Interiors.InClosedHull;
         host.Player.StealthView.DrawnHead = id => host.ActiveCharacters?.BonePosition(host.Characters.DrawKey(id), "Bip01 Head");
@@ -589,6 +625,7 @@ sealed class GameBoot(GameHost host, NewGameStart? start) : IDisposable
 
         if (start is not null)
         {
+            host.LocalSession.World.Player.BanditsLoot = host.Saves.Difficulty.BanditsLoot;
             host.PlayerSquad = host.Population.StartPlayer(host.LocalSession.World, start);
             host.LocalSession.World.TellReady(new WorldStart(WorldStartKind.NewGame));
             var lead = host.LocalSession.World.Characters.Previous[host.PlayerSquad.Leader.Slot].Position;
@@ -631,8 +668,8 @@ sealed class GameBoot(GameHost host, NewGameStart? start) : IDisposable
             EnhancedIcons = host.WorldOptions.MeitouIcons,
             // The frame clock DrawWorld gives the foliage sway: a recorded flight poses the same every take.
             PoseClock = () => host.AnimClock ? host.AnimSeconds : host.RealTime.Elapsed.TotalSeconds,
-            SoakClock = () => host.Session.Clock.GameSeconds,
-            MotionClock = () => host.Session.Clock.GameSeconds + host.Session.SimulationAlpha * host.Session.Simulation.TickSeconds,
+            SoakClock = () => host.Session.ShownGameSeconds,
+            MotionClock = () => host.Session.ShownGameSeconds + (host.Photo?.MotionSeconds ?? 0),
             RainWetness = () => host.Gpu.Surfaces?.Wetness ?? 0,
             PoseModifiers = host.Modding?.Mods?.PoseModifiers,
         };
@@ -644,6 +681,11 @@ sealed class GameBoot(GameHost host, NewGameStart? start) : IDisposable
     /// </summary>
     void PlaceCamera(Vector3 target)
     {
+        if (host.GameOptions.GraphicsStudio is not null)
+        {
+            Scenarios.GraphicsStudio.PlaceCamera(host);
+            return;
+        }
         var yaw = (host.WorldOptions.Yaw ?? 30) * MathF.PI / 180;
         var pitch = (host.WorldOptions.Pitch ?? KenshiCamera.InitialPitchDegrees) * MathF.PI / 180;
         var distance = host.WorldOptions.Distance ?? KenshiCamera.InitialDistance;
@@ -660,6 +702,11 @@ sealed class GameBoot(GameHost host, NewGameStart? start) : IDisposable
     /// </summary>
     void LoadStartSave(bool interactive)
     {
+        if (host.GameOptions.Replay is { } replayPath)
+        {
+            host.Replays.OpenFile(replayPath);
+            return;
+        }
         if (host.StartSave is not { } save || host.GameOptions.Load is not { } folder) return;
 
         host.Saves.ReadingFolder = folder;
@@ -689,6 +736,7 @@ sealed class GameBoot(GameHost host, NewGameStart? start) : IDisposable
         host.Loader.AwaitLoading(navmesh);
         host.Transitions.SettleNewWorld();
         host.Saves.FinishLoadNotice(summary);
+        host.Saves.PauseAfterLoad();
     }
 
     #endregion

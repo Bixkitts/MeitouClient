@@ -152,8 +152,12 @@ Sources: the configured Kenshi install's `data/gui/`, the existing
     advances; the 1.25 em line; kerning from the font's `kern`/GPOS pairs (read with
     stb_truetype). A bitmap-only font keeps whole pixels, hinted advances and no kerning. `FontPixels`
     text uses the `Kenshi_StandardFont_Medium` resource's file, so a locale's font.
+    The big banners (`MeitouUiRenderer.DrawBannerText`: PAUSED, the area's name) use `Kenshi_BannerTextFont`'s file, so a locale's too
+    (Russian `Mount.ttf`, Chinese `STXINGKA.TTF`).
   Pre-built glyphs: the `Codes` ranges up to 1024 code points (Faithful), else ASCII and
   Latin-1; the rest on demand. Lines wrap at spaces and between CJK characters.
+  A box a player types in keeps every space (`DebugOverlay.WrapEditLines`): those after a word end its line, past the box if they must, and a
+  word longer than the box is cut where it is full.
   macOS key symbols: shortcuts are written there with the keyboard's own symbols (`Binding.DisplayName`: ⌃ Control, ⌥ Option, ⇧ Shift
   in Apple's order with nothing between, "⌃⇧P"; the modifier keys themselves "Left Control", "Left Option"; the config form
   `Binding.ToString` and every other system keep "Ctrl+Shift+P"). The four symbols U+2303, U+2325, U+21E7 and U+2318 are asked of a
@@ -170,8 +174,8 @@ Sources: the configured Kenshi install's `data/gui/`, the existing
   drew '?' for each character before and 20 px glyphs from `TTZhongYuanJ.ttf` after. Meitou's, not in the original.
   Emoji (`UiEmoji`, both modes, Meitou's): an emoji the font lacks (U+1F000-1FAFF, U+2300-23FF, U+2600-27BF, U+2B00-2BFF) is asked of
   Windows' `Fonts\seguiemj.ttf` before the mods' fallbacks. A face with colour glyphs loads them unhinted with `FT_LOAD_COLOR` at phase 0
-  into a second, RGBA8 atlas per font (straight alpha), drawn as an image quad in the text's opacity, or as a silhouette in a dark text colour
-  (a shadow). ZWJ, U+FE0E/FE0F, skin tones and tag characters draw nothing; without shaping, a ZWJ sequence draws its parts side by side
+  into a second, RGBA8 atlas per font (straight alpha), drawn as an image quad in the text's opacity, or as a silhouette on an explicit
+  shadow pass. ZWJ, U+FE0E/FE0F, skin tones and tag characters draw nothing; without shaping, a ZWJ sequence draws its parts side by side
   and a flag its two letter symbols. **Verified** (scratch program, the package's FreeType 2.13.2): Segoe UI Emoji's 😅 😎 😀 ❤ ☺ load as
   `FT_PIXEL_MODE_BGRA`, 'A' as grey. **Observed** (2026-12-14, Windows 11, headless client seated on a local server, a new game's start,
   chat lines sent from the client): 😅 😎 😀 ❤️ 👍 🔥 🍺 ⚔️ draw in colour in the chat of both UI modes. macOS's and most Linux emoji fonts hold
@@ -340,8 +344,9 @@ change that gave every Widget a `Client` (its `Widget::initialiseOverride` is em
   the vertical bar shows only when the text is taller than the client (and `VisibleVScroll` is not false); hidden, its thickness goes to the client, so text
   wraps up to 6 px inside the frame (a Hive Prince's description); shown, its thickness comes off the template's client, so the text keeps 14 px clear of it (a
   skeleton's, 1440 p). Meitou measures the wrapped text with
-  the painter (`UiBindings.TextHeight`) and scrolls it by the bar (`TextScroll`; page 16, wheel 50 px at the template scale, as the ScrollView's).
-  Multi-line EditBox scroll bars are not done. An EditBox's `TextAlign` aligns its client's text (MyGUI `EditBox::setTextAlign`), as its `WordWrap`. A template part's `position_real` becomes pixels once, at the template's own size (`Kenshi_ListBoxEmpty`'s client sits 19 x 18 px in). A ListBox's lines are its `SkinLine` template's skin and font; the selected line is that skin's checked state (`Kenshi_ListBoxItemSkin`: lighter text, no bar). A second click on a line within 0.5 s accepts it (`eventListSelectAccept`). A checked button's caption takes the skin's `*_checked` text colour.
+  the painter (`UiBindings.TextHeight`) and scrolls it by the bar (`TextScroll`; page 16, wheel 50 px at the template scale, as the ScrollView's);
+  both painters (`UiPainter`, `MeitouControlPainter`) draw it so and cut the lines to the client.
+  A focused box scrolls to its caret when its text or caret changes (`FollowCaret`) and stays where its bar or the wheel puts it until then. An EditBox's `TextAlign` aligns its client's text (MyGUI `EditBox::setTextAlign`), as its `WordWrap`. A template part's `position_real` becomes pixels once, at the template's own size (`Kenshi_ListBoxEmpty`'s client sits 19 x 18 px in). A ListBox's lines are its `SkinLine` template's skin and font; the selected line is that skin's checked state (`Kenshi_ListBoxItemSkin`: lighter text, no bar). A second click on a line within 0.5 s accepts it (`eventListSelectAccept`). A checked button's caption takes the skin's `*_checked` text colour.
 - **Slider** (Observed): no installed layout uses `Kenshi_Slider`, `Kenshi_ListSlider` or `Kenshi_MultiSlider(Small)`; they are supported as templates. `Kenshi_Slider`'s bar has `Range` 100 and no
   `MoveToClick` (so a track press pages by one), giving positions 0 to 99 although its example caption reads 100. Text of template parts is set with `Text["<owner>.NumberText"]`
   (also `ElementText`, `ElementValueText`). `Kenshi_ListSlider`'s Start / End arrows raise `step` (`Text`: start / end, `Value`: -1 / +1). The character editor's own slider tracks keep the old

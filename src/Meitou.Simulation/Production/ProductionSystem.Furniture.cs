@@ -151,6 +151,7 @@ public sealed partial class ProductionSystem
     /// </summary>
     static bool AtWork(World world, int slot, in CharacterHot n, CharacterCold cold, BuildSite site, Machine m, in WorkSpot spot)
     {
+        if (site.Hibernated) return false;
         if (site.Stowed)
         {
             return IsSeat(m) && SiteReach.Within(n, Gap(n.Position, spot.At), m.Data.UseRange)
@@ -166,7 +167,7 @@ public sealed partial class ProductionSystem
         float gap = Gap(n.Position, spot.At);
         if (gap <= DirectSpotReach) return true;
 
-        if (cold.PathFailed || !cold.OperateWalkSent || (n.Flags & (ushort)MoveFlags.AnyPath) != 0) return false;
+        if (cold.PathFailed || !cold.OperateWalkSent || (n.Flags & (ushort)MoveFlags.OnItsWay) != 0) return false;
 
         var goal = new Vector2(spot.At.X, spot.At.Z);
         return Vector2.DistanceSquared(n.Goal, goal) < WalkGoalMatchSq && gap < m.Data.UseRange * 2;

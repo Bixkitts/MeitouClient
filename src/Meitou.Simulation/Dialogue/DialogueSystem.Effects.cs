@@ -48,6 +48,7 @@ public sealed partial class DialogueSystem
         if (line.Interrupt is { } interrupt)
         {
             _interrupts[me] = interrupt;
+            _talkVersion++;
             world.DialogueLines.Line(world, "interrupt", $"{EventLog.Who(world, me)}: next talk opens {interrupt}");
         }
         RunRelationChanges(world, line, me, PlayerSide(world, c));
@@ -57,7 +58,7 @@ public sealed partial class DialogueSystem
         if (tc is not null) GiveItems(world, line, target, tc);
         if (line.TriggerCampaigns.Count > 0) _population?.TriggerFromDialogue(world, me, c.Player, line.TriggerCampaigns);
         if (!RunActions(world, c, line, me, mc, target, tc)) return;
-        RunAiChanges(world, line, mc, target);
+        RunAiChanges(world, c, line, mc, target);
     }
 
     /// <summary>
@@ -109,7 +110,7 @@ public sealed partial class DialogueSystem
                     break;
                 case DialogueActions.AffectRelations or DialogueActions.AffectReputation or DialogueActions.IncreaseFactionRank
                     or DialogueActions.AssaultPhase or DialogueActions.RetreatPhase or DialogueActions.DeclareWar or DialogueActions.EndWar:
-                    FactionEffect(world, effect, me, mc, tc);
+                    FactionEffect(world, c, effect, me, mc, tc);
                     break;
                 case DialogueActions.AttackChaseForever or DialogueActions.AttackStayNearHome or DialogueActions.AttackIfNoCoexist
                     or DialogueActions.RememberCharacter or DialogueActions.FlagTempAlly or DialogueActions.FlagTempEnemy
@@ -150,13 +151,15 @@ public sealed partial class DialogueSystem
 
     /// <summary>
     /// Last, for a speaker squad outside the player's faction (<c>FUN_140273330</c>): change AI replaces its packages, then AI contract starts the
-    /// contract aimed at the target.
+    /// contract aimed at the target, but not the one whose end the line answers (<see cref="DialogueEvent.EndedContract"/>).
     /// </summary>
-    static void RunAiChanges(World world, DialogueNode line, CharacterCold? mc, CharacterId target)
+    static void RunAiChanges(World world, Conversation c, DialogueNode line, CharacterCold? mc, CharacterId target)
     {
+        string? ended = c.EndedContract;
+        c.EndedContract = null;
         if (mc is not { SquadId: >= 0 } || world.Players.IsHumanSide(mc)) return;
         if (line.ChangeAi is { } package) world.Defer(new ChangeAi(mc.SquadId, package) { Tick = world.Tick + 1 });
-        if (line.AiContract is { } contract)
+        if (line.AiContract is { } contract && contract.Package != ended)
             world.Defer(new StartContract(mc.SquadId, contract.Package, contract.Hours, target.IsNone ? null : target) { Tick = world.Tick + 1 });
     }
 
@@ -166,6 +169,13 @@ public sealed partial class DialogueSystem
     /// </summary>
     bool ConversationEffect(World world, Conversation c, DialogueEffect effect, CharacterId me, CharacterCold? mc, CharacterId target)
     {
+        // One the server's vendor respawn replaced serves nobody more (Meitou); its trade does not open either (TradeSystem.CanOpen).
+        if (mc is { FormerVendor: true } && DialogueSet.IsService(effect.Action))
+        {
+            c.Ended = true;
+            return true;
+        }
+
         switch (effect.Action)
         {
             case DialogueActions.Trade:
@@ -199,9 +209,9 @@ public sealed partial class DialogueSystem
 
                 c.Ended = true;
                 return true;
-            case ChoosePrisonerBail when Arrests is not null && c.Seat == 0:
+            case ChoosePrisonerBail when Arrests is not null && IsOpen(c):
                 c.Ended = true;
-                _bailAfter = (me, target);   // the bail list opens as the conversation closes (OpenBail)
+                c.BailAfter = (me, target);   // the bail list opens as the conversation closes (OpenBail)
                 return true;
             case DialogueActions.LockThisDialog when mc is not null && c.Root is { } current:
                 Lock(mc, ClanScope(world, mc, Cold(world, target)), current.StringId, true);
@@ -214,7 +224,7 @@ public sealed partial class DialogueSystem
     /// <summary>
     /// The faction effects: relations, reputation and rank changes, a campaign's assault or retreat, war declared or ended.
     /// </summary>
-    void FactionEffect(World world, DialogueEffect effect, CharacterId me, CharacterCold? mc, CharacterCold? tc)
+    void FactionEffect(World world, Conversation c, DialogueEffect effect, CharacterId me, CharacterCold? mc, CharacterCold? tc)
     {
         switch (effect.Action)
         {
@@ -225,7 +235,7 @@ public sealed partial class DialogueSystem
                 _data.Relations.AddGlobalTrust(mc.Faction, effect.Value);   // the speaker's faction's global trust (slot 9), whoever the target is
                 break;
             case DialogueActions.IncreaseFactionRank when mc is not null:
-                _data.Relations.RaiseRank(mc.Faction, effect.Value);
+                _data.Relations.RaiseRankOf(PlayerSide(world, c).Index, mc.Faction, effect.Value);   // the conversation's human faction's rank
                 break;
             case DialogueActions.AssaultPhase or DialogueActions.RetreatPhase:
                 _population?.SetCampaignPhase(world, me, effect.Action == DialogueActions.AssaultPhase);
@@ -305,12 +315,14 @@ public sealed partial class DialogueSystem
     {
         switch (effect.Action)
         {
-            case DialogueActions.AssignBounty when tc is not null && mc is not null && effect.Value > 0 && _data.Relations.Knows(mc.Faction):
+            // The amount is for a target with no pending crime; one with a crime is charged that crime, as without an amount
+            // (FUN_140680560 case 0x20, Verified: the code at the target's +0x148 is 0 and the amount above 0).
+            case DialogueActions.AssignBounty when tc is { Pending: null } && mc is not null && effect.Value > 0 && _data.Relations.Knows(mc.Faction):
                 AssignBounty(world, effect.Value, me, mc, target, tc);
                 break;
-            // Without an amount only a speaker whose CHARACTER has `assigns bounties` books the target's pending crime
+            // Otherwise only a speaker whose CHARACTER has `assigns bounties` books the target's pending crime
             // (Character::canAssignBounties, Verified).
-            case DialogueActions.AssignBounty when tc is not null && mc is not null && effect.Value <= 0 && Arrests is { } booker
+            case DialogueActions.AssignBounty when tc is { Pending: not null } && mc is not null && Arrests is { } booker
                 && _data.Db.Find(mc.RecordId)?.GetBool("assigns bounties") == true && world.Characters.TryResolveNext(target, out int culprit):
                 // for the speaker's faction, which Book keys through its booking faction (getLawEnforcementFaction; none: the null key)
                 booker.Crimes.Book(world, culprit, mc.Faction, me);
@@ -344,14 +356,13 @@ public sealed partial class DialogueSystem
     }
 
     /// <summary>
-    /// <c>DA_ASSIGN_BOUNTY</c> with an amount (<c>FUN_140853e20</c>, <b>Verified</b>): marks the target's pending crime booked, then adds the amount
-    /// to the speaker's faction's booking entry and stamps the time of its last raise (<see cref="Crime.CrimeSystem.Raise"/>), reported as a booking
+    /// <c>DA_ASSIGN_BOUNTY</c> with an amount at a target with no pending crime (<c>FUN_140853e20</c>, <b>Verified</b>): adds the amount to the
+    /// speaker's faction's booking entry and stamps the time of its last raise (<see cref="Crime.CrimeSystem.Raise"/>), reported as a booking
     /// with the speaker as the witness (<see cref="Crime.CrimeEventKind.Booked"/>). A faction with no booking faction raises the null key's entry
     /// (<see cref="Crime.BountyLedger.NoFaction"/>), reported as no booking.
     /// </summary>
     void AssignBounty(World world, int amount, CharacterId me, CharacterCold mc, CharacterId target, CharacterCold tc)
     {
-        if (tc.Pending is { } pending) pending.Booked = true;
         int key = Crime.CrimeFactions.BookingKey(_data.Relations, mc.Faction);
         if (key < 0)
         {
@@ -362,13 +373,13 @@ public sealed partial class DialogueSystem
         var entry = Crime.CrimeSystem.Raise(world, tc, key, _data.FactionRecord(key).Name, amount);
         if (!world.Characters.TryResolveNext(target, out int culprit)) return;
 
-        var code = tc.Pending?.Code ?? Crime.CrimeCode.None;
-        world.SystemOf<Crime.CrimeSystem>()?.Note(world, Crime.CrimeEventKind.Booked, culprit, code, key, entry.Amount, me);
+        world.SystemOf<Crime.CrimeSystem>()?.Note(world, Crime.CrimeEventKind.Booked, culprit, Crime.CrimeCode.None, key, entry.Amount, me);
     }
 
     /// <summary>
-    /// <c>DA_CLEAR_BOUNTY</c>: the target's entries of the speaker's faction and of the town it stands in go (each reported as cleared,
-    /// <see cref="Crime.CrimeEventKind.Cleared"/>), and its recognition. Engine choice, no counterpart known in the original: each cleared booking
+    /// <c>DA_CLEAR_BOUNTY</c> (<c>FUN_1408539f0</c>, <b>Verified</b>): the target's entries under the speaker's booking faction and under its local key
+    /// (<see cref="Crime.CrimeSystem.LocalKey(World, int)"/>: the cage's owner while it sits in one, else its status town's) go (each reported as
+    /// cleared, <see cref="Crime.CrimeEventKind.Cleared"/>), and its recognition. Engine choice, no counterpart known in the original: each cleared booking
     /// faction (and any faction sharing its legal system) and the speaker then forgive the target (<see cref="ForgiveBookingFaction"/>,
     /// <see cref="Forgive"/>), and the target's squad drops TEMP_ENEMY on them, so tags left by an arrest attempt do not start a fight after the fine
     /// is paid.
@@ -384,10 +395,9 @@ public sealed partial class DialogueSystem
             ForgiveBookingFaction(world, entry.Faction, target);
         }
 
-        if (Position(world, target) is { } at && TownAt(at) is >= 0 and var town && town < _data.SiteFactions.Count
-            && ledger.BookedFor(_data.Relations, _data.FactionOfSite(town)) is { } local)
+        if (ledger.Of(Crime.CrimeSystem.LocalKey(world, wanted)) is { } local)
         {
-            Crime.CrimeSystem.ClearBounty(world, wanted, tc, ledger, local, reason, Population.CampaignTown.OfSite(town));
+            Crime.CrimeSystem.ClearBounty(world, wanted, tc, ledger, local, reason, Crime.CrimeSystem.StandingTown(world, wanted));
             if (local.Faction != clearedSpeaker) ForgiveBookingFaction(world, local.Faction, target);
         }
 
@@ -523,7 +533,7 @@ public sealed partial class DialogueSystem
         if (world.Squads.Find(mc.SquadId) is not { Leader: { IsNone: false } leader }) return;
 
         string who = $"{EventLog.Who(world, leader)} to {EventLog.Who(world, target)}";
-        if (OpenWithNpc(leader) is not null)
+        if (OpenWithNpc(leader) is { Ended: false })
         {
             world.DialogueLines.Line(world, "walkup", $"{who}: DA 2 ignored, already talking");
             return;
@@ -548,10 +558,12 @@ public sealed partial class DialogueSystem
     /// Sets the character's lock on the dialogue (true: locked, false: unlocked) for <paramref name="scope"/> (0: the character's main lock table;
     /// &gt; 0: that clan's lock table in <see cref="PlayerMode.FreeClans"/>).
     /// </summary>
-    static void Lock(CharacterCold cold, int scope, string dialogue, bool locked)
+    void Lock(CharacterCold cold, int scope, string dialogue, bool locked)
     {
         if (scope > 0) (cold.ClanDialogueLocks ??= new(ClanKeyComparer))[(scope, dialogue)] = locked;
         else (cold.DialogueLocks ??= new(StringComparer.Ordinal))[dialogue] = locked;
+
+        _talkVersion++;
     }
 
     /// <summary>
@@ -569,7 +581,18 @@ public sealed partial class DialogueSystem
         if (world.Players.IsHumanSide(who))
         {
             var purse = world.Players.OfOrFirst(who);
-            purse.Money = Math.Max(0, purse.Money + amount);
+            long before = purse.Money;
+            purse.Money = Math.Max(0, before + amount);
+            long delta = purse.Money - before;
+            if (delta != 0)
+            {
+                world.Economy?.Record(world, Trading.EconomyEvent.Cash(world.Tick,
+                    delta > 0 ? Trading.EconomyFlowKind.Inflow : Trading.EconomyFlowKind.Outflow,
+                    delta > 0 ? Trading.EconomySource.DialogueReward : Trading.EconomySource.DialogueFee,
+                    Math.Abs(delta),
+                    delta > 0 ? -1 : purse.Index,
+                    delta > 0 ? purse.Index : -1));
+            }
         }
         else if (who.SquadId >= 0 && world.Squads.Find(who.SquadId) is { } squad) squad.Money = Math.Max(0, squad.Money + amount);
     }

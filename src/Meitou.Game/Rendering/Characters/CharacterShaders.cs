@@ -18,16 +18,28 @@ static class CharacterShaders
     /// <see cref="DataLocation"/>.
     /// </summary>
     public const int InstanceLocation = 7, DataLocation = 11, PreviousLocation = 12;
+
+    /// <summary>
+    /// The instance's 16-byte columns from <see cref="InstanceLocation"/> on (the matrix, the data word, last frame's matrix): every character
+    /// pass binds all of them, as every pass's body program reads the last one (its w holds the hidden regions).
+    /// </summary>
+    public const int InstanceRows = 9;
     /// <summary>
     /// The storage buffers of set 0 after the frame's own (the order of the extra list given to <c>NativeFrame.Prepare</c>): the bone palettes, the
-    /// materials, the face morph offsets, last frame's palettes (motion pass).
+    /// materials, the face morph offsets, last frame's palettes (motion pass) and the GPU-baked per-vertex bulge deltas.
     /// </summary>
-    public const uint BonesBinding = 6, MaterialsBinding = 7, MorphsBinding = 8, PreviousBonesBinding = 9;
+    public const uint BonesBinding = 6, MaterialsBinding = 7, MorphsBinding = 8, PreviousBonesBinding = 9, BulgeDeltasBinding = 10;
+
     /// <summary>
-    /// The texture slots of a material (<c>uint tex[]</c> in the shader, <see cref="TextureSlots"/>): <see cref="Slots"/> used, the rest hold the
-    /// stand-in.
+    /// High bit of <see cref="CharInstance.MorphBase"/> selecting dense per-vertex deltas in <see cref="BulgeDeltasBinding"/> instead of sparse
+    /// face-morph slots in <see cref="MorphsBinding"/>.
     /// </summary>
-    public const int TextureSlotCount = 20;
+    public const uint BulgeDeltaBit = 0x80000000u;
+    /// <summary>
+    /// The texture slots of a material (<c>uint tex[]</c> in the shader, <see cref="TextureSlots"/>): <see cref="Slots"/> used, 16-byte aligned for
+    /// std430 (<c>24 × 4 = 96</c> bytes so <c>vec4 shirtColour</c> starts at offset 112 with zero implicit padding).
+    /// </summary>
+    public const int TextureSlotCount = 24;
 
     /// <summary>
     /// Material flags (<see cref="CharacterMaterialRecord.Flags"/>): which textures are resident, the normal map's swizzle, the cut-out on the
@@ -45,12 +57,18 @@ static class CharacterShaders
         Skin = 1 << 18,
         // An icon whose mesh has vertex colours (the game's RTTIcons_Coloured): they multiply the albedo.
         VertexColoured = 1 << 19,
+        // Fitted hair interior shadowing AO (HairFit): shares bit 19 on ShadeHair (VertexColoured is ShadeItem icons only).
+        HairAo = VertexColoured,
         // Blood on the surface (character.hlsl "Bloodyness"): per-part blood amount from the instance, docs/game/blood-decals.md "On the body".
         Bloody = 1 << 20,
+        // An EMISSIVE item material (MATERIAL_SPEC material type 4): albedo * (1 - normal map alpha) * 3.2 added after lighting (docs/formats/lights.md).
+        Emissive = 1 << 21,
         // A headless body's neck cap (NeckCap, Meitou decapitation): the wound; with Mechanical, a robot race's metal socket.
         Wound = 1 << 22, Mechanical = 1 << 23,
         // A person's hair or beard (not an animal's fur): strand highlights (the chars2 switch, CharacterSurface).
         Strands = 1 << 24,
+        // An animal's body (creature.hlsl, not character.hlsl): shares bit 24 on ShadeBody (Strands is ShadeHair only).
+        Animal = Strands,
         // A weapon's scabbard (CharacterContent.IsScabbard): its colour says nothing about metal.
         Scabbard = 1 << 25,
         // A held item whose material names a metalness map (objects.hlsl, red channel), in the colour map's slot: a held item is never dyed.
@@ -90,17 +108,51 @@ static class CharacterShaders
     public const uint Glow = 1u << 31;
 
     /// <summary>
+    /// Bit shift in <see cref="CharacterMaterialRecord.VestCount"/> (bits 3..5) marking which vest layers use <see cref="PbrLayout.Mewa"/>.
+    /// </summary>
+    public const int PbrVestMewaShift = 3;
+
+    /// <summary>
+    /// Bit shift in <see cref="CharacterMaterialRecord.VestCount"/> (bits 6..7) holding the 2-bit <see cref="PbrLayout"/> code (0 vanilla, 1 ORM,
+    /// 2 MEWA, 3 RMA).
+    /// </summary>
+    public const int PbrModeShift = 6;
+
+    /// <summary>
+    /// Bit 17 of <see cref="CharacterMaterialRecord.VestCount"/> flipping tangent-space normal Y for explicit OpenGL-green-up PBR normal maps.
+    /// </summary>
+    public const uint PbrOpenGlNormalsBit = 1u << 17;
+
+    /// <summary>
+    /// Bit shift in <see cref="CharacterMaterialRecord.VestCount"/> (bits 18..20) recording whether vest layer 0..2 has a resident PBR mask map
+    /// (applied even when the vest is undyed so its metalness, emissive and AO blend over the body).
+    /// </summary>
+    public const int PbrVestMaskShift = 18;
+
+    /// <summary>
+    /// Bit 21..24 of <see cref="CharacterMaterialRecord.VestCount"/> recording residency of <see cref="SlotOrm"/>, <see cref="SlotEmissive"/>,
+    /// <see cref="SlotHeadOrm"/> and <see cref="SlotHeadEmissive"/>.
+    /// </summary>
+    public const uint HasOrmBit = 1u << 21, HasEmissiveMapBit = 1u << 22, HasHeadOrmBit = 1u << 23, HasHeadEmissiveBit = 1u << 24;
+
+    /// <summary>
+    /// Bit shift in <see cref="CharacterMaterialRecord.VestCount"/> (bits 25..31) holding the 7-bit quantized emissive multiplier (<c>1/8</c> steps).
+    /// </summary>
+    public const int EmissiveMultShift = 25;
+
+    /// <summary>
     /// The shading modes (<see cref="CharacterMaterialRecord.Shading"/>): an item, a body, a hair card.
     /// </summary>
     public const uint ShadeItem = 0, ShadeBody = 1, ShadeHair = 2;
 
     /// <summary>
     /// The texture slots (<see cref="CharacterMaterialRecord.Tex"/>): the part's own maps, the body's head maps, body mask and hair and beard
-    /// overlays, three vest layers of three maps each from <c>SlotVest</c>, the muscle blend's normal map and the blood splatter; <c>Slots</c> of
-    /// them.
+    /// overlays, three vest layers of three maps each from <c>SlotVest</c>, the muscle blend's normal map, the blood splatter, and the four PBR
+    /// sidecar slots (item/body ORM, item/body emissive, head ORM, head emissive); <c>Slots</c> of them.
     /// </summary>
     public const int SlotDiffuse = 0, SlotNormal = 1, SlotColourMap = 2, SlotHeadDiffuse = 3, SlotHeadNormal = 4, SlotHeadMask = 5, SlotBodyMask = 6,
-        SlotHairOverlay = 7, SlotBeardOverlay = 8, SlotVest = 9, SlotBlendNormal = 18, SlotBlood = 19, Slots = 20;
+        SlotHairOverlay = 7, SlotBeardOverlay = 8, SlotVest = 9, SlotBlendNormal = 18, SlotBlood = 19,
+        SlotOrm = 20, SlotEmissive = 21, SlotHeadOrm = 22, SlotHeadEmissive = 23, Slots = 24;
 
     /// <summary>
     /// A see-through item's opacity map (<see cref="SeeThrough"/>): the muscle blend's slot, which only a body uses.
@@ -188,14 +240,15 @@ static class CharacterShaders
 
     /// <summary>
     /// <see cref="VertexSource"/> after its prelude: the inputs, the storage buffers, the outputs and <c>main</c>. The visibility buffer's resolve
-    /// runs the same text for each corner of a pixel's triangle (<see cref="CharacterVisibilityShaders"/>).
+    /// runs the same text for each corner of a pixel's triangle (<see cref="CharacterVisibilityShaders"/>), passing its fetched vertex index in
+    /// <paramref name="vertexIndex"/>.
     /// </summary>
-    internal static string VertexBody(bool motion, bool row) => ($$"""
+    internal static string VertexBody(bool motion, bool row, string vertexIndex = "uint(gl_VertexIndex)") => ($$"""
         layout(location = 0) in vec3 aPosition;
         layout(location = 1) in vec3 aNormal;
         layout(location = 2) in vec2 aUv;
         layout(location = 3) in vec4 aTangent;
-        layout(location = 4) in vec4 aColour;           // x: the vertex's morph slot as raw bits (0: none), y: the body vertex's hide bits (bit k: limb slot k, bit 4 + p: part-map part p), z: curvature (1 / radius)
+        layout(location = 4) in vec4 aColour;           // x: the vertex's morph slot as raw bits (0: none), y: the body vertex's hide bits (CharacterContent.MarkBody), z: curvature (1 / radius)
         layout(location = 5) in uvec4 aBones;
         layout(location = 6) in vec4 aWeights;
         layout(location = 7) in vec4 aInstance0;
@@ -203,10 +256,14 @@ static class CharacterShaders
         layout(location = 9) in vec4 aInstance2;
         layout(location = 10) in vec4 aInstance3;
         layout(location = 11) in uvec4 aInstanceData;   // x first bone of the palette, y material, z flags
+        layout(location = 15) in vec4 aPrev3;           // last frame's matrix's fourth row; on the body, w holds its hidden regions' bits
         //MOTION_IN
         layout(std430, set = 0, binding = {{BonesBinding}}) readonly buffer Skin { mat4 bones[]; } skin;
         layout(std430, set = 0, binding = {{MorphsBinding}}) readonly buffer Morphs { vec4 deltas[]; } morphs;
+        layout(std430, set = 0, binding = {{BulgeDeltasBinding}}) readonly buffer BulgeDeltas { uvec4 deltas[]; } bulgeDeltas;
         //MOTION_BUF
+
+        {{CharacterBulgeArena.OctDecodeGlsl}}
 
         out vec3 vWorld;
         out float vCurvature;   // the skin's curvature, baked per vertex (CharacterContent.MarkCurvature)
@@ -244,33 +301,58 @@ static class CharacterShaders
             }
             mat4 world = model * sk;
             vec3 local = aPosition;
-            uint slot = floatBitsToUint(aColour.x);
-            if (aInstanceData.w != 0u && slot != 0u && slot < 0x1000000u) local += morphs.deltas[aInstanceData.w + slot].xyz;
+            vec3 localNormal = aNormal;
+            vec3 localTangent = aTangent.xyz;
+            if (aInstanceData.w != 0u)
+            {
+                if ((aInstanceData.w & {{BulgeDeltaBit}}u) != 0u)
+                {
+                    uvec4 bd = bulgeDeltas.deltas[(aInstanceData.w & 0x7FFFFFFFu) + {{vertexIndex}}];
+                    local += uintBitsToFloat(bd.xyz);
+                    if (bd.w != {{CharacterBulgeArena.NormalUnchanged}}u)
+                    {
+                        vec3 n0 = dot(aNormal, aNormal) > 1e-12 ? normalize(aNormal) : vec3(0.0, 1.0, 0.0);
+                        vec3 n1 = octDecode(unpackSnorm2x16(bd.w));
+                        localNormal = n1;
+                        float c = dot(n0, n1);
+                        vec3 t1 = c > -0.999 ? aTangent.xyz - (dot(aTangent.xyz, n1) / (1.0 + c)) * (n0 + n1) : -aTangent.xyz;
+                        localTangent = dot(t1, t1) > 1e-12 ? normalize(t1) : aTangent.xyz;
+                    }
+                }
+                else
+                {
+                    uint slot = floatBitsToUint(aColour.x);
+                    if (slot != 0u && slot < 0x1000000u) local += morphs.deltas[aInstanceData.w + slot].xyz;
+                }
+            }
             vec4 p = world * vec4(local, 1.0);
             vCurvature = aColour.z;
             vThickness = aColour.w;
             vWorld = p.xyz + view.eye;   // the instances are relative to the eye (CharacterRenderer.DrawView)
             mat3 n = mat3(world);
-            vNormal = n * aNormal;
+            vNormal = n * localNormal;
             vBind = local;
             vAxisX = n[0];
-            vTangent = vec4(n * aTangent.xyz, aTangent.w);
+            vTangent = vec4(n * localTangent, aTangent.w);
             vUv = aUv;
-            // An icon mesh's own vertex colours (a body's carry the morph slot and limb bits); elsewhere the mesh's up axis in the world, the hair's strand (CharacterSurface).
-            vColour = view.fogDistance < 0.0 && view.fogDistance > -1.5 ? aColour : vec4(n[1], 0.0);
+            // An icon mesh's own vertex colours (a body's carry the morph slot and limb bits); elsewhere xyz is the mesh's up axis in the world
+            // (the hair's strand, CharacterSurface) and w carries aColour.w (fitted hair interior AO when HairAo is set).
+            vColour = view.fogDistance < 0.0 && view.fogDistance > -1.5 ? aColour : vec4(n[1], aColour.w);
             vMeshColour = aColour;
             // character.hlsl: x = height along the mesh's Y, y = angle round it (atan2(normal.x, normal.z) / 2pi), z = the angle shifted by half a turn (the wrap), w = normal.z.
-            float turn = atan(aNormal.x, aNormal.z) / 3.14159265359 * 0.5;
-            vBlood = vec4(aPosition.y, turn, turn > 0.0 ? turn - 0.5 : turn + 0.5, aNormal.z);
+            float turn = atan(localNormal.x, localNormal.z) / 3.14159265359 * 0.5;
+            vBlood = vec4(local.y, turn, turn > 0.0 ? turn - 0.5 : turn + 0.5, localNormal.z);
             vMaterial = aInstanceData.y;
             vInterior = aInstanceData.z & 1u;
-            // Hidden limbs and parts (docs/characters.md "Hidden body parts"): the body's vertices of a limb whose bit 12 + k the instance carries, or of a part-map part whose
-            // bit 18 + p it carries (the vertex's limb bits 0-3, part bits from 4: CharacterContent.MarkBody); the fragments discard where it is above 0.
+            // Hidden limbs, parts and regions (docs/characters.md "Hidden body parts", "Hidden body regions"): the body's vertices of a limb whose bit 12 + k the
+            // instance carries, of a part-map part p + 1 (bits 4-7) whose bit 18 + p it carries, or of a region r + 1 (bits 8-12) whose bit r the body's row carries in
+            // the w of last frame's matrix as a whole number (CharacterContent.MarkBody); the fragments discard where it is above 0.
             uint marks = uint(aColour.y + 0.5);
-            vHidden = ((marks & (aInstanceData.z >> 12) & 15u) | ((marks >> 4) & (aInstanceData.z >> 18) & 1023u) | ((marks >> 14) & (aInstanceData.z >> 28) & 1u)) != 0u ? 1.0 : 0.0;
-            // A body vertex (bit 22) of a hand (bits 20-21) the instance hides (bits 16-17, the body's hidden hands; Meitou's: CharacterContent.HandShift).
             bool bodyVertex = (marks & {{CharacterContent.BodyMark}}u) != 0u;
-            if (bodyVertex && ((marks >> {{CharacterContent.HandShift}}) & (aInstanceData.z >> 16) & 3u) != 0u) vHidden = 1.0;
+            uint partBit = 1u << ((marks >> {{CharacterContent.PartShift}}) & 15u) >> 1u;
+            uint regionBit = bodyVertex ? 1u << ((marks >> {{CharacterContent.RegionShift}}) & 31u) >> 1u : 0u;
+            uint hiddenMarks = (marks & (aInstanceData.z >> 12) & 15u) | ((marks >> 14) & (aInstanceData.z >> 28) & 1u) | (partBit & (aInstanceData.z >> 18) & 1023u);
+            vHidden = (hiddenMarks | (regionBit & uint(aPrev3.w + 0.5))) != 0u ? 1.0 : 0.0;
             if ((aInstanceData.z & {{HeadOnly}}u) != 0u) vHidden = (marks & {{CharacterContent.HeadBit}}u) == 0u ? 1.0 : 0.0;   // a cut-off head: its vertices only
             // The part of the vertex (bits 16-19: its index + 1, CharacterContent.MarkBody) and its blood amount (the instance: part k in byte k & 1 of the w of row k / 2).
             uint bloodPart = (marks >> 16) & 15u;
@@ -305,7 +387,7 @@ static class CharacterShaders
             }
             // The water's mark (skin.hlsl waterLine): wet below its height on the mesh as it is modelled (not as it is posed), by its strength.
             uint soak = (aInstanceData.z >> 1) & 2047u;
-            vSoak = clamp(float(soak & 63u) * 0.5 - aPosition.y, 0.0, 1.0) * float(soak >> 6) / 31.0;
+            vSoak = clamp(float(soak & 63u) * 0.5 - local.y, 0.0, 1.0) * float(soak >> 6) / 31.0;
             gl_Position = view.viewProjection * p;
             // Boots over one prosthetic leg (COLLAPSE_SIDE): flags bits 16-17, 1 collapses the x >= 0 half, 2 the x < 0 half.
             uint hideSide = (aInstanceData.z >> 16) & 3u;
@@ -320,13 +402,13 @@ static class CharacterShaders
           .Replace("//ROW_OUT", row ? "flat out uint vRow;" : "").Replace("//ROW_BODY", row ? "vRow = uint(gl_InstanceIndex);" : "");
 
     /// <summary>
-    /// The motion vertex program's inputs: last frame's model matrix rows (locations 12 to 15).
+    /// The motion vertex program's inputs: last frame's model matrix rows (locations 12 to 14; 15, which also carries the body's hidden regions, is
+    /// always declared).
     /// </summary>
     const string MotionIn = """
         layout(location = 12) in vec4 aPrev0;
         layout(location = 13) in vec4 aPrev1;
         layout(location = 14) in vec4 aPrev2;
-        layout(location = 15) in vec4 aPrev3;
         """;
     /// <summary>
     /// The motion vertex program's last-frame bone palettes (binding <see cref="PreviousBonesBinding"/>).
@@ -395,16 +477,26 @@ static class CharacterShaders
     /// cut-outs, the Meitou skin, then lit as the world's meshes are, or as the editor's stage, an icon or a portrait; <paramref name="lateDepth"/>:
     /// writes the rasterized depth itself (the backend's discard workaround, <c>DiscardNeedsLateDepth</c>).
     /// </summary>
-    public static string Fragment(bool lateDepth = false) => "#version 450\n" + NativeShaders.Prelude(PushMembers) + "#define LAMP_SKIN\n"
+    public static string Fragment(bool lateDepth = false) => Fragment(lateDepth, worldOnly: false);
+
+    /// <summary>
+    /// <see cref="Fragment(bool)"/>; <paramref name="worldOnly"/> defines <c>CHAR_WORLD_ONLY</c> so the world colour pass compiles out the studio,
+    /// portrait and inventory-icon lighting models (<c>studioShadow</c>, <c>studioSky</c>, <c>rttLight</c>, <c>rtticons</c>).
+    /// </summary>
+    internal static string Fragment(bool lateDepth, bool worldOnly) => "#version 450\n"
+        + (worldOnly ? "#define CHAR_WORLD_ONLY\n" : "")
+        + (PbrMaterialMode.AnyCharacterPbr ? "#define CHAR_PBR_MASKS\n" : "")
+        + NativeShaders.Prelude(PushMembers) + "#define LAMP_SKIN\n"
         + CharacterSurface.Prototypes + CharacterSurface.Lighting() + Structs + Lookup + ForwardMacros + FragmentBody(lateDepth);
 
     /// <summary>
     /// The main view's depth prepass (docs/character-renderer.md "Depth prepass"; <see cref="Vertex"/>'s outputs): the depth of what <see cref="Fragment"/>
     /// keeps, its discards mirrored (hidden parts, a cut-out still streaming in, the hair's alpha, a worn item's clip, glass by the see-through mode),
     /// nothing shaded. The rasterizer's depth, not one written here: the colour pass after it tests the rasterizer's, and a written
-    /// <c>gl_FragCoord.z</c> differed from it by a rounding step on a near-clipped triangle (**Observed**, Metal).
+    /// <c>gl_FragCoord.z</c> differed from it by a rounding step on a near-clipped triangle (**Observed**, Metal). <paramref name="maskAlpha"/>: write
+    /// alpha 1 instead of 0 (for normal hover-outline masks, which only read coverage and depth).
     /// </summary>
-    public static string PrepassFragment() => "#version 450\n" + NativeShaders.Prelude(PushMembers) + Structs + Lookup + $$"""
+    public static string PrepassFragment(bool maskAlpha = false) => "#version 450\n" + NativeShaders.Prelude(PushMembers) + Structs + Lookup + $$"""
         in vec2 vUv;
         flat in uint vMaterial;
         in float vHidden;
@@ -425,7 +517,7 @@ static class CharacterShaders
                 if (glass && (pc.seeThrough == 1u || (pc.seeThrough == 0u && opacityDither() >= tex(m.tex[{{SlotOpacity}}], vUv).r))) cut = true;
             }
             if (cut) discard;
-            fragColour = vec4(0.0);
+            fragColour = vec4(0.0, 0.0, 0.0, {{(maskAlpha ? "1.0" : "0.0")}});
         }
         """;
 
@@ -484,7 +576,38 @@ static class CharacterShaders
         bool flag(uint f, uint bit) { return (f & bit) != 0u; }
 
         // A clothing "vest" layer drawn on the body (docs/characters.md): the coverage is the vest normal map's alpha (skin: what it leaves bare).
-        void vest(uint d, uint nm, uint c, bool coloured, vec3 shirt, float layerSheen, vec2 uv, inout vec3 albedo, inout vec4 normalMap, inout float gloss, inout float skin, inout float sheen)
+        #ifdef CHAR_PBR_MASKS
+        void vest(uint d, uint nm, uint c, bool coloured, bool vestMewa, bool bodyUnswizzled, bool hasVestMask, float pbrEmMult, vec3 shirt, float layerSheen, vec2 uv,
+            inout vec3 albedo, inout vec4 normalMap, inout float gloss, inout float skin, inout float sheen, inout float vestCover,
+            inout float metal, inout float eyeGlow, inout float surfaceAo)
+        {
+            vec4 v = TEXG(d, uv, vUvGx, vUvGy);
+            vec4 vn = TEXG(nm, uv, vUvGx, vUvGy);
+            if (vestMewa)
+            {
+                vec4 vm = hasVestMask ? TEXG(c, uv, vUvGx, vUvGy) : vec4(0.0, 0.0, 0.0, 1.0);
+                if (coloured) v.rgb = mix(v.rgb, shirt * dot(v.rgb, vec3(1.0 / 3.0)), vm.b);
+                albedo = mix(albedo, v.rgb, vn.a);
+                if (bodyUnswizzled) normalMap.rgb = mix(normalMap.rgb, vn.rgb, vn.a);
+                else normalMap.wy = mix(normalMap.wy, vn.xy, vn.a);
+                metal = mix(metal, vm.r, vn.a);
+                eyeGlow = mix(eyeGlow, vm.g * pbrEmMult, vn.a);
+                surfaceAo = mix(surfaceAo, vm.a, vn.a);
+            }
+            else
+            {
+                if (coloured) v.rgb = mix(v.rgb, shirt * dot(v.rgb, vec3(1.0 / 3.0)), TEXG(c, uv, vUvGx, vUvGy).r);
+                albedo = mix(albedo, v.rgb, vn.a);
+                if (bodyUnswizzled) normalMap.rgb = mix(normalMap.rgb, vn.rgb, vn.a);
+                else normalMap.wy = mix(normalMap.wy, vn.xy, vn.a);
+            }
+            gloss = mix(gloss, v.a, vn.a);
+            skin *= 1.0 - vn.a;
+            sheen = mix(sheen, layerSheen, vn.a);
+            vestCover = mix(vestCover, 1.0, vn.a);
+        }
+        #else
+        void vest(uint d, uint nm, uint c, bool coloured, vec3 shirt, float layerSheen, vec2 uv, inout vec3 albedo, inout vec4 normalMap, inout float gloss, inout float skin, inout float sheen, inout float vestCover)
         {
             vec4 v = TEXG(d, uv, vUvGx, vUvGy);
             vec4 vn = TEXG(nm, uv, vUvGx, vUvGy);
@@ -494,7 +617,9 @@ static class CharacterShaders
             gloss = mix(gloss, v.a, vn.a);
             skin *= 1.0 - vn.a;
             sheen = mix(sheen, layerSheen, vn.a);
+            vestCover = mix(vestCover, 1.0, vn.a);
         }
+        #endif
 
         {{CharacterLookTints.Functions}}
         #ifdef TEXTURE_FEEDBACK
@@ -503,23 +628,23 @@ static class CharacterShaders
         {
             if (idx < 4096u && texFeedback.need[idx] < req) atomicMax(texFeedback.need[idx], req);
         }
-        void recordCharFeedback(CharMaterial m, vec2 dx, vec2 dy)
+        void recordCharFeedback(CharMaterial m, float fbUvLod)
         {
             if (frame.texFeedbackSeed <= 0.5) return;
             int fbSeed = int(frame.texFeedbackSeed) - 1;
             if ((((int(gl_FragCoord.x) + (fbSeed & 15)) | (int(gl_FragCoord.y) + (fbSeed >> 4))) & 15) != 0) return;
-            float fbA = length(dx);
-            float fbB = length(dy);
-            float fbHi = max(fbA, fbB);
-            float fbLo = max(min(fbA, fbB), 1e-8);
-            float fbAniso = min(ceil(fbHi / fbLo), 8.0);
-            float fbUvLod = log2(max(fbHi / fbAniso, 1e-8));
             if (m.shading == 2u) fbUvLod += m.hairColour.w;
             uint fbReq = uint(clamp(ceil((1.0 - fbUvLod) * 15.0), 1.0, 255.0));
             uint f = m.flags;
             if ((f & 1u) != 0u) recordCharTexSlot(m.tex[0], fbReq);
             if ((f & 2u) != 0u) recordCharTexSlot(m.tex[1], fbReq);
-            if ((f & 4u) != 0u) recordCharTexSlot(m.tex[2], fbReq);
+            if ((f & {{Dyed | HasMetalMap}}u) != 0u) recordCharTexSlot(m.tex[2], fbReq);
+            #ifdef CHAR_PBR_MASKS
+            if ((m.vestCount & {{HasOrmBit}}u) != 0u) recordCharTexSlot(m.tex[{{SlotOrm}}], fbReq);
+            if ((m.vestCount & {{HasEmissiveMapBit}}u) != 0u) recordCharTexSlot(m.tex[{{SlotEmissive}}], fbReq);
+            if ((m.vestCount & {{HasHeadOrmBit}}u) != 0u) recordCharTexSlot(m.tex[{{SlotHeadOrm}}], fbReq);
+            if ((m.vestCount & {{HasHeadEmissiveBit}}u) != 0u) recordCharTexSlot(m.tex[{{SlotHeadEmissive}}], fbReq);
+            #endif
             if (m.shading == 1u)
             {
                 recordCharTexSlot(m.tex[3], fbReq);
@@ -590,8 +715,14 @@ static class CharacterShaders
             vec3 geometric = normalize(vNormal);
             float curvature = vCurvature;
             #ifdef TEXTURE_FEEDBACK
-            vec2 fbUvDx = DFDX(vUv, vUvDx);
-            vec2 fbUvDy = DFDY(vUv, vUvDy);
+            float fbUvLod = 0.0;
+            {
+                vec2 fbDx = DFDX(vUv, vUvDx);
+                vec2 fbDy = DFDY(vUv, vUvDy);
+                float fbA = length(fbDx), fbB = length(fbDy);
+                float fbHi = max(fbA, fbB), fbLo = max(min(fbA, fbB), 1e-8);
+                fbUvLod = log2(max(fbHi / min(ceil(fbHi / fbLo), 8.0), 1e-8));
+            }
             #endif
             if (vHidden > 0.0) DISCARD;
             if (pc.depthIndex != 0u) { fragColour = vec4(pc.flatColour, 1.0); return; }
@@ -601,7 +732,7 @@ static class CharacterShaders
             if (surfaceOn)
             {
                 vec3 gx = DFDX(geometric, vbGeometricDx), gy = DFDY(geometric, vbGeometricDy);
-                eyeWiden = min(0.5 * (dot(gx, gx) + dot(gy, gy)), 0.18);
+                eyeWiden = min(0.12 * (dot(gx, gx) + dot(gy, gy)), 0.015);
             }
             CharMaterial m = materials.items[vMaterial];
             uint f = m.flags;
@@ -615,7 +746,11 @@ static class CharacterShaders
             float opacity = 1.0;
             vec3 n = geometric;
             if (m.shading != 2u && !FRONT_FACING) n = -n;
+            #ifdef CHAR_WORLD_ONLY
+            const bool icon = false;
+            #else
             bool icon = view.fogDistance < 0.0 && view.fogDistance > -1.5;   // an inventory icon (CharacterRenderer.DrawIcon)
+            #endif
             vec2 uv = vUv;
             vec3 albedo = vec3(0.72);
             float gloss = 0.2;
@@ -626,17 +761,31 @@ static class CharacterShaders
             bool swizzled = flag(f, 4u);
             bool cut = false;
             float skin = 0.0;                         // how much of the fragment is bare skin (the Meitou skin switch)
+            float bodyBare = 0.0;                     // bare skin share for wetness absorbance (character.hlsl: 1 - saturate(vest + 1 - skinToneMask))
+            float bodyAbsorbs = 1.0;                  // the body's share of the wetness absorbance (character.hlsl: 0.2 + 0.8 * clothing), a robot's too; an animal's whole (creature.hlsl)
+            float wetCloth = 0.0;                     // porous fabric share for Meitou wetness gloss cap (1 cloth / underwear, 0.35 leather, 0 hard)
+            float hairCover = 0.0, beardCover = 0.0;  // painted hair and beard overlays on the head (character.hlsl dims their wet gloss)
             float headTone = 1.0, headGloss = 0.0;    // the body's skin-tone mask and gloss map, under the clothing (the eyeball's island)
             float eyeGlow = 0.0;                      // the head mask's green: a race's glowing eyes (character.hlsl "Glowy eyes")
             float sheen = 0.0;                        // how much of it is cloth (chars2): for shading other than hair, diffuseChannel holds PartMaterial.Sheen
+            #ifdef CHAR_PBR_MASKS
+            uint pbrMode = (m.vestCount >> {{PbrModeShift}}u) & 3u;
+            bool isPbr = pbrMode != 0u;
+            bool isMewa = pbrMode == 2u;
+            bool isOrmRma = pbrMode == 1u || pbrMode == 3u;
+            float pbrEmMult = float(m.vestCount >> {{EmissiveMultShift}}u) * (1.0 / 8.0);
+            float surfaceAo = 1.0;
+            vec3 emissiveRgb = vec3(0.0);
+            #endif
 
             if (m.shading == 2u)
             {
                 vec4 t = flag(f, 1u) ? HAIRTEXG(m, uv, vUvGx, vUvGy) : vec4(1.0);
                 cut = flag(f, 1u) && dot(t, m.alphaChannel) < m.alphaThreshold;
                 float brightness = dot(t, m.diffuseChannel);
-                albedo = brightness * m.hairColour.rgb;
-                gloss = brightness * m.shirtColour.w;
+                float hairAo = flag(f, {{HairAo}}u) ? clamp(vColour.w, 0.0, 1.0) : 1.0;
+                albedo = brightness * m.hairColour.rgb * hairAo;
+                gloss = brightness * m.shirtColour.w * hairAo;
                 strandGrain = brightness;
             }
             else if (m.shading == 1u)
@@ -646,6 +795,31 @@ static class CharacterShaders
                 if (flag(f, 2u)) nm = TEXG(m.tex[1], uv, vUvGx, vUvGy);
                 // The original's muscleBlend: towards the strong or the skinny body normal map (skinTone.w, 0 while that map is not resident).
                 if (flag(f, 2u) && m.skinTone.w > 0.0) nm = mix(nm, TEXG(m.tex[18], uv, vUvGx, vUvGy), m.skinTone.w);
+                #ifdef CHAR_PBR_MASKS
+                vec2 huv = uv + vec2(0.0, 1.0);          // head UVs sit in v -1..0
+                if (flag(f, 8u)) body += TEXG(m.tex[3], huv, vUvGx, vUvGy);
+                else if (flag(f, 65536u) && uv.y < 0.0) body = vec4(0.7, 0.6, 0.5, 0.2);   // the head still streaming in: skin, not the border's black
+                if (flag(f, 16u) && flag(f, 2u)) nm += TEXG(m.tex[4], huv, vUvGx, vUvGy);
+                else if (flag(f, 131072u) && uv.y < 0.0) nm = vec4(0.5, 0.5, 1.0, 0.5);
+                float tone;
+                if (isMewa)
+                {
+                    vec4 bm = uv.y >= 0.0 ? (flag(f, 64u) ? TEXG(m.tex[6], uv, vUvGx, vUvGy) : vec4(0.0, 0.0, 0.0, 1.0)) : vec4(0.0);
+                    vec4 hm = uv.y < 0.0 ? (flag(f, 32u) ? TEXG(m.tex[5], huv, vUvGx, vUvGy) : vec4(0.0, 0.0, 0.0, 1.0)) : vec4(0.0);
+                    vec4 chMask = bm + hm;
+                    tone = chMask.b;
+                    metal = clamp(chMask.r, 0.0, 1.0);
+                    eyeGlow = chMask.g * pbrEmMult;
+                    surfaceAo = clamp(chMask.a, 0.0, 1.0);
+                }
+                else
+                {
+                    tone = flag(f, 64u) ? TEXG(m.tex[6], uv, vUvGx, vUvGy).r : 0.0;
+                    vec2 headMask = flag(f, 32u) ? TEXG(m.tex[5], huv, vUvGx, vUvGy).rg : vec2(0.0);
+                    tone += headMask.r;
+                    eyeGlow = headMask.g * 255.0 >= 1.0 ? 3.2 * headMask.g : 0.0;
+                }
+                #else
                 float tone = flag(f, 64u) ? TEXG(m.tex[6], uv, vUvGx, vUvGy).r : 0.0;
                 vec2 huv = uv + vec2(0.0, 1.0);          // head UVs sit in v -1..0
                 if (flag(f, 8u)) body += TEXG(m.tex[3], huv, vUvGx, vUvGy);
@@ -657,30 +831,82 @@ static class CharacterShaders
                 // The game writes it as its emissive (G-buffer 1's alpha, 0.5 + green / 2, 0 where green is under 1/255), which its lighting
                 // (deferred.hlsl, rtt.hlsl) adds as albedo times (alpha - 0.5) * 6.4: albedo times 3.2 times green.
                 eyeGlow = headMask.g * 255.0 >= 1.0 ? 3.2 * headMask.g : 0.0;
+                #endif
                 body.rgb *= 1.0 - m.skinTone.rgb * tone;
                 {{CharacterLookTints.Call}}
                 if (flag(f, 128u))
                 {
                     vec4 h = TEXG(m.tex[7], huv, vUvGx, vUvGy);
-                    float cover = clamp(dot(h, m.hairAlpha), 0.0, 1.0);
-                    body.rgb = mix(body.rgb, m.hairColour.rgb * clamp(dot(h, m.hairMult), 0.0, 1.0), cover);
-                    skin *= 1.0 - cover;
+                    hairCover = clamp(dot(h, m.hairAlpha), 0.0, 1.0);
+                    body.rgb = mix(body.rgb, m.hairColour.rgb * clamp(dot(h, m.hairMult), 0.0, 1.0), hairCover);
+                    skin *= 1.0 - hairCover;
                 }
                 if (flag(f, 256u))
                 {
-                    float b = clamp(dot(TEXG(m.tex[8], huv, vUvGx, vUvGy), m.beardAlpha), 0.0, 1.0);
-                    body.rgb = mix(body.rgb, m.hairColour.rgb * b, b);
-                    skin *= 1.0 - b;
+                    beardCover = clamp(dot(TEXG(m.tex[8], huv, vUvGx, vUvGy), m.beardAlpha), 0.0, 1.0);
+                    body.rgb = mix(body.rgb, m.hairColour.rgb * beardCover, beardCover);
+                    skin *= 1.0 - beardCover;
                 }
                 albedo = body.rgb;
                 gloss = body.a;
                 headTone = tone;
                 headGloss = body.a;
+                #ifdef CHAR_PBR_MASKS
+                if (isOrmRma)
+                {
+                    if (uv.y >= 0.0)
+                    {
+                        if ((m.vestCount & {{HasOrmBit}}u) != 0u)
+                        {
+                            vec4 rawOrm = TEXG(m.tex[{{SlotOrm}}], uv, vUvGx, vUvGy);
+                            vec3 orm = pbrMode == 3u ? rawOrm.brg : rawOrm.rgb;
+                            surfaceAo = orm.r;
+                            gloss = clamp(1.0 - orm.g, 0.0, 1.0);
+                            metal = orm.b;
+                        }
+                        if ((m.vestCount & {{HasEmissiveMapBit}}u) != 0u)
+                            emissiveRgb = TEXG(m.tex[{{SlotEmissive}}], uv, vUvGx, vUvGy).rgb * pbrEmMult;
+                    }
+                    else
+                    {
+                        if ((m.vestCount & {{HasHeadOrmBit}}u) != 0u)
+                        {
+                            vec4 rawOrm = TEXG(m.tex[{{SlotHeadOrm}}], huv, vUvGx, vUvGy);
+                            vec3 orm = pbrMode == 3u ? rawOrm.brg : rawOrm.rgb;
+                            surfaceAo = orm.r;
+                            gloss = clamp(1.0 - orm.g, 0.0, 1.0);
+                            metal = orm.b;
+                        }
+                        if ((m.vestCount & {{HasHeadEmissiveBit}}u) != 0u)
+                            emissiveRgb = TEXG(m.tex[{{SlotHeadEmissive}}], huv, vUvGx, vUvGy).rgb * pbrEmMult;
+                    }
+                }
+                #endif
+                // Painted underwear on the body (body_mask red == 0; feet and palms sit at 0.75) is clothing, not bare skin (character.hlsl).
+                float underwear = uv.y >= 0.0 && flag(f, 64u) ? 1.0 - smoothstep(0.05, 0.35, tone) : 0.0;
+                skin *= 1.0 - underwear;
+                float vestCover = 0.0;
                 // vestCount: a bit per worn layer whose textures are resident (one still streaming in is left out, not drawn black).
-                if ((m.vestCount & 1u) != 0u) vest(m.tex[9], m.tex[10], m.tex[11], flag(f, 2048u), m.shirtColour.rgb, m.diffuseChannel.x, uv, albedo, nm, gloss, skin, sheen);
-                if ((m.vestCount & 2u) != 0u) vest(m.tex[12], m.tex[13], m.tex[14], flag(f, 4096u), m.shirtColour.rgb, m.diffuseChannel.y, uv, albedo, nm, gloss, skin, sheen);
-                if ((m.vestCount & 4u) != 0u) vest(m.tex[15], m.tex[16], m.tex[17], flag(f, 8192u), m.shirtColour.rgb, m.diffuseChannel.z, uv, albedo, nm, gloss, skin, sheen);
+                #ifdef CHAR_PBR_MASKS
+                bool bodyUnswizzled = isPbr && !swizzled;
+                if ((m.vestCount & 1u) != 0u) vest(m.tex[9], m.tex[10], m.tex[11], flag(f, 2048u), (m.vestCount & {{1u << PbrVestMewaShift}}u) != 0u, bodyUnswizzled, (m.vestCount & {{1u << PbrVestMaskShift}}u) != 0u, pbrEmMult, m.shirtColour.rgb, m.diffuseChannel.x, uv, albedo, nm, gloss, skin, sheen, vestCover, metal, eyeGlow, surfaceAo);
+                if ((m.vestCount & 2u) != 0u) vest(m.tex[12], m.tex[13], m.tex[14], flag(f, 4096u), (m.vestCount & {{1u << (PbrVestMewaShift + 1)}}u) != 0u, bodyUnswizzled, (m.vestCount & {{1u << (PbrVestMaskShift + 1)}}u) != 0u, pbrEmMult, m.shirtColour.rgb, m.diffuseChannel.y, uv, albedo, nm, gloss, skin, sheen, vestCover, metal, eyeGlow, surfaceAo);
+                if ((m.vestCount & 4u) != 0u) vest(m.tex[15], m.tex[16], m.tex[17], flag(f, 8192u), (m.vestCount & {{1u << (PbrVestMewaShift + 2)}}u) != 0u, bodyUnswizzled, (m.vestCount & {{1u << (PbrVestMaskShift + 2)}}u) != 0u, pbrEmMult, m.shirtColour.rgb, m.diffuseChannel.z, uv, albedo, nm, gloss, skin, sheen, vestCover, metal, eyeGlow, surfaceAo);
+                #else
+                if ((m.vestCount & 1u) != 0u) vest(m.tex[9], m.tex[10], m.tex[11], flag(f, 2048u), m.shirtColour.rgb, m.diffuseChannel.x, uv, albedo, nm, gloss, skin, sheen, vestCover);
+                if ((m.vestCount & 2u) != 0u) vest(m.tex[12], m.tex[13], m.tex[14], flag(f, 4096u), m.shirtColour.rgb, m.diffuseChannel.y, uv, albedo, nm, gloss, skin, sheen, vestCover);
+                if ((m.vestCount & 4u) != 0u) vest(m.tex[15], m.tex[16], m.tex[17], flag(f, 8192u), m.shirtColour.rgb, m.diffuseChannel.z, uv, albedo, nm, gloss, skin, sheen, vestCover);
+                #endif
+                bool hasMask = uv.y < 0.0 ? flag(f, 32u) : flag(f, 64u);
+                float bodyClothing = clamp(vestCover + (hasMask ? 1.0 - clamp(tone, 0.0, 1.0) : 0.0), 0.0, 1.0);
+                bodyAbsorbs = flag(f, {{Animal}}u) ? 1.0 : 0.2 + 0.8 * bodyClothing;
+                bodyBare = flag(f, {{Mechanical}}u) ? 0.0 : 1.0 - bodyClothing;
+                wetCloth = flag(f, {{Mechanical}}u) ? 0.0 : max(sheen, underwear * (1.0 - vestCover));
+                #ifndef CHAR_PBR_MASKS
                 swizzled = true;                          // character normals: X in alpha, Y in green
+                #else
+                if (!isPbr) swizzled = true;              // vanilla bodies force swizzled XY; PBR bodies respect texture's own BC5/DXT5nm swizzle flag
+                #endif
             }
             else
             {
@@ -689,7 +915,12 @@ static class CharacterShaders
                 if (flag(f, 524288u)) d.rgb *= vColour.rgb;
                 bool clip = flag(f, 512u);
                 if (flag(f, 2u) || clip) nm = TEXG(m.tex[1], uv, vUvGx, vUvGy);
+                #ifdef CHAR_PBR_MASKS
+                bool hasMask = flag(f, 1024u) || flag(f, {{MetalMapFlag}}u);
+                vec4 cm = hasMask ? TEXG(m.tex[2], uv, vUvGx, vUvGy) : vec4(0.0, 0.0, 0.0, 1.0);
+                #else
                 vec3 cm = flag(f, 1024u) ? TEXG(m.tex[2], uv, vUvGx, vUvGy).rgb : vec3(0.0);
+                #endif
                 // Inventory RTT materials reject at 0.5; worn clothing retains its separate 0.6 threshold.
                 cut = clip && nm.a < (view.fogDistance < 0.0 ? 0.5 : 0.6);
                 if (glass)
@@ -700,17 +931,57 @@ static class CharacterShaders
                 if (flag(f, 1024u))
                 {
                     float intensity = dot(d.rgb, vec3(1.0 / 3.0));
-                    d.rgb = mix(d.rgb, m.colour1.rgb * mix(intensity, 1.0, m.colour1.a), cm.r);
-                    d.rgb = mix(d.rgb, m.colour2.rgb * mix(intensity, 1.0, m.colour2.a), cm.g);
+                    #ifdef CHAR_PBR_MASKS
+                    vec2 dyeMask = isMewa ? (cm.b >= 0.5 ? vec2(0.0, (cm.b - 0.5) * 2.0) : vec2(cm.b * 2.0, 0.0)) : cm.rg;
+                    #else
+                    vec2 dyeMask = cm.rg;
+                    #endif
+                    d.rgb = mix(d.rgb, m.colour1.rgb * mix(intensity, 1.0, m.colour1.a), dyeMask.r);
+                    d.rgb = mix(d.rgb, m.colour2.rgb * mix(intensity, 1.0, m.colour2.a), dyeMask.g);
                 }
                 albedo = d.rgb;
                 // A worn item's material (the Skinned template, skin.hlsl) has glossMult 0: nothing sets it, so worn clothing is matte; an attached item with
                 // its own mesh (the StaticObject template) keeps 1.
+                #ifdef CHAR_PBR_MASKS
+                gloss = flag(f, 16384u) && !isPbr ? 0.0 : d.a * m.shirtColour.w;
+                if (flag(f, 16384u) && !flag(f, {{LimbMetal}}u)) wornGlossMap = d.a; else heldGlossMap = flag(f, {{LimbMetal}}u) && d.a > 0.97 ? 0.0 : d.a;
+                if (isMewa)
+                {
+                    metal = cm.r;
+                    eyeGlow = cm.g * pbrEmMult;
+                    surfaceAo = cm.a;
+                }
+                else if (isOrmRma)
+                {
+                    bool hasSlotOrm = (m.vestCount & {{HasOrmBit}}u) != 0u;
+                    if (hasSlotOrm || flag(f, {{MetalMapFlag}}u))
+                    {
+                        vec4 rawOrm = hasSlotOrm ? TEXG(m.tex[{{SlotOrm}}], uv, vUvGx, vUvGy) : cm;
+                        vec3 orm = pbrMode == 3u ? rawOrm.brg : rawOrm.rgb;
+                        surfaceAo = orm.r;
+                        gloss = clamp(1.0 - orm.g, 0.0, 1.0) * m.shirtColour.w;
+                        metal = orm.b;
+                    }
+                    if ((m.vestCount & {{HasEmissiveMapBit}}u) != 0u)
+                        emissiveRgb = TEXG(m.tex[{{SlotEmissive}}], uv, vUvGx, vUvGy).rgb * pbrEmMult;
+                    else if (flag(f, {{Emissive}}u) && flag(f, 2u))
+                        eyeGlow = (1.0 - nm.a) * 3.2;
+                }
+                else
+                {
+                    if (flag(f, 16384u) && flag(f, 1024u)) metal = cm.b;
+                    if (flag(f, {{MetalMapFlag}}u)) metal = cm.r;
+                    if (flag(f, {{Emissive}}u) && flag(f, 2u)) eyeGlow = (1.0 - nm.a) * 3.2;
+                }
+                #else
                 gloss = flag(f, 16384u) ? 0.0 : d.a * m.shirtColour.w;
                 if (flag(f, 16384u) && !flag(f, {{LimbMetal}}u)) wornGlossMap = d.a; else heldGlossMap = flag(f, {{LimbMetal}}u) && d.a > 0.97 ? 0.0 : d.a;   // a limb's opaque alpha: no gloss painted (a carved bone arm), nothing says it is metal
                 if (flag(f, 16384u) && flag(f, 1024u)) metal = cm.b;
                 if (flag(f, {{MetalMapFlag}}u)) metal = TEXG(m.tex[2], uv, vUvGx, vUvGy).r;
+                if (flag(f, {{Emissive}}u) && flag(f, 2u)) eyeGlow = (1.0 - nm.a) * 3.2;
+                #endif
                 sheen = m.diffuseChannel.x * (1.0 - metal);
+                wetCloth = sheen;
             }
             if (flag(f, 1048576u))
             {
@@ -817,11 +1088,18 @@ static class CharacterShaders
             if (!overlay) surfaceAlpha = 1.0;   // only an overlay is blended
             else if (surfaceAlpha <= 0.002) DISCARD;
             if (cut) DISCARD;
+            #ifdef TEXTURE_FEEDBACK
+            recordCharFeedback(m, fbUvLod);
+            #endif
             if (view.fogDistance == -5.0) { fragColour = vec4(0.0); return; }   // a studio depth draw (CharacterRenderer.Studio): the cut-outs only
             // The game writes character albedo darkened: 0.7 for bodies, heads and hair (character.hlsl DARKEN), 0.8 for worn items (skin.hlsl); not its icons (rtticons.hlsl,
             // a fog distance of -1).
             // An item attached with its own mesh (StaticObject, not Worn) is not darkened.
+            #ifdef CHAR_PBR_MASKS
+            if (!isPbr && (view.fogDistance > -0.5 || view.fogDistance < -1.5)) albedo *= m.shading != 0u ? 0.7 : flag(f, 16384u) ? 0.8 : 1.0;
+            #else
             if (view.fogDistance > -0.5 || view.fogDistance < -1.5) albedo *= m.shading != 0u ? 0.7 : flag(f, 16384u) ? 0.8 : 1.0;
+            #endif
 
             vec3 smoothNormal = n;
             if (flag(f, 2u) && m.shading != 2u && dot(vTangent.xyz, vTangent.xyz) > 1e-8)
@@ -833,14 +1111,24 @@ static class CharacterShaders
                 vec3 tn;
                 if (swizzled) { vec2 xy = vec2(nm.a, nm.g) * 2.0 - 1.0; tn = vec3(xy, sqrt(max(0.0, 1.0 - dot(xy, xy)))); }
                 else tn = nm.xyz * 2.0 - 1.0;
+                #ifdef CHAR_PBR_MASKS
+                if ((m.vestCount & {{PbrOpenGlNormalsBit}}u) != 0u || (isMewa && m.shading == 1u && !swizzled)) tn.y = -tn.y;
+                #endif
                 n = normalize(t * tn.x + b * tn.y + n * tn.z);
             }
 
             // Lit as the world's other meshes are (Shaders.MeshFragment): the game's deferred lighting with the game's sky, else the simple model.
             vec3 v = normalize(view.eye - vWorld);
             gloss = clamp(gloss, 0.0, 1.0);
-            float wornMetal = flag(f, {{ArmourMetalFlag}}u) ? m.diffuseChannel.w : -1.0;   // a worn plate's own metalness (PartMaterial.Sheen), -1 for none
+            // A worn plate's own metalness or a robot body's metal share (PartMaterial.Sheen), -1 for none.
+            bool robotBody = m.shading == 1u && flag(f, {{Mechanical}}u);
+            float wornMetal = flag(f, {{ArmourMetalFlag}}u) || robotBody ? m.diffuseChannel.w : -1.0;
+            #ifdef CHAR_PBR_MASKS
+            if ((surfaceParts & 16u) != 0u && !isPbr) metal = surfaceMetal(metal, albedo, gloss, m.shading, flag(f, {{Mechanical}}u), (flag(f, 16384u) && !flag(f, {{ArmourMetalFlag}}u) && !flag(f, {{LimbMetal}}u)) || flag(f, {{ScabbardFlag}}u) || flag(f, {{MetalMapFlag}}u), flag(f, {{MetalMapFlag}}u), wornGlossMap, heldGlossMap, wornMetal);
+            else if (isPbr) { metalShare = metal; metalTint = pow(clamp(albedo, 0.0, 1.0), vec3(0.75)); metalGloss = gloss; }
+            #else
             if ((surfaceParts & 16u) != 0u) metal = surfaceMetal(metal, albedo, gloss, m.shading, flag(f, {{Mechanical}}u), (flag(f, 16384u) && !flag(f, {{ArmourMetalFlag}}u) && !flag(f, {{LimbMetal}}u)) || flag(f, {{ScabbardFlag}}u) || flag(f, {{MetalMapFlag}}u), flag(f, {{MetalMapFlag}}u), wornGlossMap, heldGlossMap, wornMetal);
+            #endif
             PROBE_BARE
             if (gearCover > 0.0)   // blood on a blade or plate is no metal: wet, then dry
             {
@@ -883,9 +1171,6 @@ static class CharacterShaders
                 }
             }
             PROBE_END
-            #ifdef TEXTURE_FEEDBACK
-            recordCharFeedback(m, fbUvDx, fbUvDy);
-            #endif
             {{ShowMetalCode}}
             // A mod's tint (docs/modding.md "Glow"): the albedo blended towards its colour before it is lit, with the blade mask only over the blade.
             if (abs(vGlow.a) >= 100.0)
@@ -894,21 +1179,33 @@ static class CharacterShaders
                 albedo = mix(albedo, vGlow.rgb, (abs(vGlow.a) - 100.0) * tintMask);
             }
             if (flag(f, {{Wound}}u)) { metal = woundMetal; gloss = woundGloss; }   // not what the metal estimate made of it: a pale bone is no bare metal
-            if ((surfaceParts & 8u) != 0u)
-            {
-                eyeShare = eyeOf(uv.y, headTone, headGloss, curvature, skin);
-                skin *= 1.0 - eyeShare;
-            }
+            float eyeMask = m.shading == 1u && !flag(f, {{Mechanical}}u) && !flag(f, {{Animal}}u)
+                ? eyeOf(uv.y, headTone, headGloss, curvature, 1.0) : 0.0;
+            skin *= 1.0 - eyeMask;
+            if ((surfaceParts & 8u) != 0u) eyeShare = eyeMask;
+            bodyBare *= 1.0 - eyeMask;
             float dryGloss = gloss;
-            wetSurface(albedo, gloss, surfaceOn ? metal : 0.0, skin, vSoak);
+            // Below 0 on a body whose gloss map passes 0.5 (a skin texture without an alpha channel, a robot's bare metal): makeWet then takes the gloss towards 0.5,
+            // dry too (character.hlsl, creature.hlsl). An item's (skin.hlsl on glossMult 0, objects.hlsl) is never below 0.
+            float absorbance = m.shading == 1u ? (1.0 - 2.0 * gloss) * bodyAbsorbs : max(1.0 - 2.0 * gloss, 0.0);
+            #ifdef CHAR_PBR_MASKS
+            float wetMetal = (isPbr || surfaceOn) ? metal : 0.0;
+            #else
+            float wetMetal = surfaceOn ? metal : 0.0;
+            #endif
+            if (m.shading != 2u) wetSurface(albedo, gloss, wetMetal, bodyBare, wetCloth, vSoak, absorbance);
+            if (m.shading == 1u) gloss *= mix(1.0, 0.4, max(hairCover, beardCover));   // character.hlsl: stop painted hair/beard being shiny
             if ((surfaceParts & 4u) != 0u && m.shading != 2u) skinMicro(n, gloss, dryGloss, skin, vSoak);
-            if ((surfaceParts & 32u) != 0u && m.shading != 2u) wetBeads(n, albedo, gloss, dryGloss, surfaceOn ? metal : 0.0, skin, vSoak);
+            if ((surfaceParts & 32u) != 0u && m.shading != 2u) wetBeads(n, albedo, gloss, dryGloss, wetMetal, bodyBare, vSoak);
             if ((surfaceParts & 1u) != 0u && m.shading == 2u) hairSurface(n, v, albedo, gloss, flag(f, {{Strands}}u));
             surfaceNormal = n; surfaceView = v;
-            // Bare skin's own lobe is the measured one, not the game's gloss map's (a chalk's: 0.08 to 0.23); wet skin is as smooth as the water makes it. The sky's
-            // reflection keeps the game's gloss: with the lobe's own it doubled (measured against the reference) and drew the sky's shapes on a cheek.
-            skinRoughness = clamp(min({{F(SkinRoughness)}}, 1.0 - clamp(gloss, 0.0, 1.0) * 0.99) + skinRoughnessBias, 0.08, 0.72);
-            clothSheen = (surfaceParts & 2u) != 0u ? sheen * 0.25 : 0.0;
+            hairShare = m.shading == 2u ? 1.0 : max(hairCover, beardCover);
+            surfaceAlbedo = clamp(albedo, 0.0, 1.0);
+            float wetAmt = view.fogDistance > 0.0 && uWeatherWet.w <= vWorld.y ? max(vInterior == 0u ? uWeatherWet.x : 0.0, vSoak) : 0.0;
+            // Bare skin's own lobe stays at measured skin roughness (~0.50) while wet skin adds a thin water-film clearcoat in skinLight,
+            // keeping envSpecular's gloss low so wet limbs do not look like glossy plastic.
+            skinRoughness = clamp(min({{F(SkinRoughness)}}, 1.0 - clamp(gloss, 0.0, 1.0) * 0.99) + skinRoughnessBias, 0.12, 0.72);
+            clothSheen = (surfaceParts & 2u) != 0u ? sheen * 0.25 * (1.0 - 0.7 * wetAmt) : 0.0;
             clothTint = sqrt(clamp(albedo, 0.0, 1.0));
             vec3 colour;
             giInterior = vInterior != 0u;
@@ -918,6 +1215,9 @@ static class CharacterShaders
             // finger of a few pixels flashed white and orange in the water at night (#1704).
             skinThickness = clamp(vThickness, 0.0, {{F(CharacterContent.MaxThickness)}});
             atmoMetalness = metal;
+            #ifdef CHAR_PBR_MASKS
+            atmoAo = surfaceAo;
+            #endif
             atmoReceiver = 3;
             if (view.fogDistance > 0.0 && uAtmoParams.x > 0.5)
             {
@@ -927,13 +1227,28 @@ static class CharacterShaders
                 // Hair is no character receiver (kenshiLight's bit 19): its cards shadow each other into black, and its own shading has no single surface.
                 // It says it is hair instead (bit 21), which the lamps' rays alone read: they leave past its own cards (LampShadowShaders lampLift), so a
                 // hat, the head and the room still take a lamp from it. Unshadowed, a beard glowed in a face a hat kept dark.
-                if (m.shading == 2u) giAlbedoOut.w = (giAlbedoOut.w & ~524288u) | 2097152u;
                 // Skin tells the lamp pass its share and its row of the scattering table (bits 28-31 and 20-27), for the band to be taken back with a blocked lamp's light.
-                // What is worn says so (bit 20; skin has its table row there), for the characters' traced occlusion (CharacterOcclusionPass).
-                else if ((giAlbedoOut.w & 524288u) != 0u && skin <= 0.0) giAlbedoOut.w |= flag(f, 16384u) ? 1048576u : 0u;
+                // Non-skin pixels (bits 28-31 == 0) pack worn in bit 20 (CharacterOcclusionPass, TracedSunShaders, LampShadowShaders), gloss in 5 bits
+                // (z[28..31] + w[27], 1..31 -> 0..1), and metal specular colour in 6 bits per channel (z[16..21], z[22..27], w[21..26], sqrt-encoded; 0 dielectric)
+                // so LampShadowShaders rebuilds metallic highlights in their own hue instead of subtracting achromatic luminance and leaving red in shadows.
+                uint skinBits = uint(clamp(skin, 0.0, 1.0) * 15.0 + 0.5);
+                if (m.shading == 2u) giAlbedoOut.w = (giAlbedoOut.w & ~524288u) | 2097152u;
+                else if ((giAlbedoOut.w & 524288u) != 0u && skinBits == 0u)
+                {
+                    uint g = uint(clamp(mix(gloss, 0.95, eyeShare), 0.0, 1.0) * 30.0 + 0.5) + 1u;
+                    giAlbedoOut.z |= (g & 15u) << 28;
+                    giAlbedoOut.w |= (flag(f, 16384u) ? 1048576u : 0u) | ((g >> 4) << 27);
+                    if (metal > 0.0)
+                    {
+                        uvec3 s = max(uvec3(sqrt(clamp(mix(vec3(0.04), albedo, metal), 0.0, 1.0)) * 63.0 + 0.5), uvec3(1u));
+                        giAlbedoOut.z |= (s.r << 16) | (s.g << 22);
+                        giAlbedoOut.w |= s.b << 21;
+                    }
+                }
                 else if ((giAlbedoOut.w & 524288u) != 0u)
-                    giAlbedoOut.w |= (uint(sqrt(clamp(min(curvature, 2.0) * {{F(SkinCurvatureScale)}}, 0.0, 1.0)) * 255.0 + 0.5) << 20) | (uint(clamp(skin, 0.0, 1.0) * 15.0 + 0.5) << 28);
+                    giAlbedoOut.w |= (uint(sqrt(clamp(min(curvature, 2.0) * {{F(SkinCurvatureScale)}}, 0.0, 1.0)) * 255.0 + 0.5) << 20) | (skinBits << 28);
             }
+            #ifndef CHAR_WORLD_ONLY
             // The studio (Meitou, the previewsun switch; the editor's stage and the portraits, a fog distance of -4): a fixed warm sun and a sky over a sunlit
             // ground, so the still shows form without depending on the hour it was drawn (docs/character-renderer.md "Meitou stage and portraits").
             else if (view.fogDistance == -4.0)
@@ -946,9 +1261,12 @@ static class CharacterShaders
                 // The sky above (cool) and the sunlit sand below (warm bounce), by the normal's height.
                 vec3 h = normalize(l + v);
                 float diff = max(dot(n, l), 0.0);
-                float spec = pow(max(dot(n, h), 0.0), 8.0 + 56.0 * gloss) * gloss * 0.6;
+                float spec = pow(max(dot(n, h), 0.0), 8.0 + 56.0 * gloss) * gloss * 0.6 * (1.0 - eyeShare);
                 // The sky's light where the character leaves it open (the large shapes: a hood over the face), the screen's occlusion for the folds.
                 float skyOpen = studioSky(vWorld, n) * mix(1.0, studioOcclusion(), 0.6);
+                #ifdef CHAR_PBR_MASKS
+                skyOpen *= surfaceAo;
+                #endif
                 colour = albedo * (studioAmbient(n, skyOpen) + diffSkin * studioSun * shade) + spec * diff * studioSun * shade;
                 if (surfaceOn) colour += surfaceSpecular(l) * studioSun * shade + surfaceAmbient(studioAmbient(n, skyOpen));
                 {{(Environment.GetEnvironmentVariable("MEITOU_STUDIO_DEBUG") == "1" ? "colour = vec3(shade, studioSky(vWorld, n), studioOcclusion());" : "")}}
@@ -959,7 +1277,7 @@ static class CharacterShaders
                 vec3 l = normalize(view.lightDir);
                 bool hdr = view.fogDistance < -2.5;
                 float key = view.fogDistance == {{F(CharacterRenderer.PortraitKeyView)}} ? 0.7 : 0.6;
-                colour = rttLight(albedo, n, v, l, gloss, hdr, skinDiffuse(n, smoothNormal, l, curvature, hdr ? skin : 0.0, albedo), key);
+                colour = rttLight(albedo, n, v, l, gloss, hdr, skinDiffuse(n, smoothNormal, l, curvature, hdr ? skin : 0.0, albedo), key, 1.0 - eyeShare);
                 if (surfaceOn) colour += surfaceSpecular(l) * key * 0.5;
             }
             else if (view.fogDistance < 0.0)
@@ -985,6 +1303,7 @@ static class CharacterShaders
                 float specular = nl * D * fv / PI;
                 colour = clamp(albedo * PI * nl * 0.6 + specular, 0.0, 1.0);
             }
+            #endif
             else
             {
                 vec3 l = normalize(view.lightDir);
@@ -992,7 +1311,7 @@ static class CharacterShaders
                 vec3 diffSkin = skinDiffuse(n, smoothNormal, l, curvature, skin, albedo);
                 vec3 ambient = mix(vec3(0.22, 0.20, 0.18), vec3(0.42, 0.45, 0.50), 0.5 + 0.5 * n.y);
                 vec3 h = normalize(l + v);
-                float spec = pow(max(dot(n, h), 0.0), 8.0 + 56.0 * gloss) * gloss * 0.5;
+                float spec = pow(max(dot(n, h), 0.0), 8.0 + 56.0 * gloss) * gloss * 0.5 * (1.0 - eyeShare);
                 vec3 sunLight = vec3(1.0, 0.97, 0.92);
                 colour = albedo * (ambient + diffSkin * sunLight) + spec * diff * sunLight;
                 if (surfaceOn) colour += surfaceSpecular(l) * sunLight;
@@ -1005,7 +1324,12 @@ static class CharacterShaders
                 float glowRim = 1.0 - max(dot(n, v), 0.0);
                 colour += vGlow.rgb * abs(vGlow.a) * glowMask * (0.7 + 0.6 * glowRim * glowRim);
             }
-            if (!icon) colour += albedo * eyeGlow;   // glowing eyes, after the light as in the game's lighting pass; its icons (rtticons.hlsl) have none
+            #ifdef CHAR_PBR_MASKS
+            if (!icon) colour += albedo * eyeGlow + emissiveRgb;   // glowing eyes, EMISSIVE items and RGB emissive maps; icons (rtticons.hlsl) have none
+            #else
+            if (!icon) colour += albedo * eyeGlow;   // glowing eyes and EMISSIVE items, after the light; icons (rtticons.hlsl) have none
+            #endif
+            {{CharacterSurfaceHooks.EmissiveCall()}}
             // A presentation fill (CharacterRenderer.Fill, 0 in play): ambient light, stronger towards the silhouette as a back light rims it.
             if (view.fogDistance > 0.0 && dot(pc.fill.rgb, pc.fill.rgb) > 0.0)
             {
@@ -1066,7 +1390,7 @@ static class CharacterShaders
         flat in uint vMaterial;
         in float vHidden;
         layout(location = 0) out vec4 fragColour;
-        """ + DepthConvention.Glsl + """
+        """ + DepthConvention.Glsl + MotionCamera.Glsl + MotionCamera.ShownGlsl + """
         void main()
         {
             if (vHidden > 0.0) discard;
@@ -1078,17 +1402,15 @@ static class CharacterShaders
             else if (m.shading == 0u && (f & 512u) != 0u) { if (tex(m.tex[1], vUv).a < 0.6) discard; }
             // A see-through item writes no depth where it is blended, so the stored depth is what lies behind it, which the test below rejects.
             float stored = texelFetch(textures2D[nonuniformEXT(pc.depthIndex)], ivec2(gl_FragCoord.xy), 0).r;
-            if (depthIsSky(stored)) discard;
-            float zs = depthViewZ(stored, view.nearPlanes), zf = depthViewZ(gl_FragCoord.z, view.nearPlanes);
-            if (abs(zs - zf) > 0.002 * zs + 0.05) discard;
-            vec2 now = vNow.xy / vNow.w - view.jitterNdc, previous = vPrevious.xy / vPrevious.w;
-            fragColour = vec4((now - previous) * 0.5, 0.0, 0.0);
+            if (!motionShown(stored, depthViewZ(gl_FragCoord.z, view.nearPlanes), view.nearPlanes)) discard;
+            vec2 now = vNow.xy / vNow.w - view.jitterNdc;
+            fragColour = vec4(motionUv(now, vPrevious, vec2(0.0)), 0.0, 0.0);
         }
         """;
 }
 
 /// <summary>
-/// The C# side of <c>CharMaterial</c> (std430, 256 bytes): the part's textures by bindless index and its colours.
+/// The C# side of <c>CharMaterial</c> (std430, 272 bytes): the part's textures by bindless index and its colours.
 /// </summary>
 [StructLayout(LayoutKind.Sequential)]
 struct CharacterMaterialRecord
@@ -1112,9 +1434,9 @@ struct CharacterMaterialRecord
     public Vector4 ShirtColour, SkinTone, HairColour, HairAlpha, HairMult, BeardAlpha, DiffuseChannel, AlphaChannel, Colour1, Colour2;
 
     /// <summary>
-    /// The record's size in bytes (std430).
+    /// The record's size in bytes (std430: 16 header + 24×4 tex + 10×16 vec4 = 272 bytes, 16-byte aligned).
     /// </summary>
-    public const int Size = 256;
+    public const int Size = 272;
 }
 
 /// <summary>

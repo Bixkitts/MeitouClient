@@ -80,6 +80,20 @@ sealed partial class InteriorView(GameHost host)
     /// </summary>
     readonly Dictionary<CharacterId, ClosedCover> _npcCover = [];
     /// <summary>
+    /// The characters the mods' interior opener filters decided otherwise about this frame (<see cref="AskOpeners"/>): the viewer's own that do
+    /// not open the building they stand in, and others that do. Empty without a filter.
+    /// </summary>
+    readonly HashSet<CharacterId> _overruled = [];
+    /// <summary>
+    /// The buildings holding one of the viewer's characters a filter refused this frame: the simulation still takes them as shown
+    /// (<see cref="PublishShown"/>). Empty without a filter.
+    /// </summary>
+    readonly HashSet<string> _refused = new(StringComparer.Ordinal);
+    /// <summary>
+    /// The buildings the filters open this frame, one entry for each character that does (<see cref="AskOpeners"/>, reused).
+    /// </summary>
+    readonly List<InteriorVolume> _toOpen = [];
+    /// <summary>
     /// The carriers the mods cut away from view (<see cref="Modding.ModFrame.HiddenCarriers"/>): what stands on their floors is treated as what
     /// stands above a building's shown floor.
     /// </summary>
@@ -120,6 +134,12 @@ sealed partial class InteriorView(GameHost host)
     const float DeckSurfaceMargin = 4;
 
     /// <summary>
+    /// The active floor range <c>(Min, Max)</c> for this frame (0..3 for vanilla buildings; wider when an open or followed building reaches below
+    /// 0 or above 3).
+    /// </summary>
+    internal (int Min, int Max) FloorBounds => (_minFloor, _maxFloor);
+
+    /// <summary>
     /// The viewed floor (the game's global floor): 0 at the start, stepped by PageUp / PageDown (<see cref="StepFloor"/>), and set to the
     /// followed character's floor when the camera starts following it or that character changes floor. Clamped to <c>[_minFloor, _maxFloor]</c>
     /// (0..3 for vanilla buildings; wider when an open or followed building has basements or floors above 3).
@@ -157,31 +177,105 @@ sealed partial class InteriorView(GameHost host)
     /// Every frame: each non-destroyed building that holds a player character (its indoor hull contains the character) is put in the interior view at
     /// the viewed floor; one left within the last 10 s of game time stays in it with every floor shown; every other building shows its outside. Game:
     /// the player interface's per-frame interior driver over the player's characters. Then the characters in those buildings above their shown floor
-    /// are marked to be left out of the draw list (<see cref="CharacterAboveViewed"/>).
+    /// are marked to be left out of the draw list (<see cref="CharacterAboveViewed"/>). With nothing looking (<paramref name="looked"/> false: a
+    /// server with a hub that no agent, benchmark or screen reads, <c>HeadlessGameLoop.AnyoneLooks</c>) the view is still made and handed on, as
+    /// the simulation, the code mods and the camera read it, but nothing is marked hidden (<see cref="ForgetHidden"/>).
     /// </summary>
-    internal void UpdateInteriorView()
+    internal void UpdateInteriorView(bool looked = true)
     {
         if (host.ObjectSpace is not { } objects)
         {
             ClearSurfaceHide();
             return;
         }
+
+        var characters = host.Session.CurrentSnapshot.Characters;
+        OpenInteriors(objects, characters);
+        PublishView(objects);
+        if (looked) HideFromView(objects, characters);
+        else ForgetHidden();
+    }
+
+    /// <summary>
+    /// <see cref="UpdateInteriorView"/>'s buildings in the view and the floor each shows: those holding one of the viewer's characters, those build
+    /// mode furnishes, the agent channel's, those held open after being left; then the floor bounds, the followed character's floor and the viewed
+    /// floor shown.
+    /// </summary>
+    void OpenInteriors(Rendering.Objects.IObjectSpace objects, IReadOnlyList<CharacterSnapshot> characters)
+    {
+        // Before the view is cleared: a filter reading ModFrame.ShownFloors gets the last frame's, whole.
+        bool filtered = AskOpeners(objects, characters);
         InteriorFloors.Clear();
         _viewed.Clear();
         _furnished.Clear();
-        HiddenIndoors.Clear();
-        var characters = host.Session.CurrentSnapshot.Characters;
-        foreach (var c in characters)
-            if (IsOwnPlayer(c) && objects.InteriorAt(host.Characters.DrawnPosition(c), InsideMargin) is { } building
-                    && InteriorFloors.TryAdd(building.PlacementId, 0))
-                _viewed.Add(building);
+        OpenOccupied(objects, characters, filtered);
         OpenForFurniture(objects);
+        OpenForEditor(objects);
         host.AgentInterior.ApplyForcedInteriorView(objects);
         HoldLeftOpen(objects);
         UpdateFloorBounds(objects);
         FollowFloor(objects);
         host.AgentInterior.ApplyForcedFloor();
         ShowViewedFloor();
+    }
+
+    /// <summary>
+    /// While a mod filters the openers (<see cref="Ui.UiRegistration.AddInteriorOpenerFilter"/>), asks once about every character standing in a
+    /// building: the buildings to open go in <see cref="_toOpen"/>, the characters answered otherwise than by default in <see cref="_overruled"/>
+    /// and the buildings of the viewer's own among them in <see cref="_refused"/>. False without a filter. A carried character stands where its
+    /// carrier does, as for the hiding (<see cref="HideClosedIn"/>, whose kept answers the lookup shares), so a body and its carrier agree.
+    /// </summary>
+    bool AskOpeners(Rendering.Objects.IObjectSpace objects, IReadOnlyList<CharacterSnapshot> characters)
+    {
+        _overruled.Clear();
+        _refused.Clear();
+        if (host.Player is not { HasModInteriorOpeners: true } player) return false;
+
+        _toOpen.Clear();
+        PruneCover(characters.Count);
+        var followed = player.Follow;
+        foreach (var c in characters)
+        {
+            var at = host.Characters.TrackedPosition(c);
+            if (InteriorOf(objects, at, ref CoverOf(c.Id)) is not { } building) continue;
+
+            bool own = IsOwnPlayer(c);
+            bool opens = player.ModOpensInterior(new Ui.UiInteriorOpenerContext(c, building.PlacementId, own, followed == c.Id, own));
+            if (opens) _toOpen.Add(building);
+            if (opens == own) continue;
+
+            _overruled.Add(c.Id);
+            if (own) _refused.Add(building.PlacementId);
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Puts in the view the buildings the filters open (<paramref name="filtered"/>: <see cref="AskOpeners"/> ran), else each one holding one of the
+    /// viewer's characters.
+    /// </summary>
+    void OpenOccupied(Rendering.Objects.IObjectSpace objects, IReadOnlyList<CharacterSnapshot> characters, bool filtered)
+    {
+        if (filtered)
+        {
+            foreach (var building in _toOpen)
+                if (InteriorFloors.TryAdd(building.PlacementId, 0)) _viewed.Add(building);
+            return;
+        }
+
+        foreach (var c in characters)
+            if (IsOwnPlayer(c) && objects.InteriorAt(host.Characters.DrawnPosition(c), InsideMargin) is { } building
+                    && InteriorFloors.TryAdd(building.PlacementId, 0))
+                _viewed.Add(building);
+    }
+
+    /// <summary>
+    /// Hands the view on: the mods' hidden surface and carriers, the buildings shown to the simulation (<see cref="PublishShown"/>), the object
+    /// space's view and the renderer's, and the camera's floor rays.
+    /// </summary>
+    void PublishView(Rendering.Objects.IObjectSpace objects)
+    {
         ShowHiddenSurface(objects);
         Carriers.Update(host.Session.CurrentSnapshot);
         PublishShown();
@@ -191,14 +285,36 @@ sealed partial class InteriorView(GameHost host)
         host.Session.Camera.Floors ??= CameraFloor;
         host.Session.Camera.BasementFloors ??= CameraBasementFloor;
         host.Session.Camera.Features ??= CameraFeature;
+    }
+
+    /// <summary>
+    /// What the view leaves out of the draw and the picks: the characters above their building's shown floor or on a carrier cut away, those
+    /// covered in a closed building, those in an arriving one, then the ground items (<see cref="GroundItemSync.UpdateGroundVisibility"/>).
+    /// </summary>
+    void HideFromView(Rendering.Objects.IObjectSpace objects, IReadOnlyList<CharacterSnapshot> characters)
+    {
+        HiddenIndoors.Clear();
         if (InteriorFloors.Count > 0 || Carriers.Hidden.Count > 0)
         {
             foreach (var c in characters)
                 if (CharacterAboveViewed(c)) HiddenIndoors.Add(c.Id);
         }
+
         HideClosedIn(objects, characters);
         if (host.ActiveObjects is { } drawn) HideInArriving(drawn, characters);
         host.GroundItemSync.UpdateGroundVisibility();
+        if (host.Player?.Markers?.Christmas is { } scene) scene.HideWrappedItems();
+    }
+
+    /// <summary>
+    /// With nothing looking: no character or ground item is hidden (nothing reads them: they only feed the draw, the picks, the interface and the
+    /// agent's reports), and the closed-building answers kept are dropped, so a frame that looks again asks afresh rather than from a stale place.
+    /// </summary>
+    void ForgetHidden()
+    {
+        HiddenIndoors.Clear();
+        _npcCover.Clear();
+        host.GroundItemSync.ForgetGroundVisibility();
     }
 
     /// <summary>
@@ -223,20 +339,45 @@ sealed partial class InteriorView(GameHost host)
     bool IsOwnPlayer(CharacterSnapshot c) => host.Player?.IsViewers(c) ?? c.IsPlayer;
 
     /// <summary>
-    /// The <c>closedinteriors</c> switch: leaves out the characters other than the players' covered inside a closed building
-    /// (<see cref="InClosedBuilding(Rendering.Objects.IObjectSpace, Vector3, ref ClosedCover)"/>); they live on, unposed and undrawn.
+    /// Whether <paramref name="c"/> opens the interiors it enters this frame, so a closed or arriving building never hides it: the viewer's own
+    /// characters, except as the mods' filters decided (<see cref="_overruled"/>).
+    /// </summary>
+    bool IsOpener(CharacterSnapshot c) => IsOwnPlayer(c) != _overruled.Contains(c.Id);
+
+    /// <summary>
+    /// The closed-building answer kept for character <paramref name="id"/> (<see cref="_npcCover"/>), empty at first.
+    /// </summary>
+    ref ClosedCover CoverOf(CharacterId id) =>
+        ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(_npcCover, id, out _);
+
+    /// <summary>
+    /// Drops the kept answers once they are far more than the <paramref name="characters"/> there are.
+    /// </summary>
+    void PruneCover(int characters)
+    {
+        if (_npcCover.Count > characters * 2 + 64) _npcCover.Clear();
+    }
+
+    /// <summary>
+    /// The <c>closedinteriors</c> switch: leaves out the characters that do not open interiors (<see cref="IsOpener"/>) covered inside a closed
+    /// building (<see cref="InClosedBuilding(Rendering.Objects.IObjectSpace, Vector3, ref ClosedCover)"/>); they live on, unposed and undrawn.
     /// </summary>
     void HideClosedIn(Rendering.Objects.IObjectSpace objects, IReadOnlyList<CharacterSnapshot> characters)
     {
         if (!Rendering.Objects.ClosedBuildings.HideInside) return;
 
-        if (_npcCover.Count > characters.Count * 2 + 64) _npcCover.Clear();
+        PruneCover(characters.Count);
+
+        // For a crowd in open country, checking the loaded zones once saves a room lookup for every character.
+        if (characters.Count >= 256 && !objects.LoadedInteriors().Any()) return;
+
         foreach (var c in characters)
         {
-            if (c.IsPlayer) continue;
+            if (IsOpener(c)) continue;
 
-            ref var cover = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(_npcCover, c.Id, out _);
-            if (InClosedBuilding(objects, host.Characters.TrackedPosition(c), ref cover)) HiddenIndoors.Add(c.Id);
+            ref var cover = ref CoverOf(c.Id);
+            var at = host.Characters.TrackedPosition(c);
+            if (InClosedBuilding(objects, at, ref cover, character: true)) HiddenIndoors.Add(c.Id);
         }
     }
 
@@ -245,12 +386,27 @@ sealed partial class InteriorView(GameHost host)
     /// <see cref="InteriorVolume.CoveredWhenReady"/>, so a building whose floor collision is still being built answers no rather than stall the
     /// frame. <paramref name="cover"/> keeps the answer while the point moves less than <see cref="CoverMove"/> in the same building.
     /// </summary>
-    internal bool InClosedBuilding(Rendering.Objects.IObjectSpace objects, Vector3 at, ref ClosedCover cover)
-    {
-        var room = objects is Rendering.Objects.WorldObjectRenderer renderer
+    internal bool InClosedBuilding(Rendering.Objects.IObjectSpace objects, Vector3 at, ref ClosedCover cover) =>
+        InClosedBuilding(objects, at, ref cover, character: false);
+
+    /// <summary>
+    /// The building holding <paramref name="at"/>, or null, through the lookup <paramref name="cover"/> keeps.
+    /// </summary>
+    static InteriorVolume? InteriorOf(Rendering.Objects.IObjectSpace objects, Vector3 at, ref ClosedCover cover) =>
+        objects is Rendering.Objects.WorldObjectRenderer renderer
             ? renderer.InteriorAt(at, InsideMargin, ref cover.Interior)
             : objects.InteriorAt(at, InsideMargin);
-        if (room is null || InteriorFloors.ContainsKey(room.PlacementId) || objects.Construction?.ContainsKey(room.PlacementId) == true) return false;
+
+    /// <summary>
+    /// A character stays visible under the canopy of an open-sided warehouse. Ground items keep the normal closed-building rule.
+    /// </summary>
+    bool InClosedBuilding(Rendering.Objects.IObjectSpace objects, Vector3 at, ref ClosedCover cover, bool character)
+    {
+        var room = InteriorOf(objects, at, ref cover);
+        if (room is null || (character && room.UnmaskedTerrain)) return false;
+        if (InteriorFloors.ContainsKey(room.PlacementId)) return false;
+        if (objects.Construction?.ContainsKey(room.PlacementId) == true) return false;
+
         if (ReferenceEquals(cover.Room, room) && Vector3.DistanceSquared(at, cover.At) <= CoverMove * CoverMove) return cover.Covered;
 
         bool covered = room.CoveredWhenReady(at);
@@ -260,15 +416,15 @@ sealed partial class InteriorView(GameHost host)
     }
 
     /// <summary>
-    /// Leaves out the characters standing in a building still streaming in, the viewer's own excepted: they appear with it, as its furniture does
-    /// (docs/render-objects.md "Arriving buildings").
+    /// Leaves out the characters standing in a building still streaming in, those that open it (<see cref="IsOpener"/>) excepted: they appear with
+    /// it, as its furniture does (docs/render-objects.md "Arriving buildings").
     /// </summary>
     void HideInArriving(Rendering.Objects.WorldObjectRenderer objects, IReadOnlyList<CharacterSnapshot> characters)
     {
         if (!objects.AnyArriving) return;
         foreach (var c in characters)
         {
-            if (IsOwnPlayer(c) || objects.InteriorAt(host.Characters.TrackedPosition(c), InsideMargin) is not { } building) continue;
+            if (IsOpener(c) || objects.InteriorAt(host.Characters.TrackedPosition(c), InsideMargin) is not { } building) continue;
             if (objects.BuildingArriving(building.PlacementId)) HiddenIndoors.Add(c.Id);
         }
     }
@@ -381,6 +537,15 @@ sealed partial class InteriorView(GameHost host)
         if (_furnishIds.Count == 0) return;
 
         AddFurnishedInteriors(objects, centre, radius);
+    }
+
+    /// <summary>
+    /// The level editor's interior edit mode opens the building it edits (docs/game/interior-editor.md).
+    /// </summary>
+    void OpenForEditor(Rendering.Objects.IObjectSpace objects)
+    {
+        if (host.Player?.LevelEditorPanel.Layout.OpenBuilding is not { } key || objects.InteriorFor(key) is not { } room) return;
+        if (InteriorFloors.TryAdd(room.PlacementId, ViewedFloorValue)) _furnished.Add(room);
     }
 
     /// <summary>
@@ -585,36 +750,60 @@ sealed partial class InteriorView(GameHost host)
 
     /// <summary>
     /// Hands the buildings in the view this frame to the simulation (<see cref="WorldSession.ShownInteriors"/>) when they changed: a new set, as the
-    /// ticks may run beside the frame.
+    /// ticks may run beside the frame. One holding a character of the viewer's own that a mod keeps from opening it (<see cref="_refused"/>) counts
+    /// as shown there, so what is said inside it, and the reactions such lines carry, stay as without the mod.
     /// </summary>
     void PublishShown()
     {
-        if (_published.Count == InteriorFloors.Count && InteriorFloors.Keys.All(_published.Contains) && host.Session.ShownInteriors == _published)
+        int refused = 0;
+        bool same = true;
+        foreach (string id in _refused)
+        {
+            same &= _published.Contains(id);
+            if (!InteriorFloors.ContainsKey(id)) refused++;
+        }
+        if (same && _published.Count == InteriorFloors.Count + refused && InteriorFloors.Keys.All(_published.Contains)
+                && host.Session.ShownInteriors == _published)
             return;
 
         _published = new HashSet<string>(InteriorFloors.Keys, StringComparer.Ordinal);
+        _published.UnionWith(_refused);
         host.Session.ShownInteriors = _published;
     }
 
     /// <summary>
-    /// While the camera follows a character: a new follow sets the viewed floor to the character's floor, and so does a change of that floor later; a
-    /// PageUp / PageDown in between stays until then (game: FUN_1407f5400 and the per-frame FUN_140801630). Outside a building a character is on
-    /// floor 0; in a bed or cage that stores its floor, on that one (as <see cref="CharacterAboveViewed"/>).
+    /// Focusing a character (<see cref="PlayerInterface.CentreOn"/>) sets the viewed floor to the character's floor, one the camera follows already
+    /// too. While the camera follows a character, a change of that floor later sets it as well; a PageUp / PageDown in between stays until then
+    /// (game: FUN_1407f5400 and the per-frame FUN_140801630).
     /// </summary>
     void FollowFloor(Rendering.Objects.IObjectSpace objects)
     {
+        if (host.Player is { FloorFocus: { } focused } player)
+        {
+            player.FloorFocus = null;
+            if (host.Session.CurrentSnapshot.Characters.FirstOrDefault(c => c.Id == focused) is { } shown) ViewedFloor = FloorOf(objects, shown);
+        }
+
         var follow = host.Player?.Follow;
         if (follow is not { } id || host.Session.CurrentSnapshot.Characters.FirstOrDefault(c => c.Id == id) is not { } c)
         {
             (_floorFollow, _followedFloor) = (null, NoFloor);
             return;
         }
-        var at = host.Characters.DrawnPosition(c);
-        int floor = c.HeldFloor is { } held
-            ? held.Floor
-            : objects.InteriorAt(at, InsideMargin) is { } building ? building.FloorAt(at) : 0;
+        int floor = FloorOf(objects, c);
         if (_floorFollow != id || floor != _followedFloor) ViewedFloor = floor;
         (_floorFollow, _followedFloor) = (id, floor);
+    }
+
+    /// <summary>
+    /// The floor a character is on: 0 outside a building; in a bed or cage that stores its floor, that one (as <see cref="CharacterAboveViewed"/>).
+    /// </summary>
+    int FloorOf(Rendering.Objects.IObjectSpace objects, CharacterSnapshot c)
+    {
+        if (c.HeldFloor is { } held) return held.Floor;
+
+        var at = host.Characters.DrawnPosition(c);
+        return objects.InteriorAt(at, InsideMargin) is { } building ? building.FloorAt(at) : 0;
     }
 
     /// <summary>

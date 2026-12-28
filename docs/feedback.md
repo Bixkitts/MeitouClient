@@ -2,17 +2,21 @@
 
 ## Reports service
 
-`services/Meitou.Reports` (ASP.NET minimal API, PostgreSQL), image `ghcr.io/vlcekm/meitou-reports` from `reports-image.yml`, runs on
+`services/Meitou.Services` (ASP.NET minimal API, PostgreSQL), image `ghcr.io/vlcekm/meitou-reports` from `services-image.yml`, runs on
 Cloudovna (stack `meitou-reports`, database `meitou-reports db`; redeployed by the `REPORTS_REDEPLOY_WEBHOOK_URL` secret). Published
-Native AOT on the chiseled `runtime-deps` image: Npgsql (slim builder) is the only package; JSON goes through the `ReportsJson`
-source-generated context (add new wire types there). It serves the game's feedback button (below), the launcher's benchmarks (below) and
+Native AOT on the chiseled `runtime-deps` image: Npgsql (slim builder) is the only package; JSON goes through the `ServicesJson`
+source-generated context (add new wire types there). It serves the game's feedback button (below), the launcher's benchmarks (below), the
+public server list ([replication](replication.md#server-list); `Servers.cs`, kept in memory, with the game's own `Meitou.Core/Online/Server*.cs`
+linked into the project and copied by the Dockerfile) and
 `GET /latest`: `{release, any}`, the newest full game release's version and the newest of any kind (nightlies included), no `v`.
 GitHub's releases (`v*` tags, every page up to 1000, with the GitHub App's or `GITHUB_TOKEN`'s token when set) are read at most every
 10 minutes.
 
 Environment: `DATABASE_URL` (postgresql URL) or `ConnectionStrings__Reports` (ADO.NET), `REPORTS_SALT` (required; reporters are
 stored as HMAC-SHA256 of it and the IP, 24 hex), `REPORTS_ADMIN_TOKEN` (`Authorization: Bearer` for the admin endpoints),
-`GITHUB_REPO`, and the feedback variables below. Client IP: `CF-Connecting-IP`, else the last `X-Forwarded-For` entry. Port 8080.
+`GITHUB_REPO`, and the feedback variables below. Port 8080. Client IP defaults to the socket peer.
+Set `REPORTS_TUNNEL_PROXY` only to the exact IP of a dedicated Cloudflare Tunnel ingress that overwrites `CF-Connecting-IP`.
+Only that peer can forward the client IP, one hop, before rate limiting. Keep the origin private. `X-Forwarded-For` is ignored.
 
 Benchmarks (`Bench.cs`, table `bench_session`: sender, handle, machine jsonb, platform, scenario, target, tier, version, fingerprint,
 legacy, data jsonb, summary). A session is one scenario at one tier benchmarked twice on one machine and build:
@@ -24,8 +28,10 @@ legacy, data jsonb, summary). A session is one scenario at one tier benchmarked 
   game version in both, and `game.version` equal to `target`, which must be a benchmark target. The runs are stored as they came (`data` = `{runs: [...]}`; jsonb reorders keys), the
   machine with its texts cut. The sender is the salted HMAC of `install:<installId>`, never served; it keeps at most 2 sessions per
   target, scenario, tier, version and platform (a third deletes its oldest). 20 posts per IP per 10 minutes.
-- `GET /bench/data` → `{sessions: [{id, at, handle, machine, platform, scenario, target, tier, version, legacy, data}]}`, newest
-  first, cached 60 s (a write clears it; one request rebuilds it, the rest wait). Cut to what the page draws (`BenchFeed`, row by row): a
+- `GET /bench/data[?before=<id>]` → `{sessions: [{id, at, handle, machine, platform, scenario, target, tier, version, legacy, data}]}`, newest
+  first. Pages end after 1,000 sessions or the row reaching 4 MiB. When present, `next` is the last included id as a string.
+  Pass it as `before` to continue. The first page is cached 60 s, cleared on write. One page is built at a time.
+  Cut to what the page draws (`BenchFeed`, row by row): a
   run keeps `scenario`, `startedAt`, `resolution`, `game`, `hardware` and each group's own values; a legacy row drops its `cpu_*_ms` and
   `gpu_*_ms` stage columns: served whole, the 36 MB answer ran the 512 MB service out of memory.
 - `GET /bench/session/{id}` → `{id, data}`, one session's stored `data` whole (stage timings included), `404` when there is none; cached
@@ -39,7 +45,7 @@ legacy, data jsonb, summary). A session is one scenario at one tier benchmarked 
   id, the same in every scenario, tier and segment. The fingerprint is stored but not shown. Its machine table filters, pages 20 rows and draws only the checked rows when any are.
   A click on a dot opens that session in a dialog: both runs' metrics, the selected group's stage times of run 2 or run 1 (CPU and GPU
   p50/p99, costliest first, the stages that took no time left out; the old kit's `cpu_<stage>_p50_ms` columns alike) and the machine.
-- The GETs send `Access-Control-Allow-Origin` for `https://meitou.kenshi.wiki` and `http://localhost:4321` (`Vary: Origin`).
+- The GETs send `Access-Control-Allow-Origin` for `https://meitou.martinvlcek.sk` and `http://localhost:4321` (`Vary: Origin`).
 - Admin `POST /admin/bench/legacy` `{sessions: [...]}` (the `/bench/data` fields plus `fingerprint`, `data` whole; the id ignored; at most 64 MB) replaces every
   legacy session in one transaction → `{imported}`. `meitou-tools bench-import [--commit 1e317e343~1] (--url <service> --token <admin>
   | --dry)`, run in the repo, builds them from the old Python kit's files in git history: one session per machine, 8-digit commit
@@ -69,22 +75,30 @@ the window, a wrapped text taller than its box widens it too and, once the windo
 size only grows, is kept for that viewport and interface scale, and starts again from the layout's (0.36 × 0.84 of the screen) when the form
 opens (Meitou's choice, as `MessageBoxFit` for the message box). **Observed** (the Faithful form's pictures at 1920 × 1080 and 1280 × 720 in English,
 German and Russian, the Meitou form's in German): the logs line does not fit on one line of the window in any of them.
-In multiplayer (host or client) the camera's location and the navmesh screenshot are sent as in singleplayer, and the save is the server's: once the
+In multiplayer (host or client) the camera's location and the navmesh screenshot are sent as in singleplayer. Only the player hosting can attach a
+save (`ReplicaConnection.IsHost`): writing the world stalls the game for everyone on it, so a client's save tick is greyed ("not on this server",
+`FeedbackCapture.SaveMissing`). The host's save is the server's: once the
 report has its upload token and the other attachments are up, the game asks the server with the host request `FeedbackSave` (the token as its
-text; `ReplicaConnection.AskHost`). Any seated player may ask, at most once a minute (`HubSettings.FeedbackSaveInterval`); the server
+text; `ReplicaConnection.AskHost`). The server takes the request from any seated player (older clients still send it), at most once a minute (`HubSettings.FeedbackSaveInterval`); the server
 (`ServerHostActions.FeedbackSave`, one at a time, refused as `Busy` while a save or load is under way or asked for) writes a feedback save on its
 next loop frame (`GameSaves.FeedbackSaveRequested`), zips it and uploads it to the report itself (`FeedbackSender.SendServerSave`), then answers
-`Ok`, or `Failed`, `TooLarge` (over 95 MB zipped) or `Busy`. A feedback save names no player: every player id in it (the clans' bindings and
-roles, the squads' control lists), which on a server is the player's identity, is written as `player-1`, `player-2` and so on, the same id the
-same name (`SaveIdentities.Hide`). A server started with `--no-feedback-saves`
+`Ok`, or `Failed`, `TooLarge` (over 95 MB zipped) or `Busy`. No player id is left in a feedback save: every one in it (the clans' bindings and
+roles, the members' `joinedWith`, the map pins' owners, whose names go too, and the squads' control lists), which on a server is the player's
+identity, is written as `player-1`, `player-2` and so on, the same id the same name (`SaveIdentities.Hide`). Names players typed stay as they are (a clan's too, which is its founder's name and `'s Faction` until renamed), and so does what a code mod keeps in its own save data. A server started with `--no-feedback-saves`
 answers `Off`, and its world rules say so (`WorldRules.NoFeedbackSaves`), so the form greys the save tick ("not on this server") before sending.
 The form waits for the answer as long as the server's upload may take and a few minutes more, less if the connection ends, and opens the issue
-only after `Ok`; any other answer stops the send with a message to untick the save. The screenshot is the frame after the press, drawn without the game menu and what it opens, the form, the settings
+only after `Ok`; any other answer stops the send with a message to untick the save. Once opened, the confirmation dialog (`FeedbackPanel.FeedbackSent`)
+shows the GitHub issue link, asks the player to check in on it periodically in case more info is needed to reproduce it, and offers Open Link
+(`BrowserLink.Open`), Copy Link and OK. Each created issue is also recorded in `feedback-issues.json` in `DataFolder.Root`
+(`%LocalAppData%\Meitou`; `FeedbackActivity`); when the Interface setting "Check my feedback for activity" (`UserConfig.FeedbackCheckActivity`,
+default on) is enabled, the main menu asynchronously polls GitHub's public REST API (with `If-None-Match` ETags, swallowing all errors) and
+shows a single scrollable "New activity on your feedback" dialog (`MessageLinkList`) listing every updated issue as a clickable link whenever
+tracked issues gain new comments or are closed or reopened. The screenshot is the frame after the press, drawn without the game menu and what it opens, the form, the settings
 panel, debug overlays and pointer (the classic screens and Meitou UI's own windows alike ask `FeedbackPanel.HiddenInShot`); PNG (rows filtered), scaled to at most 2560 × 1440 and then by 0.75 until under 4.5 MB: GitHub's image proxy refuses images over 5 MB (**Verified** on a feedback issue: a 7.7 MB screenshot showed "Content length exceeded"; that 1440p frame is 5.6 MB filtered, 3.3 MB at 1080p), so the service links a picture over 5,000,000 bytes (from older games) instead of embedding it. The save is made only when Send is pressed (in multiplayer by the server, above), into a temporary folder, zipped and deleted after; over 95 MB zipped it is refused before anything is sent. The logs go as the
 service's one log attachment, gzipped: a single file as it is, several one after another, each after a `======== <file> ========` line
-(each is kept under 10 MiB, `GameLog`). The logs are written with the player's home folder (`Environment.SpecialFolder.UserProfile`)
-shown with its last part, the user name, as `<username>` (`C:\Users\<username>`, either slash, any case; `UserName`), and the automatic
-multiplayer name (`player-` and the user name, `MultiplayerSettings.DefaultPlayerName`) as `player-<username>`, since players share the
+(each is kept under 10 MiB, `GameLog`; [`MEITOU_LOG_CAP_MB`](launch-options.md#environment-variables)). The logs are written with the player's home folder (`Environment.SpecialFolder.UserProfile`)
+shown with its last part, the user name, as `<username>` (`C:\Users\<username>`, either slash, any case; `UserName`), and the legacy automatic
+multiplayer name (`player-` and the user name) as `player-<username>`, since players share the
 files by hand too; lines an older game wrote are rewritten so when the log opens, and the sent copy is hidden the same way.
 What is uploaded also hides the save names the player chose (`SaveNames`, the one step for the logs, the `meitou.user.json` copy and the form's
 title and body; the files on disk keep them). Each part of a save path under a save root (Meitou's `save`, the install's `save`, the original's
@@ -110,14 +124,17 @@ Service side (`Feedback.cs`, table `feedback`): `POST /feedback` (JSON form, whi
 attachment is `PUT /feedback/{token}/{screenshot|navmesh|save|log|settings}` with the raw body (save at most 95,000,000 bytes, settings 1 MiB, others 16 MiB: Cloudflare
 takes 100 MB a request); `POST /feedback/{token}/send` opens the issue on `GITHUB_REPO`, labelled `creator difficult to contact` when neither a Discord name nor a GitHub account was sent, with the issue type of the form's `kind` (`bug` Bug, `feature` Feature, `other` Task; none for an older game's form, and when GitHub refuses the type the issue is opened again without it) (the session mode, Discord name and GitHub account, when sent, in its details table; the account links its profile when it has the form of a GitHub user name, never as an @mention) (@ in the player's text gets a zero-width space) and returns `{number, url}`, again on a repeat. Files live in
 `FEEDBACK_DIR/{token}/` and are public at `GET /feedback/{token}/{screenshot.png|navmesh.png|save.zip|log.txt|meitou.user.json}` (the log stored gzipped, served with
-`Content-Encoding: gzip`), kept forever; admin `DELETE /feedback/{token}` removes one. Limits: 20 forms per reporter (the salted IP hash)
+`Content-Encoding: gzip`). The single service process reserves space for concurrent uploads against a 32 GiB attachment quota,
+including drafts. Uploads that would exceed it return 507. Submitted files stay until admin `DELETE /feedback/{token}`.
+Limits: 20 forms per reporter (the salted IP hash)
 per day, 60 requests per IP per 10 minutes; forms never sent are deleted after a day. Env: `GITHUB_APP_ID` and
 `GITHUB_APP_PRIVATE_KEY` (PEM; `\n` escapes allowed) of the GitHub App "Sane Cat-Lon" (Issues read/write, installed on the repo), so issues are
 authored by its bot (`GithubAuth.cs`: JWT → installation token, cached for its hour); else `GITHUB_TOKEN` (fine-grained, Issues read/write;
-issues then show its owner); with neither, sends are refused. `FEEDBACK_DIR` (default `/data/feedback`, a persistent volume: the image creates it
+issues then show its owner); with neither, GitHub sends are refused. `FEEDBACK_DIR` (default `/data/feedback`, a persistent volume: the image creates it
 owned by the app user), `PUBLIC_URL` (the links' base, default the Cloudovna address).
 
-A crash .NET cannot catch (a native access violation, a stack overflow, a fail-fast) cuts log.txt off with no line. On Windows the next
+A crash .NET cannot catch (a native access violation, a stack overflow, a fail-fast) cuts log.txt off with no line. The lines before it are in the file (each is handed to the system at once; only a power cut or a
+system crash can lose the last 250 ms, `GameLog.FlushGapMs`). On Windows the next
 start (`PreviousCrash`, after the log's header) reads the Application event log's Windows Error Reporting record (Application Error 1000) and the
 .NET Runtime's (1023, 1025, 1026) of this executable since the previous run's header into `crash` lines: the exception code, the faulting module,
 its version and offset, and the runtime's text. A crashed run's own lines therefore end abruptly, and its cause is in the next run's start (#1619).

@@ -33,6 +33,18 @@ public sealed partial class UiPainter : IDisposable
     internal const string LineType = "Line", LineFrom = "LineFrom", LineTo = "LineTo", LineWidth = "LineWidth";
 
     /// <summary>
+    /// The type of the control that stands for the world map's roads and the code mods' lines in the painting order: drawn by
+    /// <see cref="MapRoads"/>, inside its clip.
+    /// </summary>
+    internal const string MapRoadsType = "MapRoads";
+
+    /// <summary>
+    /// The type of a control drawn as a vector speaker icon inside its bounds in its background colour, with optional <see cref="SpeakerLevel"/>
+    /// (0..1) and <see cref="SpeakerMuted"/> (<c>"true"</c>).
+    /// </summary>
+    internal const string SpeakerIconType = "SpeakerIcon", SpeakerLevel = "SpeakerLevel", SpeakerMuted = "SpeakerMuted";
+
+    /// <summary>
     /// A control property (pixels): the smallest its caption is drawn, in place of the frame's minimum text size; a code mod's character panel line
     /// drawn smaller than the HUD's text takes it (<c>UiCharacterLine.TextScale</c>).
     /// </summary>
@@ -42,6 +54,11 @@ public sealed partial class UiPainter : IDisposable
     /// The overlay everything is drawn with: its device, its batches and its text when no font of the painter's is made.
     /// </summary>
     readonly DebugOverlay _overlay;
+
+    /// <summary>
+    /// Queues the world map's roads and the code mods' lines on the overlay, for a <see cref="MapRoadsType"/> control.
+    /// </summary>
+    internal Action<DebugOverlay>? MapRoads { get; init; }
 
     /// <summary>
     /// The GPU render target of the underlying overlay, used when <see cref="Ui.Hud.HudComposer"/> paints standalone menus in Meitou mode.
@@ -125,6 +142,11 @@ public sealed partial class UiPainter : IDisposable
     /// The Interface scale setting (1 = 100%): every size taken from the window's height is times this.
     /// </summary>
     public float InterfaceScale { get; set; } = 1;
+
+    /// <summary>
+    /// The painted control's own interface scale (<see cref="UiControl.InterfaceScale"/>); null: <see cref="InterfaceScale"/>.
+    /// </summary>
+    float? _controlScale;
 
     /// <summary>
     /// The game files the fonts were found at, by name (null: not found).
@@ -399,7 +421,7 @@ public sealed partial class UiPainter : IDisposable
     static readonly System.Buffers.SearchValues<char> LineEnds = System.Buffers.SearchValues.Create("\r\n\f\u0085\u2028\u2029");
 
     /// <summary>
-    /// What a text layout is made from: its font, caption, width, scale and the bits of its wrap, original, focused and numeric flags.
+    /// What a text layout is made from: its font, caption, width, scale and the bits of its wrap, original, focused, numeric and typed flags.
     /// </summary>
     readonly record struct TextLayoutKey(DebugOverlay Font, string Caption, float Width, float Scale, int Mode);
 
@@ -539,6 +561,23 @@ public sealed partial class UiPainter : IDisposable
     /// </summary>
     void PaintControl(UiControl c, int width, int height, Vector2 mouse, string? active, float minimumTextPixels, DebugOverlay.OverlayPass pass)
     {
+        _controlScale = c.InterfaceScale;
+        try
+        {
+            if (c.InterfaceScale is not null && minimumTextPixels > 0) minimumTextPixels = StandardTextPixels(height);
+            PaintControlParts(c, width, height, mouse, active, minimumTextPixels, pass);
+        }
+        finally
+        {
+            _controlScale = null;
+        }
+    }
+
+    /// <summary>
+    /// <see cref="PaintControl"/> at the control's own scale.
+    /// </summary>
+    void PaintControlParts(UiControl c, int width, int height, Vector2 mouse, string? active, float minimumTextPixels, DebugOverlay.OverlayPass pass)
+    {
         var b = c.Bounds;
         string widgetState = c.Properties.GetValueOrDefault("State") ?? DefaultWidgetState(c, b, mouse);
         bool selected = IsSelected(c, active);
@@ -555,6 +594,27 @@ public sealed partial class UiPainter : IDisposable
         if (c.Type == LineType)
         {
             PaintLine(c, clip, width, height, pass);
+            return;
+        }
+
+        if (c.Type == MapRoadsType)
+        {
+            _paintVolatile = true;   // the map pans and zooms without the control changing
+            MapRoads?.Invoke(_overlay);
+            _overlay.Flush(width, height, clip, pass);
+            return;
+        }
+
+        if (c.Type == Multiplayer.ServerShield.ControlType)
+        {
+            Multiplayer.ServerShield.Draw(b, c.Background with { W = c.Background.W * Alpha(c.Properties) }, _overlay.Triangle);
+            _overlay.Flush(width, height, clip, pass);
+            return;
+        }
+
+        if (c.Type == SpeakerIconType)
+        {
+            PaintSpeakerIcon(c, b, clip, width, height, pass);
             return;
         }
 
@@ -577,6 +637,22 @@ public sealed partial class UiPainter : IDisposable
         float.TryParse(c.Properties.GetValueOrDefault(LineWidth), NumberStyles.Float, CultureInfo.InvariantCulture, out float thickness);
         var colour = c.Background with { W = c.Background.W * Alpha(c.Properties) };
         _overlay.Line(from.X, from.Y, to.X, to.Y, MathF.Max(1, thickness), colour);
+        _overlay.Flush(width, height, clip, pass);
+    }
+
+    /// <summary>
+    /// A <see cref="SpeakerIconType"/> control: a vector speaker icon inside <paramref name="b"/> in its background colour.
+    /// </summary>
+    void PaintSpeakerIcon(UiControl c, UiRect b, UiRect clip, int width, int height, DebugOverlay.OverlayPass pass)
+    {
+        float level = float.TryParse(c.Properties.GetValueOrDefault(SpeakerLevel), NumberStyles.Float, CultureInfo.InvariantCulture, out float parsed)
+            ? parsed
+            : 1f;
+        bool muted = c.Properties.GetValueOrDefault(SpeakerMuted) == "true";
+        var colour = c.Background with { W = c.Background.W * Alpha(c.Properties) };
+        if (colour.W <= 0.001f) return;
+
+        Multiplayer.MeitouVoiceHud.DrawSpeakerIcon(_overlay, b, colour, level, muted);
         _overlay.Flush(width, height, clip, pass);
     }
 
@@ -623,11 +699,10 @@ public sealed partial class UiPainter : IDisposable
     /// </summary>
     void PaintImage(UiControl c, UiRect b, UiRect clip, int width, int height, DebugOverlay.OverlayPass pass)
     {
-        if (c.Type == "ImageBox" && MyGuiImages.Resolve(_resources, c.Properties) is { } shown && IsVolatileIcon(shown.Texture))
-            _paintVolatile = true;
+        if (c.Type != "ImageBox" || Textures.ResolveImage(_resources, c.Properties) is not { } image) return;
 
-        if (c.Type == "ImageBox" && MyGuiImages.Resolve(_resources, c.Properties) is { } image && IsImageReady(image.Texture))
-            DrawImageBox(c, image, b, clip, width, height, pass);
+        if (IsVolatileIcon(image.Texture)) _paintVolatile = true;
+        if (IsImageReady(image.Texture)) DrawImageBox(c, image, b, clip, width, height, pass);
     }
 
     /// <summary>
@@ -727,12 +802,12 @@ public sealed partial class UiPainter : IDisposable
     /// The UI scale on a viewport <paramref name="height"/> lines high: the height over the 1080 lines the layouts' pixel sizes are made for, times
     /// <see cref="InterfaceScale"/>.
     /// </summary>
-    float Scale(int height) => height / 1080f * InterfaceScale;
+    float Scale(int height) => height / 1080f * (_controlScale ?? InterfaceScale);
 
     /// <summary>
     /// <see cref="Scale"/> with the height's part kept within half and one and a half (the standard font's caption scale).
     /// </summary>
-    float ClampedScale(int height) => Math.Clamp(height / 1080f, 0.5f, 1.5f) * InterfaceScale;
+    float ClampedScale(int height) => Math.Clamp(height / 1080f, 0.5f, 1.5f) * (_controlScale ?? InterfaceScale);
 
     /// <summary>
     /// The skin's image parts in the widget's state (MyGUI's SubSkin, MainSkin and TileRect); <paramref name="on"/>: selected
@@ -870,7 +945,7 @@ public sealed partial class UiPainter : IDisposable
         bool wrap = c.Properties.GetValueOrDefault("WordWrap") == "true";
         bool crop = original && c.Properties.GetValueOrDefault("Ellipsize") != "true";
         var laid = LayOutText(c.Caption, font, textArea.Width, scale, wrap, crop,
-            focused, focused && c.Properties.GetValueOrDefault("Numeric") == "true");
+            focused, focused && c.Properties.GetValueOrDefault("Numeric") == "true", wrap && IsTypedCaption(c));
         string align = c.Properties.GetValueOrDefault("TextAlign") ?? "Left VCenter";
         float y = CaptionTop(c, textArea, font, scale, laid.Lines.Count, align, original);
         var frame = new CaptionFrame(font, textArea, textClip, scale, textColour, width, height, pass);
@@ -948,14 +1023,19 @@ public sealed partial class UiPainter : IDisposable
     static float CaptionTop(UiControl c, UiRect textArea, DebugOverlay font, float scale, int lineCount, string align, bool original)
     {
         // An EditBox scrolled by its bar (MyGuiPresentation: TextScroll pixels); the client clips the lines.
-        string? scroll = c.Properties.GetValueOrDefault("TextScroll");
-        float scrolled = float.TryParse(scroll, NumberStyles.Float, CultureInfo.InvariantCulture, out float textScroll) ? textScroll : 0;
+        float scrolled = TextScroll(c) ?? 0;
         float space = Math.Max(0, textArea.Height - font.LineHeight * scale * lineCount);
         return -scrolled + textArea.Y
             + (align.Contains("Bottom", StringComparison.Ordinal) ? space
                 : UiTextLayout.HasAlignWord(align, "Center", "VCenter") ? HalfSpace(space, original)
                 : 0);
     }
+
+    /// <summary>
+    /// How far <paramref name="c"/>'s bar scrolled its text (<c>TextScroll</c>); null without a bar.
+    /// </summary>
+    static float? TextScroll(UiControl c) =>
+        float.TryParse(c.Properties.GetValueOrDefault("TextScroll"), NumberStyles.Float, CultureInfo.InvariantCulture, out float scroll) ? scroll : null;
 
     /// <summary>
     /// Half of <paramref name="space"/>, the room a centred text leaves in its box (or lacks, when taller). MyGUI halves it in whole pixels
@@ -977,8 +1057,15 @@ public sealed partial class UiPainter : IDisposable
         || c.Properties.GetValueOrDefault("EditCaption") == "true";
 
     /// <summary>
-    /// A focused edit box's selection and blinking caret, scrolling multi-line text up to keep the caret line in view. Returns the first line's top
-    /// after any scroll.
+    /// Whether <paramref name="c"/> draws text a player can type in (<see cref="IsEditCaption"/>, not a <c>Static</c> or <c>ReadOnly</c> box): it
+    /// wraps with its spaces kept (<see cref="DebugOverlay.WrapEditLines"/>).
+    /// </summary>
+    internal static bool IsTypedCaption(UiControl c) => IsEditCaption(c)
+        && c.Properties.GetValueOrDefault("Static") != "true" && c.Properties.GetValueOrDefault("ReadOnly") != "true";
+
+    /// <summary>
+    /// A focused edit box's selection and blinking caret, scrolling multi-line text to keep the caret line in view (with a bar, while the box follows
+    /// its caret: <see cref="MyGuiPresentation.FollowCaretProperty"/>). Returns the first line's top after any scroll.
     /// </summary>
     float PaintEditSelection(UiControl c, TextLayout laid, CaptionFrame frame, float y, string align, bool wrap)
     {
@@ -1009,9 +1096,11 @@ public sealed partial class UiPainter : IDisposable
             return y;
         }
 
-        var map = MapLineIndices(laid.Text, laid.Lines, wrap);
+        var map = MapLineIndices(laid.Text, laid.Lines);
         var (caretLine, caretCol) = IndexToLineCol(map, caret);
-        y -= Math.Max(0, (caretLine + 1) * lineHeight - textArea.Height);
+        if (TextScroll(c) is not { } scrolled) y -= Math.Max(0, (caretLine + 1) * lineHeight - textArea.Height);
+        else if (c.Properties.GetValueOrDefault(MyGuiPresentation.FollowCaretProperty) == "true")
+            y += scrolled - MyGuiPresentation.KeepInView(scrolled, caretLine * lineHeight, lineHeight, textArea.Height);
 
         if (length > 0)
         {
@@ -1035,6 +1124,7 @@ public sealed partial class UiPainter : IDisposable
         {
             float caretLeft = UiTextLayout.LineLeft(textArea, laid.Widths[caretLine], align);
             float caretX = caretLeft + font.MeasureText(laid.Lines[caretLine][..caretCol], scale);
+            if (wrap) caretX = MathF.Min(caretX, textArea.X + textArea.Width - 1);
             float caretY = y + caretLine * lineHeight;
             _overlay.Rect(caretX, caretY, caretX + 1, caretY + lineHeight, frame.TextColour);
         }
@@ -1058,7 +1148,8 @@ public sealed partial class UiPainter : IDisposable
             float x = UiTextLayout.LineLeft(frame.TextArea, textWidth, align);
             if (new UiRect(x, y, textWidth, font.LineHeight * scale).Intersect(frame.TextClip).Width > 0)
             {
-                if (c.Properties.GetValueOrDefault("TextShadow") == "true") font.TextScaled(line, x + 1, y + 1, new(0, 0, 0, textColour.W), scale);
+                if (c.Properties.GetValueOrDefault("TextShadow") == "true")
+                    font.TextScaled(line, x + 1, y + 1, new(0, 0, 0, textColour.W), scale, shadow: true);
                 if (runs.Count == 0) font.TextScaled(line, x, y, textColour, scale);
                 else DrawRuns(font, text, line, ref cursor, runs, x, y, textColour, scale);
             }
@@ -1072,15 +1163,21 @@ public sealed partial class UiPainter : IDisposable
     /// (wrapped, or one per line break and shortened with "..." to <paramref name="width"/>; a font resource's long line in the Faithful mode is
     /// cropped by the widget instead, as MyGUI does) and their widths. Made once per caption, font, width and scale, not every frame.
     /// </summary>
-    TextLayout LayOutText(string caption, DebugOverlay font, float width, float scale, bool wrap, bool original, bool focused, bool numeric)
+    TextLayout LayOutText(string caption, DebugOverlay font, float width, float scale, bool wrap, bool original, bool focused, bool numeric,
+        bool typed)
     {
-        var key = new TextLayoutKey(font, caption, width, scale, (wrap ? 1 : 0) | (original ? 2 : 0) | (focused ? 4 : 0) | (numeric ? 8 : 0));
+        var key = new TextLayoutKey(font, caption, width, scale, (wrap ? 1 : 0) | (original ? 2 : 0) | (focused ? 4 : 0) | (numeric ? 8 : 0)
+            | (typed ? 16 : 0));
         if (!_textLayouts.TryGetValue(key, out var laid))
         {
             string text = caption.Replace("\\n", "\n", StringComparison.Ordinal);
             IReadOnlyList<TextColourRun> runs = [];
             if (!focused) (text, runs) = MyGuiTextTags.Parse(text);
-            IReadOnlyList<string> lines = numeric ? [text] : wrap ? font.WrapText(text, width, scale) : FitLines(text, original, font, width, scale);
+            IReadOnlyList<string> lines = numeric
+                ? [text]
+                : typed
+                    ? font.WrapEditText(text, width, scale)
+                    : wrap ? font.WrapText(text, width, scale) : FitLines(text, original, font, width, scale);
             var widths = new float[lines.Count];
             for (int i = 0; i < widths.Length; i++) widths[i] = font.MeasureText(lines[i], scale);
             _textLayouts[key] = laid = new(text, runs, lines, widths);
@@ -1144,11 +1241,10 @@ public sealed partial class UiPainter : IDisposable
     }
 
     /// <summary>
-    /// Maps each laid-out line's character gap (<c>0..line.Length</c>) to its index in <paramref name="text"/>. For wrapped text, matches
-    /// <see cref="DebugOverlay.WrapLines"/>'s paragraph splitting and space collapsing; for unwrapped text, matches <see cref="FitLines"/>'s
-    /// line-break splitting.
+    /// Maps each character gap (<c>0..line.Length</c>) of an edit box's lines to its index in <paramref name="text"/>. The lines hold every
+    /// character of the text but its line breaks (<see cref="DebugOverlay.WrapEditLines"/>, <see cref="FitLines"/>).
     /// </summary>
-    internal static int[][] MapLineIndices(string text, IReadOnlyList<string> lines, bool wrap)
+    internal static int[][] MapLineIndices(string text, IReadOnlyList<string> lines)
     {
         var map = new int[lines.Count][];
         int pos = 0;
@@ -1158,22 +1254,15 @@ public sealed partial class UiPainter : IDisposable
             string line = lines[l];
             if (l > 0)
             {
-                if (wrap) while (pos < text.Length && text[pos] == ' ') pos++;
                 if (pos < text.Length && text[pos] == '\r') pos++;
                 if (pos < text.Length && text[pos] == '\n') pos++;
             }
-
-            if (wrap) while (pos < text.Length && text[pos] == ' ') pos++;
 
             var cols = new int[line.Length + 1];
             for (int i = 0; i < line.Length; i++)
             {
                 cols[i] = pos;
-                if (wrap && line[i] == ' ')
-                {
-                    while (pos < text.Length && text[pos] == ' ') pos++;
-                }
-                else if (pos < text.Length && text[pos] != '\n' && text[pos] != '\r') pos++;
+                if (pos < text.Length && text[pos] != '\n' && text[pos] != '\r') pos++;
             }
 
             cols[line.Length] = pos;
@@ -1185,14 +1274,14 @@ public sealed partial class UiPainter : IDisposable
 
     /// <summary>
     /// Where <paramref name="index"/> in the text falls in <paramref name="map"/> (from <see cref="MapLineIndices"/>): the line and the column in
-    /// that line.
+    /// that line. Where a line was wrapped, that is the start of the next one.
     /// </summary>
     internal static (int Line, int Column) IndexToLineCol(int[][] map, int index)
     {
         for (int l = 0; l < map.Length; l++)
         {
             var cols = map[l];
-            if (index <= cols[^1] || l == map.Length - 1)
+            if (index < cols[^1] || l == map.Length - 1 || index == cols[^1] && map[l + 1][0] != index)
             {
                 int col = 0;
                 for (int i = 0; i < cols.Length; i++)
@@ -1296,14 +1385,7 @@ public sealed partial class UiPainter : IDisposable
 
         if (edit.Lines.Count == 1 && !edit.Wrap) return best;
 
-        var map = MapLineIndices(edit.Text, edit.Lines, edit.Wrap);
-        int index = map[lineIndex][best];
-        if (edit.Wrap && lineIndex == edit.Lines.Count - 1 && best == line.Length)
-        {
-            while (index < edit.Text.Length && edit.Text[index] == ' ') index++;
-        }
-
-        return index;
+        return MapLineIndices(edit.Text, edit.Lines)[lineIndex][best];
     }
 
     #endregion

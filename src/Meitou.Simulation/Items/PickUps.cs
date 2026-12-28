@@ -187,6 +187,16 @@ public sealed class PickUps : ITaskHandler, IOrderOwner
     }
 
     /// <summary>
+    /// An order opening a town's machine makes it, as the live command does (<see cref="ContainerAccess"/>): a bench has none until an order names
+    /// it.
+    /// </summary>
+    void IOrderOwner.Restored(World world, OrderEntry order)
+    {
+        if (order.Site is { } site && Production.ProductionSystem.IsTownWork(site))
+            world.SystemOf<Production.ProductionSystem>()?.OrderedMachineSite(world, site);
+    }
+
+    /// <summary>
     /// A pick-up walks to the item, or within reach takes it where the character stands; a container order walks to it or opens it
     /// (<see cref="ContainerAccess.StartContainer"/>).
     /// </summary>
@@ -218,7 +228,7 @@ public sealed class PickUps : ITaskHandler, IOrderOwner
     {
         var table = world.Characters;
         var next = table.Next;
-        for (int s = 0; s < table.HighWater; s++)
+        foreach (int s in table.Slots(ColdColumn.PickingUpItem))
         {
             if (!next[s].Alive || table.Cold(s) is not { PickingUpItem: { } id } c) continue;
             if (world.GroundItems.Find(id) is not { } item || c.Medical is { Incapacitated: true } || !c.CarriedBy.IsNone
@@ -252,6 +262,9 @@ public sealed class PickUps : ITaskHandler, IOrderOwner
             // Under Learn in place a blueprint, or a bag holding one, stays where it lies (Trading.BlueprintReading).
             if (Trading.BlueprintReading.Pinned(world, item.Item)) continue;
 
+            // War rules keep non-war clans from stealing each other's owned loose items outside the PvP zone.
+            if (item.OwnedBy >= 0 && item.OwnedBy != c.Faction && ClanShield.ShieldsProperty(world, c, item.OwnedBy, next[s].Position)) continue;
+
             // Another faction's item is stolen from its owner (the "Steal" pick-up); what stays on the ground keeps its old mark.
             int before = item.Item.Quantity;
             var mark = item.Item.Mark;
@@ -269,7 +282,12 @@ public sealed class PickUps : ITaskHandler, IOrderOwner
 
                 // Task_Pickup: another faction's item taken inside a building is a Theft.
                 if (item.OwnedBy >= 0 && item.OwnedBy != c.Faction && world.Sight.BuildingOf(s) is { } inside)
-                    world.SystemOf<Crime.CrimeSystem>()?.StolePickUp(world, s, item.OwnedBy, owner, inside);
+                {
+                    // Dropping stolen goods preserves their mark. Only a new theft earns experience.
+                    bool newTheft = mark.Faction != item.OwnedBy;
+                    world.SystemOf<Crime.CrimeSystem>()?.StolePickUp(world, s, item.OwnedBy, owner, inside, newTheft);
+                }
+
                 if (wear) assembly?.RefreshEquipment(c);
                 world.EmitSound(SoundKind.PickedUp, s, next[s].Position);
 

@@ -1,5 +1,6 @@
 using System.Numerics;
 using Meitou.Data.World;
+using Meitou.Simulation.Movement;
 
 namespace Meitou.Simulation;
 
@@ -34,7 +35,49 @@ public sealed record PathResult(IReadOnlyList<Vector3> Points)
     /// Whether part of the path is provisional (see <see cref="Exact"/>).
     /// </summary>
     public bool IsProvisional => Exact < Points.Count;
+
+    /// <summary>
+    /// Whether the navmesh part only leads to the reachable point nearest a goal not proven unreachable yet: no way on toward the goal is known.
+    /// </summary>
+    internal bool IsDeadEnd { get; init; }
+
+    /// <summary>
+    /// Full road waypoints for the active road trip (ending at the final goal, each carrying its road's <c>width</c> or 0 for off-road points) when
+    /// this path follows the road network; null for non-road paths.
+    /// </summary>
+    internal RoadWaypoint[]? RoadWaypoints { get; init; }
+
+    /// <summary>
+    /// Index in <see cref="RoadWaypoints"/> that <see cref="RoadStopCursors"/> starts from (0 for a fresh road route, the continuation index when
+    /// continuing an existing route without slicing <see cref="RoadWaypoints"/>).
+    /// </summary>
+    internal int RoadStartIndex { get; init; }
+
+    /// <summary>
+    /// For each resolved prefix entry of <see cref="RoadWaypoints"/> starting at <see cref="RoadStartIndex"/>, the index in <c>Points.Skip(1)</c>
+    /// (movement's <c>Path</c>) where that waypoint's exact navmesh leg ends.
+    /// </summary>
+    internal int[]? RoadStopCursors { get; init; }
+
+    /// <summary>
+    /// The navmesh snapshot and door version on which exit-to-goal reachability was already proved for this road trip, so continuations on an
+    /// unchanged world do not repeat the exit reachability search.
+    /// </summary>
+    internal RoadExitProof RoadExitChecked { get; init; }
 }
+
+/// <summary>
+/// One waypoint of an active road route: its world position and the ROAD <c>width</c> used as its X/Z arrival radius (<b>Verified</b>,
+/// <c>FUN_14045b850</c> checks X/Z distance below road <c>+0x30</c>, loaded from ROAD <c>width</c> in <c>FUN_14045e760</c>; 0 for off-road detour
+/// points and the final goal).
+/// </summary>
+internal readonly record struct RoadWaypoint(Vector3 Position, float Width);
+
+/// <summary>
+/// Cached proof that the road exit reaches the final goal on a specific navmesh snapshot (<see cref="World"/>) and door table version
+/// (<see cref="DoorsVersion"/>); transient, never saved or hashed.
+/// </summary>
+internal readonly record struct RoadExitProof(object? World, int DoorsVersion);
 
 /// <summary>
 /// Where characters can stand and walk (docs/simulation.md, "Movement and paths"). The open-ground stand-in comes first;
@@ -115,6 +158,12 @@ public interface IWalkability
     bool LineOfSight(Vector3 from, Vector3 to) => true;
 
     /// <summary>
+    /// <see cref="LineOfSight(Vector3, Vector3)"/> to a body that may lie off the surface (a sleeper over the hole its bed cuts): such a goal is
+    /// taken at the surface's point nearest it, when that lies within <paramref name="beside"/> units of it. A path to it may end elsewhere.
+    /// </summary>
+    bool LineOfSight(Vector3 from, Vector3 to, float beside) => LineOfSight(from, to);
+
+    /// <summary>
     /// The building whose interior navmesh holds the walkable face nearest <paramref name="at"/> within <paramref name="reach"/>, water and closed
     /// doors left out (the original's closest-point query with its door and water filter, docs/game/factions-squads-towns.md "Patrol draws"); null
     /// for an outdoor face, none in reach, or no navmesh. Default: null.
@@ -145,7 +194,8 @@ public interface IWalkability
     /// <summary>
     /// The height a character made at (<paramref name="x"/>, <paramref name="y"/>, <paramref name="z"/>) is seated at
     /// (docs/game/pathfinding.md "Made on the mesh"): the walkable surface of its column nearest <paramref name="y"/> in height, however far up or
-    /// down; null where it stands on one already, is over all of them or the column has none (it keeps its height).
+    /// down, but from a hill hidden inside a building its floor (<see cref="WalkableSpots.HiddenHillFloor"/>); null where it stands on one already,
+    /// is over all of them or the column has none (it keeps its height).
     /// </summary>
     float? SeatHeight(float x, float z, float y) => null;
 
@@ -306,10 +356,23 @@ public static class WalkableSpots
     /// The walkable surface at ground level at a spot: the one a character standing on the terrain there would stand on, or null where the only
     /// surfaces are far above the terrain (a ruin's raised floors, a rock's top, a wall's top). The original sets a wild spot on the terrain and snaps
     /// it to the navmesh from there (<c>FUN_1408f50d0</c>, <b>Verified</b>), so it starts on the surface nearest the terrain, not the highest (#731: a
-    /// beak thing made on a ruin's top floor).
+    /// beak thing made on a ruin's top floor). In a building sunk into a hill, whose terrain is hidden inside the room, its floor
+    /// (<see cref="HiddenHillFloor"/>).
     /// </summary>
-    public static float? GroundLevel(IWalkability walk, Vector2 p) =>
-        walk.TryStand(p.X, p.Y, walk.TerrainHeight(p.X, p.Y), out float y) ? y : null;
+    public static float? GroundLevel(IWalkability walk, Vector2 p)
+    {
+        float terrain = walk.TerrainHeight(p.X, p.Y);
+        return walk.TryStand(p.X, p.Y, terrain, out float y) ? y : HiddenHillFloor(walk, new Vector3(p.X, terrain, p.Y));
+    }
+
+    /// <summary>
+    /// The floor for one at <paramref name="at"/> when that is on the terrain where nobody can stand on it, a hill hidden inside a building (placed
+    /// there before the building's mesh was loaded, #4187): the building's lowest floor there (engine choice: nobody gets up there in the original,
+    /// so it has no rule for it; the surface nearest in height can be the roof). Null anywhere else.
+    /// </summary>
+    internal static float? HiddenHillFloor(IWalkability walk, Vector3 at) =>
+        MovementSystem.OnTerrain(walk, at) && !walk.TryStand(at.X, at.Z, at.Y, out float floor) && floor < at.Y
+            && walk.InteriorNear(at with { Y = floor }, MovementSystem.FloorSlack) is not null ? floor : null;
 
     /// <summary>
     /// Where a kept member of a stand-in that travelled <paramref name="delta"/> is made (docs/simulation.md, "Hand-off"): its kept spot moved along,

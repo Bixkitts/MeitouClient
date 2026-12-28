@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Numerics;
+using Meitou.Data.Characters;
 using Meitou.Data.Gameplay.Construction;
 using Meitou.Data.Ui;
 using Meitou.Game.Building;
@@ -29,12 +30,22 @@ sealed class PointerView(PlayerInterface player)
     internal bool PointerOverButton;
 
     /// <summary>
+    /// Whether the camera is actively rotating under a locked mouse orbit: pauses hover repicking and cursor icon changes until rotation ends.
+    /// </summary>
+    internal bool Orbiting;
+
+    /// <summary>
     /// The pointer, the character it is over and the building (when no character), chosen again when the mouse or a modifier changed, every
     /// <see cref="CameraRepickSeconds"/> of real time while the camera moves, and every <see cref="RepickSeconds"/> while only the world moves (a
     /// pick walks every character, item and building near the ray: up to 1.7 ms on a large base).
     /// </summary>
     (long Tick, Vector2 Mouse, bool Ctrl, bool Alt, string Name, CharacterId? Target,
         (BuildingSelection.SelectedBuilding Building, float T)? Building) _pointer = (-1, default, false, false, "arrow", null, null);
+
+    /// <summary>
+    /// The ground item whose name shows under <see cref="_pointer"/>: picked by itself or kept by its label; null for anything else.
+    /// </summary>
+    int? _pointedItem;
 
     /// <summary>
     /// The view the pointer was last picked under.
@@ -83,6 +94,11 @@ sealed class PointerView(PlayerInterface player)
     internal static readonly Vector4 WhiteOutline = new(0.95f, 0.93f, 0.85f, 0.85f);
 
     /// <summary>
+    /// The hover outline of another faction's multi-member squad leader when an attack or knockout pointer applies (orange/amber, #2944).
+    /// </summary>
+    internal static readonly Vector4 LeaderOutline = new(1f, 0.58f, 0.08f, 1);
+
+    /// <summary>
     /// Where the enhanced Hardware mouse puts the middle of the action pointer's left edge, from the mouse at 1080: just clear of the Windows arrow
     /// (engine choice).
     /// </summary>
@@ -111,26 +127,33 @@ sealed class PointerView(PlayerInterface player)
 
     /// <summary>
     /// The character under the cursor (within <see cref="OutlineReach"/> of the eye) for the hover outline and its colour: the one a right click
-    /// would act on, in the colour of that order (attack red, treat green, talk gold, carry or loot blue), else any character under the cursor in
-    /// white; null over the interface or nobody.
+    /// would act on, in the colour of that order (attack red, or orange/amber for another faction's multi-member squad leader; treat green, talk gold,
+    /// carry or loot blue), else any character under the cursor in white; null over the interface or nobody.
     /// </summary>
     public (CharacterId Id, Vector4 Colour)? HoverTarget =>
-        Point() is { Target: { } id } p && WithinOutlineReach(id) ? (id, PointerColour(p.Name)) : null;
+        Point() is { Target: { } id } p && CharacterWithinOutlineReach(id) is { } c ? (id, CharacterOutline(c, p.Name)) : null;
 
     /// <summary>
-    /// Whether character <paramref name="id"/> is within <see cref="OutlineReach"/> of the eye.
+    /// The ground item under the cursor, or whose label is, which shows its name label (docs/game/ui-input.md "Ground item labels"); null over the
+    /// interface or anything nearer.
     /// </summary>
-    bool WithinOutlineReach(CharacterId id)
-    {
-        if (player.Session.CurrentSnapshot.Characters.FirstOrDefault(c => c.Id == id) is not { } c) return false;
+    internal int? PointedItem => Point().Tick >= 0 ? _pointedItem : null;
 
-        return Vector3.DistanceSquared(player.Eye, player.Where(c)) <= OutlineReach * OutlineReach;
+    /// <summary>
+    /// Character <paramref name="id"/> when it is within <see cref="OutlineReach"/> of the eye; null otherwise.
+    /// </summary>
+    CharacterSnapshot? CharacterWithinOutlineReach(CharacterId id)
+    {
+        if (player.Session.CurrentSnapshot.Characters.FirstOrDefault(c => c.Id == id) is not { } c) return null;
+
+        return Vector3.DistanceSquared(player.Eye, player.Where(c)) <= OutlineReach * OutlineReach ? c : null;
     }
 
     /// <summary>
-    /// The building under the cursor within <see cref="OutlineReach"/> along the ray (no character there, as a left click picks it) for the building
-    /// outline: its placement key, floor and the colour of what a right click on it would do, as <see cref="HoverTarget"/>'s; null over the interface
-    /// or none, or one hovering does not outline (<see cref="BuildingSelection.HoverOutlines"/>: a town's wall, gate or plain building).
+    /// The building under the cursor within <see cref="OutlineReach"/> along the ray (no character or ground item there, as a left click picks it)
+    /// for the building outline: its placement key, floor and the colour of what a right click on it would do, as <see cref="HoverTarget"/>'s; null
+    /// over the interface or none, or one hovering does not outline (<see cref="BuildingSelection.HoverOutlines"/>: a town's wall, gate or plain
+    /// building).
     /// </summary>
     public (string Key, float Floor, Vector4 Colour)? HoverBuilding
     {
@@ -139,9 +162,19 @@ sealed class PointerView(PlayerInterface player)
             if (Point() is not { Building: { } b } p || b.T > OutlineReach) return null;
 
             var colour = PointerColour(p.Name);
-            return player.BuildingSelection.HoverOutlines(b.Building, colour) ? (b.Building.Instance, b.Building.Position.Y, colour) : null;
+            var selection = player.BuildingSelection;
+            return selection.HoverOutlines(b.Building, colour) ? (b.Building.Instance, selection.OutlineFloor(b.Building), colour) : null;
         }
     }
+
+    /// <summary>
+    /// The outline colour for character <paramref name="c"/> under <paramref name="pointer"/>: orange/amber for a hostile multi-member squad
+    /// leader under an attack or knockout pointer, else <see cref="PointerColour"/>.
+    /// </summary>
+    Vector4 CharacterOutline(CharacterSnapshot c, string pointer) =>
+        (pointer == "attk" || pointer == "knockout" && Hostile(c)) && !player.IsViewers(c) && c.IsSquadLeader
+            ? LeaderOutline
+            : PointerColour(pointer);
 
     /// <summary>
     /// The outline colour for the order a pointer shows: attack red, treat green, talk gold, carry or loot blue, else white.
@@ -169,6 +202,7 @@ sealed class PointerView(PlayerInterface player)
         if (player.UiVisible && PointerOverUi || player.UiCapturesPointer || player.ContextMenuWindow.ContextMenuOpen || player.ModalOpen
             || player.Dragging || player.SettingsOpen || player.TitleOpen)
             return (-1, player.Mouse, player.CtrlHeld, player.AltHeld, "arrow", null, null);
+        if (Orbiting) return (-1, player.Mouse, player.CtrlHeld, player.AltHeld, _pointer.Name, null, null);
         if (player.Build.BuildPointer() is { } building) return (-1, player.Mouse, player.CtrlHeld, player.AltHeld, building, null, null);
 
         var snapshot = player.Session.CurrentSnapshot;
@@ -191,8 +225,16 @@ sealed class PointerView(PlayerInterface player)
     (long Tick, Vector2 Mouse, bool Ctrl, bool Alt, string Name, CharacterId? Target,
         (BuildingSelection.SelectedBuilding Building, float T)? Building) Repick(WorldSnapshot snapshot)
     {
+        _pointedItem = null;
         (string Name, CharacterId? Target) chosen = ChoosePointer();
-        chosen.Target ??= player.Picking.PickWhere(player.Mouse, _ => true);
+        // The nearer of an item and a character ends the original's walk (FUN_140800250): a character behind the item gets no hover.
+        if (chosen.Target is null && player.Picking.PickWhereAt(player.Mouse, _ => true) is { } body
+            && !(_pointedItem is not null && player.GroundItemPicks.PickGroundItemAt(player.Mouse)?.T <= body.T))
+        {
+            (chosen.Target, _pointedItem) = (body.Id, null);
+        }
+
+        if (player.GroundItemPicks.KeptNameAt(player.Mouse, covered: chosen.Target is not null) is { } kept) _pointedItem = kept;
 
         player.Session.Pointed = chosen.Target ?? CharacterId.None;
         var pointed = chosen.Target is { } id ? snapshot.Characters.FirstOrDefault(c => c.Id == id) : null;
@@ -201,7 +243,8 @@ sealed class PointerView(PlayerInterface player)
         _pointerRegardsFriendly = pointed?.RegardsLeadFriendly ?? false;
         _pointerView = player.ViewProjection;
         _pointerStamp = Stopwatch.GetTimestamp();
-        var hovered = chosen.Target is null ? player.BuildingSelection.PickBuildingAt(player.Mouse) : null;
+        // An item takes the hover from the building it lies on or in, as it takes the click (FUN_140800250).
+        var hovered = chosen.Target is null && _pointedItem is null ? player.BuildingSelection.PickBuildingAt(player.Mouse) : null;
         return (snapshot.Tick, player.Mouse, player.CtrlHeld, player.AltHeld, chosen.Name, chosen.Target, hovered);
     }
 
@@ -229,7 +272,8 @@ sealed class PointerView(PlayerInterface player)
     }
 
     /// <summary>
-    /// The pointer with characters selected (<see cref="PickWithSelection"/>), else the quick order's under the mouse, else the arrow.
+    /// The pointer with characters selected (<see cref="PickWithSelection"/>), else the quick order's or a player shop counter's under the mouse,
+    /// else the arrow.
     /// </summary>
     (string Name, CharacterId? Target) ChoosePointer()
     {
@@ -237,6 +281,9 @@ sealed class PointerView(PlayerInterface player)
 
         // nothing selected: the pointer only, as the original sets it before it looks for orders to give
         if (player.QuickOrder(player.Mouse) is { } over0) return (over0.Pointer, over0.Target);
+        var kind = player.Picking.PickAt(player.Mouse).Kind;
+        if (kind == WorldPicking.Picked.GroundItem) _pointedItem = player.GroundItemPicks.PickGroundItem(player.Mouse);
+        if (kind == WorldPicking.Picked.Site && player.Build.SitePointer(player.Mouse) is { } siteMode) return (siteMode, null);
 
         return ("arrow", null);
     }
@@ -260,7 +307,8 @@ sealed class PointerView(PlayerInterface player)
             case WorldPicking.Picked.Character when OwnOccupiedCage() is { } held:
                 return (player.Furniture.CagePointer(held, occupantFirst: true), null);
             case WorldPicking.Picked.GroundItem:
-                return (player.GroundItemPicks.StealsGroundItem(player.Mouse) ? "steal" : "pick_item", null);
+                _pointedItem = player.GroundItemPicks.PickGroundItem(player.Mouse);
+                return (_pointedItem is { } item && player.GroundItemPicks.StealsGroundItem(item) ? "steal" : "pick_item", null);
             case WorldPicking.Picked.Container when player.Furniture.PickContainer(player.Mouse) is { } container:
                 return (player.Furniture.ContainerPointer(container), null);
             case WorldPicking.Picked.Door when player.Furniture.PickDoor(player.Mouse) is { } door:
@@ -304,35 +352,57 @@ sealed class PointerView(PlayerInterface player)
     /// </summary>
     internal bool Hostile(CharacterSnapshot c) => c.HostileToPlayer;
 
-    /// <summary>
-    /// Another faction's hostile character on its feet (not downed, dead or carried): a target of Attack All.
-    /// </summary>
-    internal bool StandingHostile(CharacterSnapshot c) => !player.IsViewers(c) && c.Conscious && c.HostileToPlayer;
-
     #endregion
 
     #region Highlight
 
     /// <summary>
     /// The characters the held Highlight key (Alt) outlines (docs/game/ui-input.md "Hover outline"): every character, the squad's, people and
-    /// animals, within <paramref name="radius"/> of <paramref name="centre"/>, each in the colour hovering it would give (the quick order's rules
-    /// applied to it alone), and the hovered one as <see cref="HoverTarget"/>.
+    /// animals (except non-player skimmers asleep in the sand), within <paramref name="radius"/> of <paramref name="centre"/>, plus the hovered one
+    /// up to <see cref="OutlineReach"/>, each coloured by its non-sneak standing/interaction so neutrals do not turn hostile red while sneaking.
     /// </summary>
     public List<(CharacterId Id, Vector4 Colour)> HighlightTargets(Vector3 centre, float radius)
     {
-        var hover = HoverTarget;
-        var list = new List<(CharacterId Id, Vector4 Colour)>();
-        if (hover is { } h) list.Add(h);
-
+        var characters = player.Session.CurrentSnapshot.Characters;
         var selection = player.SelectedIds();
-        foreach (var c in player.Session.CurrentSnapshot.Characters)
+        var hoverId = HoverTarget?.Id;
+        var list = new List<(CharacterId Id, Vector4 Colour)>();
+        if (hoverId is { } id && CharacterWithinOutlineReach(id) is { } hovered && !IsHidingSkimmer(hovered))
+            list.Add((id, HighlightOutline(hovered, selection)));
+
+        float reach = radius * radius;
+        foreach (var c in characters)
         {
-            if (c.Id != hover?.Id && Vector3.DistanceSquared(c.Position, centre) <= radius * radius)
-                list.Add((c.Id, PointerColour(player.QuickOrderFor(c, selection)?.Pointer ?? "arrow")));
+            if (c.Id == hoverId || IsHidingSkimmer(c)) continue;
+            if (Vector3.DistanceSquared(c.Position, centre) <= reach)
+                list.Add((c.Id, HighlightOutline(c, selection)));
         }
 
         return list;
     }
+
+    /// <summary>
+    /// Highlight outline colour for <paramref name="c"/>, ignoring sneaking so neutral characters keep their talk/neutral/loot colours.
+    /// </summary>
+    Vector4 HighlightOutline(CharacterSnapshot c, IReadOnlyList<CharacterId> selection) =>
+        CharacterOutline(c, player.QuickOrderFor(c, selection, sneak: false)?.Pointer ?? "arrow");
+
+    /// <summary>
+    /// Whether <paramref name="c"/> is a non-player skimmer asleep in the sand (its <c>sleep</c> clip buries it to ambush passers-by,
+    /// docs/game/animals.md): excluded from the held Highlight key's outlines so holding Alt does not reveal it.
+    /// </summary>
+    static bool IsHidingSkimmer(CharacterSnapshot c) =>
+        c is { Animal: true, IsPlayer: false, Asleep: true, Down: false, InBed: false, Imprisoned: false, CarriedBy.IsNone: true }
+        && c.Appearance is { } look
+        && IsSkimmer(look);
+
+    /// <summary>
+    /// Whether an animal's look is a skimmer (by its race name, body mesh, or ragdoll file, so mods that reuse or clone the skimmer race match too).
+    /// </summary>
+    static bool IsSkimmer(CharacterAppearance look) =>
+        look.Race.Name.Contains("skimmer", StringComparison.OrdinalIgnoreCase)
+        || look.BodyMesh.Contains("skimmer", StringComparison.OrdinalIgnoreCase)
+        || look.Race.GetPath("male ragdoll").Contains("skimmer", StringComparison.OrdinalIgnoreCase);
 
     #endregion
 
@@ -341,14 +411,19 @@ sealed class PointerView(PlayerInterface player)
     /// <summary>
     /// The chance label over the <c>knockout</c> and <c>lockpick</c> pointers (docs/game/ui-input.md "Pointer chance label", <c>FUN_1406ea070</c>):
     /// the chance f, clamped to 0..1, as int(f x 100) "%", coloured (1 - f, f, 0), its middle on the mouse's x and its bottom 32 pixels at 1080 above
-    /// it. Shown whatever draws the pointer (the Hardware mouse too).
+    /// it. Shown whatever draws the pointer (the Hardware mouse too). Under <c>knockout</c> over a boss the server keeps from assassination
+    /// (<see cref="CharacterSnapshot.BossImmune"/>; Meitou) a second row says why the chance is 0.
     /// </summary>
     internal void AddPointerChance(List<UiControl> controls)
     {
-        if (!player.CanMeasureUiText || PointerChance(Point()) is not { } chance) return;
+        var pointer = Point();
+        if (!player.CanMeasureUiText || PointerChance(pointer) is not { } chance) return;
 
         float f = Math.Clamp(chance, 0, 1);
         var lines = new List<TooltipLine> { new("", ((int)(f * 100)).ToString(CultureInfo.InvariantCulture) + "%") };
+        if (pointer.Name == "knockout" && PointedCharacter(pointer.Target) is { BossImmune: true })
+            lines.Add(new(Loc.Tr("Bosses cannot be assassinated on this server."), Paragraph: true));
+
         string colour = string.Create(CultureInfo.InvariantCulture, $"{1 - f:0.###} {f:0.###} 0");
         float minimum = player.TitleOpen ? 0 : player.StandardPixels;
         var width = UiTooltips.Arrange(lines, TooltipKind.Floating, player.Width, player.Height, player.Mouse, null,
@@ -369,10 +444,16 @@ sealed class PointerView(PlayerInterface player)
             (BuildingSelection.SelectedBuilding Building, float T)? Building) p) =>
         p.Name switch
         {
-            "knockout" when p.Target is { } id => player.Session.CurrentSnapshot.Characters.FirstOrDefault(c => c.Id == id)?.StealthKoChance * 0.01f,
+            "knockout" => PointedCharacter(p.Target)?.StealthKoChance * 0.01f,
             "lockpick" => PointedLockChance(p.Target),
             _ => null,
         };
+
+    /// <summary>
+    /// The character the pointer is over (<paramref name="target"/>) in the current snapshot; null: none.
+    /// </summary>
+    CharacterSnapshot? PointedCharacter(CharacterId? target) =>
+        target is { } id ? player.Session.CurrentSnapshot.Characters.FirstOrDefault(c => c.Id == id) : null;
 
     /// <summary>
     /// The pick chance of the lock under the <c>lockpick</c> pointer, for the selected character nearest it: another faction's caged
@@ -383,9 +464,9 @@ sealed class PointerView(PlayerInterface player)
     float? PointedLockChance(CharacterId? target)
     {
         var snapshot = player.Session.CurrentSnapshot;
-        var caged = target is { } id ? snapshot.Characters.FirstOrDefault(c => c.Id == id) : null;
+        var caged = PointedCharacter(target);
         if (caged is { IsPlayer: false, Prison: { LockLevel: >= 0 } prison })
-            return player.ContextMenuWindow.LockChance(caged.Position, prison.LockLevel);
+            return BuildingLockChance(caged.Position, prison.LockLevel);
 
         if (player.Furniture.PickContainer(player.Mouse) is { } container)
             return BuildingLockChance(container.Position, container.Level);

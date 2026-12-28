@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Numerics;
+using Meitou.Data.Gameplay.Construction;
 using Meitou.Data.World;
 using Meitou.Game.Rendering.Characters;
 using Meitou.Game.Rendering.Frame;
@@ -168,12 +169,23 @@ sealed class DebugOverlays(GameHost host)
         /// Meitou's and the original's.
         /// </summary>
         Both,
+
+        /// <summary>
+        /// The road network ribbons alone (with no-build margins when <c>--no-road-building</c> is active).
+        /// </summary>
+        Roads,
     }
 
     /// <summary>
-    /// How far above the meshes the view is drawn, so the ground does not hide them (the original's a little higher, so the two do not fight).
+    /// How far above the meshes the view is drawn, so the ground does not hide them (the original's a little higher, roads above both, so layers do
+    /// not fight).
     /// </summary>
-    const float NavOverlayLift = 3, OriginalOverlayLift = 4;
+    const float NavOverlayLift = 3, OriginalOverlayLift = 4, RoadOverlayLift = 5;
+
+    /// <summary>
+    /// Whether the last built nav overlay included the <c>--no-road-building</c> clearance margin.
+    /// </summary>
+    bool _navOverlayRoadMargin;
 
     /// <summary>
     /// The navmesh view's step.
@@ -201,7 +213,8 @@ sealed class DebugOverlays(GameHost host)
     readonly ConcurrentDictionary<ZoneCoordinate, OriginalNavMesh?> _originalTiles = new();
 
     /// <summary>
-    /// Steps the navmesh view (off, Meitou's, the original's, both) and says which on the console; nothing without a navmesh.
+    /// Steps the navmesh view (off, Meitou's + roads, the original's, both + roads, roads alone) and says which on screen and on the console;
+    /// nothing without a navmesh.
     /// </summary>
     internal void ToggleNavOverlay()
     {
@@ -211,7 +224,7 @@ sealed class DebugOverlays(GameHost host)
             return;
         }
 
-        NavViewMode = (NavView)(((int)NavViewMode + 1) % 4);
+        NavViewMode = (NavView)(((int)NavViewMode + 1) % 5);
         overlay.Visible = NavViewMode != NavView.Off;
         if (NavViewMode == NavView.Off)
         {
@@ -219,17 +232,20 @@ sealed class DebugOverlays(GameHost host)
             NavOverlayShown = null;
         }
 
-        Console.WriteLine(NavViewMode switch
+        string shown = NavViewMode switch
         {
-            NavView.Meitou => "navmesh   Meitou's (Shift+F11: the original's)",
-            NavView.Original => "navmesh   the original's cached tiles (Shift+F11: both)",
-            NavView.Both => "navmesh   both: Meitou's cyan, the original's magenta (Shift+F11 hides them)",
-            _ => "navmesh   hidden",
-        });
+            NavView.Meitou => "Meitou's + roads (Shift+F11: the original's)",
+            NavView.Original => "the original's cached tiles (Shift+F11: both)",
+            NavView.Both => "both + roads: Meitou's cyan, original magenta, roads amber (Shift+F11: roads only)",
+            NavView.Roads => "roads only (Shift+F11 hides them)",
+            _ => "hidden",
+        };
+        Console.WriteLine($"navmesh   {shown}");
+        host.Player.Notice($"Navmesh view: {shown}");
     }
 
     /// <summary>
-    /// Once a frame: a finished build goes to the renderer; a changed world or view starts the next.
+    /// Once a frame: a finished build goes to the renderer; a changed world, view or road-building rule starts the next.
     /// </summary>
     internal void UpdateNavOverlay()
     {
@@ -244,20 +260,22 @@ sealed class DebugOverlays(GameHost host)
             else Console.Error.WriteLine($"navmesh   view not built: {done.Exception?.GetBaseException().Message}");
             NavOverlayBuild = null;
         }
+        bool roadMargin = host.Session.CurrentSnapshot.Rules.NoRoadBuilding;
         var shown = (host.Nav.Walkability.World, NavViewMode);
-        if (NavOverlayBuild is null && NavOverlayShown != shown)
+        if (NavOverlayBuild is null && (NavOverlayShown != shown || _navOverlayRoadMargin != roadMargin))
         {
             NavOverlayShown = shown;
+            _navOverlayRoadMargin = roadMargin;
             var (world, view) = shown;
-            NavOverlayBuild = Task.Run(() => BuildNavOverlay(world, view));
+            NavOverlayBuild = Task.Run(() => BuildNavOverlay(world, view, roadMargin));
         }
     }
 
     /// <summary>
-    /// The navmesh view's geometry for <paramref name="view"/>: Meitou's mesh and the original's tiles of the zones in use, as fill triangles and
-    /// edge lines round one origin.
+    /// The navmesh view's geometry for <paramref name="view"/>: Meitou's mesh, the original's tiles of the zones in use, and the road network over
+    /// those zones, as fill triangles and edge lines round one origin.
     /// </summary>
-    (Vector3, float[], float[]) BuildNavOverlay(NavWorld world, NavView view)
+    (Vector3, float[], float[]) BuildNavOverlay(NavWorld world, NavView view, bool roadMargin)
     {
         var fill = new List<float>();
         var edges = new List<float>();
@@ -271,7 +289,38 @@ sealed class DebugOverlays(GameHost host)
                     AddOriginalMesh(mesh, fill, edges, ref origin);
             }
         }
+
+        if (view is NavView.Meitou or NavView.Both or NavView.Roads) AddRoads(world, roadMargin, fill, edges, ref origin);
         return (origin ?? Vector3.Zero, [.. fill], [.. edges]);
+    }
+
+    /// <summary>
+    /// Appends terrain-draped road ribbons (and outer clearance strips when <paramref name="roadMargin"/> is set) covering the zones of
+    /// <paramref name="world"/>.
+    /// </summary>
+    void AddRoads(NavWorld world, bool roadMargin, List<float> fill, List<float> edges, ref Vector3? origin)
+    {
+        var roads = host.PopData?.Roads ?? host.Nav?.Walkability.Roads;
+        if (roads is null || host.Nav is not { } nav) return;
+
+        float minX = float.MaxValue, minZ = float.MaxValue, maxX = float.MinValue, maxZ = float.MinValue;
+        foreach (var zone in world.Zones)
+        {
+            var (x0, z0) = WorldLayout.ZoneOrigin(zone);
+            minX = MathF.Min(minX, (float)x0);
+            minZ = MathF.Min(minZ, (float)z0);
+            maxX = MathF.Max(maxX, (float)(x0 + WorldLayout.ZoneSize));
+            maxZ = MathF.Max(maxZ, (float)(z0 + WorldLayout.ZoneSize));
+        }
+
+        if (minX > maxX)
+        {
+            var target = host.Session.Camera.Current.Target;
+            (minX, minZ, maxX, maxZ) = (target.X - 6000, target.Z - 6000, target.X + 6000, target.Z + 6000);
+        }
+
+        float margin = roadMargin ? PlacementRules.RoadBlockMargin : 0;
+        RoadOverlayGeometry.Append(roads, nav.Walkability.TerrainHeight, minX, minZ, maxX, maxZ, RoadOverlayLift, margin, ref origin, fill, edges);
     }
 
     /// <summary>
@@ -500,6 +549,43 @@ sealed class DebugOverlays(GameHost host)
     }
 
     /// <summary>
+    /// The colour of the places a group's way is tested at.
+    /// </summary>
+    static readonly Vector4 RouteCheckColour = new(0.3f, 0.8f, 1f, 0.95f);
+
+    /// <summary>
+    /// Where the ways of the player's groups are being tested, each a ring of the size tested for (docs/game/group-travel.md "Checking ahead").
+    /// </summary>
+    internal bool RouteChecks;
+
+    /// <summary>
+    /// The rings of <paramref name="world"/>'s groups, seen through the world camera at the display size.
+    /// </summary>
+    internal static void DrawRouteChecks(DebugOverlay overlay, Simulation.World world, WorldCamera camera, int width, int height)
+    {
+        const int sides = 16;
+        var viewProjection = camera.View * camera.Projection(width / (float)Math.Max(height, 1), camera.Near, camera.ViewDistance);
+        foreach (var movement in world.Systems.OfType<Simulation.Movement.MovementSystem>())
+        {
+            foreach (var (at, radius) in movement.GroupRoutes.GhostsSnapshot)
+            {
+                for (int i = 0; i < sides; i++)
+                {
+                    if (Clip(OnRing(i), OnRing(i + 1), viewProjection, width, height) is var (a, b))
+                        overlay.Line(a.X, a.Y, b.X, b.Y, 2.5f, RouteCheckColour);
+                }
+
+                Vector3 OnRing(int side)
+                {
+                    var (sin, cos) = MathF.SinCos(side * MathF.Tau / sides);
+                    return at + new Vector3(cos * radius, PathLift, sin * radius);
+                }
+            }
+        }
+        overlay.Flush(width, height);
+    }
+
+    /// <summary>
     /// A world point in pixels, or null behind the eye.
     /// </summary>
     static Vector2? Screen(Vector3 p, Matrix4x4 viewProjection, int width, int height)
@@ -511,7 +597,7 @@ sealed class DebugOverlays(GameHost host)
     /// <summary>
     /// A segment in pixels, cut where it passes behind the eye; null when all of it is behind.
     /// </summary>
-    static (Vector2, Vector2)? Clip(Vector3 a, Vector3 b, Matrix4x4 viewProjection, int width, int height)
+    internal static (Vector2, Vector2)? Clip(Vector3 a, Vector3 b, Matrix4x4 viewProjection, int width, int height)
     {
         var ca = Vector4.Transform(new Vector4(a, 1), viewProjection);
         var cb = Vector4.Transform(new Vector4(b, 1), viewProjection);

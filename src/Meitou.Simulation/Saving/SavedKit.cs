@@ -196,6 +196,7 @@ public static class SavedKit
         item.Tags = s.ModTag;
 
         // "" keeps the record's colour the factory gave: saves from before Meitou kept colours wrote "" for every item.
+        item.DyeEnabled = s.DyeEnabled;
         if (s.ColourId.Length > 0) item.ColourId = s.ColourId;
 
         item.Charges = s.Charges;
@@ -304,6 +305,7 @@ public static class SavedKit
             Uniform = i.Uniform,
             ModTag = i.Tags,
             ColourId = i.ColourId,
+            DyeEnabled = i.DyeEnabled,
             Section = section,
             X = i.X,
             Y = i.Y,
@@ -504,6 +506,45 @@ public static class SavedKit
     }
 
     /// <summary>
+    /// GAMESTATE_CHARACTER string key holding a character's headgear hair override (<c>show</c> or <c>hide</c>).
+    /// </summary>
+    public const string HeadgearHairKey = "meitou headgear hair";
+
+    /// <summary>
+    /// Reads a character's headgear hair override from its GAMESTATE_CHARACTER record; <see cref="HeadgearHairMode.Default"/> when absent.
+    /// </summary>
+    public static HeadgearHairMode ReadHeadgearHair(FcsRecord? state)
+    {
+        if (state is null || !state.Strings.TryGetValue(HeadgearHairKey, out var raw)) return HeadgearHairMode.Default;
+
+        return raw switch
+        {
+            "show" => HeadgearHairMode.Show,
+            "hide" => HeadgearHairMode.Hide,
+            _ => HeadgearHairMode.Default,
+        };
+    }
+
+    /// <summary>
+    /// Writes <see cref="CharacterCold.HeadgearHair"/> to <paramref name="state"/>, or removes the key when default.
+    /// </summary>
+    public static void WriteHeadgearHair(FcsRecord state, CharacterCold cold)
+    {
+        switch (cold.HeadgearHair)
+        {
+            case HeadgearHairMode.Show:
+                state.Strings[HeadgearHairKey] = "show";
+                break;
+            case HeadgearHairMode.Hide:
+                state.Strings[HeadgearHairKey] = "hide";
+                break;
+            default:
+                state.Strings.Remove(HeadgearHairKey);
+                break;
+        }
+    }
+
+    /// <summary>
     /// The loadout a saved character is drawn from: its CHARACTER_APPEARANCE (race, sex, head, hair, beard, skin, sliders: the body-file keys) and
     /// what it wears: ARMOUR in the clothing sections, the backpack, the weapons and crossbow at <c>hip</c> and <c>back</c> (company = manufacturer,
     /// material = model). Null without an appearance record or a race. <paramref name="seed"/> only names it (nothing is rolled);
@@ -547,11 +588,12 @@ public static class SavedKit
                 loadout.Clothing.Add(new LoadoutItem(record)
                 {
                     Quality = (int)s.Quality, Material = Find(s.MaterialId), Colour = ColourOf(db, s.ColourId),
+                    DyeEnabled = s.DyeEnabled,
                     Section = ModSlots.Of(s.Section) is not null ? s.Section : null,
                 });
             }
             else if (s.Section == "backpack_attach")
-                loadout.Backpack = new LoadoutItem(record) { Quality = (int)s.Quality, Colour = ColourOf(db, s.ColourId) };
+                loadout.Backpack = new LoadoutItem(record) { Quality = (int)s.Quality, Colour = ColourOf(db, s.ColourId), DyeEnabled = s.DyeEnabled };
             else if ((s.Section == "belt" || ModSlots.Of(s.Section) is not null) && record.Type == FcsRecordType.Item)
                 loadout.Carried.Add(new LoadoutItem(record) { Colour = ColourOf(db, s.ColourId) });
             else if (s.Section is "hip" or "back" && record.Type is FcsRecordType.Weapon or FcsRecordType.Crossbow)

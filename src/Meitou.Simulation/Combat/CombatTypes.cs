@@ -16,6 +16,11 @@ namespace Meitou.Simulation.Combat;
 public sealed record AttackOrder(IReadOnlyList<CharacterId> Attackers, CharacterId Target) : OrderCommand
 {
     /// <summary>
+    /// The individual attack at the end of a shared Attack Move. It continues the move's selection.
+    /// </summary>
+    internal bool FromAttackMove { get; init; }
+
+    /// <summary>
     /// A fight the attackers did not pick: an answer to being attacked (<see cref="RetaliationSystem"/>). The player's defence does not count as an
     /// assault on the other faction.
     /// </summary>
@@ -32,6 +37,18 @@ public sealed record AttackOrder(IReadOnlyList<CharacterId> Attackers, Character
     /// flag, <b>Verified</b>); Attack Target (5) and the AI's fights do neither. Needs <see cref="Picked"/>.
     /// </summary>
     public bool Unprovoked { get; init; }
+
+    /// <summary>
+    /// The player's Attack All (row 16 "Attacking enemies"): an order in each attacker's queue that fights the enemy its finder takes, one after
+    /// the other until it takes none. <see cref="Target"/> is the clicked enemy, which nobody has to fight.
+    /// </summary>
+    public bool All { get; init; }
+
+    /// <summary>
+    /// An order in a queue whose finder picked <see cref="Target"/> (16, 101, 248): the fight starts with the fighter itself in deep water too
+    /// (<see cref="CombatSystem.CanEngage"/>).
+    /// </summary>
+    internal bool Finder { get; init; }
 
     /// <summary>
     /// The attackers' own fight on this target ended without a target choice and their goal asks it again (<c>AiSystem.SendFights</c>): the fight
@@ -128,10 +145,14 @@ public sealed record CombatOptions
     public int? AttackSlots { get; init; }
 
     /// <summary>
-    /// A dodge or block that passed its roll but starts too late joins its clip partway so it still counts (Meitou balance choice); false: the game's
-    /// rule, it fails.
+    /// Kept for compiled mods. Defences always start on the tick they are chosen.
     /// </summary>
-    public bool LateDefences { get; init; }
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public bool LateDefences
+    {
+        get => false;
+        init { }
+    }
 
     /// <summary>
     /// A turret's gunner faces along the barrel as the gun turns (Meitou fix); false: the game's facing, toward the turret.
@@ -154,6 +175,12 @@ public sealed record CombatOptions
     /// does.
     /// </summary>
     public bool IndoorTargetsNeedSight { get; init; }
+
+    /// <summary>
+    /// A gate's leaf that is not open stops the lines of fire, the closing ray and bolts (Meitou option; <see cref="GateLeaves"/>); false: they
+    /// pass it, as the game's do (door parts are in none of their masks).
+    /// </summary>
+    public bool GatesStopShots { get; init; }
 
     /// <summary>
     /// An animal fighting with a weapon drawn from its manufacturer (the Swamp Turtle) picks the elephant creature techniques (Meitou fix); false:

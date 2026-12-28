@@ -31,6 +31,10 @@ sealed class PlayerInterfaceServices(GameHost host)
         ConnectSaves(ui);
         ConnectMultiplayer(ui);
         ConnectInfoPanel(ui);
+        ConnectVoice(ui);
+        ConnectChatChannels(ui);
+        ui.ChristmasNotice = new ChristmasNotice(host.Config);
+        ui.OpenReplays = () => host.ReplaysDialog.Open();
         ui.InventoryWindows.SplitStacks = host.Config.SplitStacks;
 
         // The region (BIOME_GROUP) under a point, for the biome banner.
@@ -41,6 +45,7 @@ sealed class PlayerInterfaceServices(GameHost host)
         ui.GameDb = () => host.Scene.Database;
         ui.Furniture.Rocks = () => host.PopData?.ResourceNodes;
         ui.Frontend.RequestStartPreview = (record, kit, seed, yaw, w, h) => host.CustomStartPreview.Request(record, kit, seed, yaw, w, h);
+        ui.Frontend.DiagFaultWarningPending = Rendering.Gpu.Core.DeviceFault.Tracking && InteractiveStartupDialog();
 
         ConnectFactions(ui);
         ConnectBuildings(ui);
@@ -98,6 +103,25 @@ sealed class PlayerInterfaceServices(GameHost host)
     }
 
     /// <summary>
+    /// Whether this run is an interactive graphical session that can show a startup dialog (not a screenshot, headless, no-GPU, hidden-window or
+    /// benchmark run).
+    /// </summary>
+    bool InteractiveStartupDialog() =>
+        host.WorldOptions.Screenshot is null
+        && !host.WorldOptions.Headless
+        && !host.WorldOptions.NoGpu
+        && !host.WorldOptions.HiddenWindow
+        && host.GameOptions.Benchmark is null
+        && host.GameOptions.PlayBench is null
+        && host.GameOptions.Sweep is null;
+
+    /// <summary>
+    /// The hash of this game's mod parity manifest for the server browser, which asks on its worker: the manifest is made from the game data in
+    /// play, as a join makes it (<see cref="Replica.ModParityLocal"/>); null while no game data is loaded.
+    /// </summary>
+    string? LocalModsHash() => host.Scene.Database is { } db ? Replica.ModParityLocal.Of(host.Install, db).Hash : null;
+
+    /// <summary>
     /// The Multiplayer window's remembered choices (kept in the config) and its joins in this game, the connection the host menu uses, and a notice the
     /// title shows.
     /// </summary>
@@ -106,7 +130,9 @@ sealed class PlayerInterfaceServices(GameHost host)
         ui.MultiplayerDialog.Settings = host.Config.Multiplayer ??= new();
         ui.MultiplayerDialog.SaveSettings = host.Config.Save;
         ui.MultiplayerDialog.Joins = host.Servers;
+        ui.MultiplayerDialog.Browser.LocalMods = LocalModsHash;
         ui.HostMenu.Connection = host.Replica;
+        ui.ServerSettings = host.Servers.WorldSettings;
         ui.Frontend.StartNotice = host.GameOptions.TitleNotice;
     }
 
@@ -125,6 +151,101 @@ sealed class PlayerInterfaceServices(GameHost host)
     void KeepInfoPanelState(bool extended)
     {
         host.Config.InfoPanelExtended = extended;
+        host.Config.Save();
+    }
+
+    /// <summary>
+    /// Connects proximity voice chat enablement and persisted per-server voice mutes to <c>meitou.user.json</c>.
+    /// </summary>
+    void ConnectVoice(PlayerInterface ui)
+    {
+        ui.Voice.SetInitialEnabled(host.Config.VoiceChatEnabled);
+        ui.Voice.EnabledChanged = KeepVoiceChatEnabled;
+        ui.Voice.RememberedVoiceMutes = remote => GetServerList(host.Config.Multiplayer?.VoiceMutes, remote);
+        ui.Voice.SetRememberedVoiceMute = (remote, name, muted) => SetServerList(host.Config.Multiplayer?.VoiceMutes, remote, name, muted);
+    }
+
+    /// <summary>
+    /// Writes the proximity voice chat enabled state to the config at once.
+    /// </summary>
+    void KeepVoiceChatEnabled(bool enabled)
+    {
+        host.Config.VoiceChatEnabled = enabled;
+        host.Config.Save();
+    }
+
+    /// <summary>
+    /// Connects remembered per-server chat channel opt-outs, collapsed state, and Faithful panel size to <c>meitou.user.json</c>.
+    /// </summary>
+    void ConnectChatChannels(PlayerInterface ui)
+    {
+        ui.Chat.RememberedOptOuts = remote => GetServerList(host.Config.Multiplayer?.ChannelOptOuts, remote);
+        ui.Chat.SetRememberedOptOut = (remote, channel, optedOut) => SetServerList(host.Config.Multiplayer?.ChannelOptOuts, remote, channel, optedOut);
+        ui.Chat.Log.RememberedIgnores = remote => GetServerList(host.Config.Multiplayer?.IgnoredPlayers, remote);
+        ui.Chat.Log.SetRememberedIgnore = (remote, name, ignored) => SetServerList(host.Config.Multiplayer?.IgnoredPlayers, remote, name, ignored);
+        ui.Chat.Collapsed = host.Config.ChatCollapsed;
+        ui.Chat.SetCollapsed = KeepChatCollapsed;
+        ui.ChatPanel.SavedSize = () => (host.Config.FaithfulChatWidth, host.Config.FaithfulChatHeight);
+        ui.ChatPanel.SaveSize = KeepFaithfulChatSize;
+    }
+
+    /// <summary>
+    /// Writes the multiplayer chat panel's collapsed state to the config at once.
+    /// </summary>
+    void KeepChatCollapsed(bool collapsed)
+    {
+        host.Config.ChatCollapsed = collapsed;
+        host.Config.Save();
+    }
+
+    /// <summary>
+    /// Writes the Faithful UI chat panel's saved width and height fractions to the config at once.
+    /// </summary>
+    void KeepFaithfulChatSize(float widthFrac, float heightFrac)
+    {
+        host.Config.FaithfulChatWidth = widthFrac;
+        host.Config.FaithfulChatHeight = heightFrac;
+        host.Config.Save();
+    }
+
+    /// <summary>
+    /// Reads a per-server string list from <paramref name="map"/> (case-insensitive server address key).
+    /// </summary>
+    static IReadOnlyList<string> GetServerList(Dictionary<string, List<string>>? map, string remote)
+    {
+        if (map is null) return [];
+
+        string key = remote.Trim().ToLowerInvariant();
+        foreach (var (k, list) in map)
+        {
+            if (string.Equals(k, key, StringComparison.OrdinalIgnoreCase) && list is not null) return list;
+        }
+
+        return [];
+    }
+
+    /// <summary>
+    /// Adds or removes <paramref name="value"/> (case-insensitive) in a per-server string list and persists <see cref="GameHost.Config"/>.
+    /// </summary>
+    void SetServerList(Dictionary<string, List<string>>? map, string remote, string value, bool include)
+    {
+        if (map is null) return;
+
+        string key = remote.Trim().ToLowerInvariant();
+        string? existingKey = map.Keys.FirstOrDefault(k => string.Equals(k, key, StringComparison.OrdinalIgnoreCase));
+        List<string>? list = existingKey is not null ? map[existingKey] : null;
+        if (list is null)
+        {
+            if (!include) return;
+
+            list = [];
+            map[existingKey ?? key] = list;
+        }
+
+        list.RemoveAll(n => n.Equals(value, StringComparison.OrdinalIgnoreCase));
+        if (include) list.Add(value);
+        else if (list.Count == 0) map.Remove(existingKey ?? key);
+
         host.Config.Save();
     }
 
@@ -417,8 +538,12 @@ sealed class PlayerInterfaceServices(GameHost host)
     void ConnectWorldMap(PlayerInterface ui)
     {
         ui.WorldMap.MapTowns = () => host.PopData?.Sites ?? [];
+        ui.WorldMap.MapRoads = () => host.PopData?.Roads ?? host.Nav?.Walkability.Roads;
+        ui.WorldMap.MapWeather = () => host.ActiveWeather?.World;
         ui.WorldMap.MapFactionOf = MapFactionOf;
         ui.WorldMap.MapFactionId = MapFactionIdOf;
+        ui.WorldMap.ApplyFilters(host.Config.MapFilters);
+        ui.WorldMap.FiltersChanged = KeepMapFilters;
         ui.WorldMap.MapItemTowns = record =>
         {
             if (host.PopData is not { } d || d.Db.Find(record) is not { Type: FcsRecordType.MapItem } map)
@@ -431,6 +556,15 @@ sealed class PlayerInterfaceServices(GameHost host)
             return [.. revealed.Select(i => ShownText.Record(d.Sites[i].Town.Id, d.Sites[i].Town.Name))];
         };
         ui.WorldMap.IsResearch = record => host.PopData?.Db.Find(record) is { Type: FcsRecordType.Research };
+    }
+
+    /// <summary>
+    /// Writes the world map's filter checkboxes to the config at once, so a closed window or crash keeps them.
+    /// </summary>
+    void KeepMapFilters(MapFilterSettings filters)
+    {
+        host.Config.MapFilters = filters.Copy();
+        host.Config.Save();
     }
 
     /// <summary>
@@ -499,7 +633,8 @@ sealed class PlayerInterfaceServices(GameHost host)
         // Kept per item with the shown text revision it was made at, since the race names in it are shown text.
         var specialFoodRaces = new ConcurrentDictionary<string, (int Revision, string Text)>(StringComparer.Ordinal);
         ui.TooltipRuntime.ItemRecordOf = id => host.PopData?.Db.Find(id);
-        ui.TooltipRuntime.RecordModsLine = record => host.PopData?.Db is { } db ? RecordModsText.Of(db, record) : "";
+        ui.TooltipRuntime.RecordModsLine = record =>
+            ui.ShowModInformation && host.PopData?.Db is { } db ? RecordModsText.Of(db, record) : "";
         ui.TooltipRuntime.SpecialFoodRaces = id =>
         {
             if (host.PopData is not { } d) return "";

@@ -69,9 +69,10 @@ sealed class WorldPicking(PlayerInterface player)
 
     /// <summary>
     /// The host's test for where a ray enters a building seen from outside (its interior not shown), within a distance; null when none is in the way.
-    /// The flag says the target at that distance is drawn wherever it stands (a character), so one in the open on the building is not hidden.
+    /// The first flag says the target at that distance is drawn wherever it stands (a character), so one in the open on the building is not hidden;
+    /// the second that it is the player's own, so a building that holds it does not hide it.
     /// </summary>
-    public Func<Vector3, Vector3, float, bool, float?>? ClosedBuildingHit { get; set; }
+    public Func<Vector3, Vector3, float, bool, bool, float?>? ClosedBuildingHit { get; set; }
 
     /// <summary>
     /// The host's test for where a ray meets a shown floor or wall of a building in the interior view, within a distance; null when none is in the
@@ -236,9 +237,10 @@ sealed class WorldPicking(PlayerInterface player)
     /// </summary>
     StaticHit? SiteHit(BuildServices host, BuildingSnapshot site, Vector3 origin, Vector3 direction, float limit)
     {
+        if (!RayNearSite(host, (origin, direction), site, limit, site.Destroyed, out var footprint) || footprint is null) return null;
+
         // Not drawn above the viewed floor of an opened house: no face there.
         if (HasRooms?.Invoke(site.Id) == true || player.Furniture.SiteAboveViewedFloor(site)) return null;
-        if (host.Placement.Footprint(site.Record) is not { } footprint) return null;
 
         var mesh = ClosedMeshOf(site.Record, site.Id, site.Destroyed);
         var yaw = Quaternion.CreateFromAxisAngle(Vector3.UnitY, PlacementCheck.YawOf(site.Rotation));
@@ -538,7 +540,7 @@ sealed class WorldPicking(PlayerInterface player)
         Seat,
 
         /// <summary>
-        /// A town building that is a machine (a farm, a mine).
+        /// A town building or a piece of a house's furniture that is a machine (a farm, a mine, a stove).
         /// </summary>
         TownMachine,
 
@@ -551,10 +553,10 @@ sealed class WorldPicking(PlayerInterface player)
     /// <summary>
     /// The right button's target under the pixel, with characters selected (docs/game/ui-input.md "Building picking and selection"): the nearest
     /// along the ray of a character with a quick order, a ground item, a container, a door, a rock, a town turret, a town machine (a farm by its
-    /// plot), a site that is an object (unfinished, a machine, storage, furnace or turret) and a code mod's object, as the original's pick walks its
-    /// hits nearest first. What a building seen from outside hides is left out (each helper's <see cref="PlayerInterface.Hidden"/> test, the
-    /// original's floor rule). A plain building is not a candidate: it takes the click only when nothing is (<see cref="BuildMode.SitePress"/>).
-    /// Hover and click share it, as in the original.
+    /// plot, a machine among a house's furniture), a site that is an object (unfinished, a machine, storage, furnace or turret) and
+    /// a code mod's object, as the original's pick walks its hits nearest first. What a building seen from outside hides is left out (each helper's
+    /// <see cref="PlayerInterface.Hidden"/> test, the original's floor rule). A plain building is not a candidate: it takes the click only when
+    /// nothing is (<see cref="BuildMode.SitePress"/>). Hover and click share it, as in the original.
     /// </summary>
     internal (Picked Kind, float T) PickAt(Vector2 p)
     {
@@ -608,6 +610,20 @@ sealed class WorldPicking(PlayerInterface player)
     }
 
     /// <summary>
+    /// The ground item that ends a left click at the pixel, away from its name label: the one <see cref="PickAt"/> takes with no character nearer, or
+    /// the one whose name the pointer is on its way to (<see cref="GroundItemPicks.KeptNameAt"/>). Such a click does nothing at all: the original's
+    /// walk ends on the item (<c>FUN_140800250</c>), whose handler knows the right button only (<c>FUN_1407fc440</c>).
+    /// </summary>
+    internal int? ClickedItem(Vector2 p)
+    {
+        var body = PickWhereAt(p, _ => true);
+        if (player.GroundItemPicks.KeptNameAt(p, covered: body is not null) is { } kept) return kept;
+        if (PickAt(p).Kind != Picked.GroundItem || player.GroundItemPicks.PickGroundItemAt(p) is not { } item || body?.T < item.T) return null;
+
+        return item.Id;
+    }
+
+    /// <summary>
     /// Where a ground item is drawn (<see cref="GroundItemPicks.GroundItemShape"/>), else where it lies; null when it is gone.
     /// </summary>
     Vector3? ItemAt(int id)
@@ -630,13 +646,13 @@ sealed class WorldPicking(PlayerInterface player)
 
     /// <summary>
     /// The player's characters whose middle projects into the screen box from <paramref name="a"/> to <paramref name="b"/>, within the box-select
-    /// range.
+    /// range, but for those a mod shut away under a closed roof (<see cref="StealthView.ShutAway"/>).
     /// </summary>
     internal IReadOnlyList<CharacterId> InBox(Vector2 a, Vector2 b)
     {
         var list = new List<CharacterId>();
         foreach (var c in player.Session.CurrentSnapshot.Characters)
-            if (player.MaySelect(c) && BoxedAt(c, a, b) is not null) list.Add(c.Id);
+            if (player.MaySelect(c) && BoxedAt(c, a, b) is not null && !player.StealthView.ShutAway(c, player.Where(c))) list.Add(c.Id);
 
         return list;
     }
@@ -707,9 +723,39 @@ sealed class WorldPicking(PlayerInterface player)
     readonly Dictionary<(string Record, bool Destroyed), IReadOnlyList<int>> _collisionDoors = [];
 
     /// <summary>
+    /// Each loaded site footprint and the reach of both its hull and its collision, including a ruin's different collision.
+    /// </summary>
+    readonly Dictionary<(string Record, bool Destroyed), (BuildingFootprint Footprint, float Reach)> _siteBounds = [];
+
+    /// <summary>
     /// The up axis's height below which a placement counts as tilted (<see cref="Tilted"/>): cos 0.8 degrees.
     /// </summary>
     const float TiltedUp = 0.9999f;
+
+    /// <summary>
+    /// Rejects distant sites before placing their hulls or filtering door shapes. Selection tests the intact mesh even on a ruin, while
+    /// movement and occlusion test its destroyed mesh. A tilted site's full collision can extend beyond the upright hull.
+    /// </summary>
+    internal bool RayNearSite(BuildServices host, (Vector3 Origin, Vector3 Direction) ray, BuildingSnapshot site, float limit, bool destroyed,
+        out BuildingFootprint? footprint)
+    {
+        var key = (site.Record, destroyed);
+        if (!_siteBounds.TryGetValue(key, out var bounds))
+        {
+            // A plot, a sitting node or a site still loading has no footprint. Leave it to the caller and try again next time.
+            footprint = host.Placement.Footprint(site.Record);
+            if (footprint is null) return true;
+
+            float reach = player.GroundItemPicks.ShapeReach(CollisionMeshOf(site.Record, destroyed));
+            foreach (var point in footprint.Hull) reach = MathF.Max(reach, point.Length());
+
+            bounds = (footprint, reach);
+            _siteBounds[key] = bounds;
+        }
+
+        footprint = bounds.Footprint;
+        return RayPassesXz(ray, site.Position, bounds.Reach, limit);
+    }
 
     /// <summary>
     /// The collision triangles of building record <paramref name="record"/>, intact or <paramref name="destroyed"/> (a ruin's: no doors), read once
@@ -769,10 +815,13 @@ sealed class WorldPicking(PlayerInterface player)
 
     /// <summary>
     /// Where the ray meets a building without collision (a farm) by its plot (<see cref="Building.PlacementServices.Plot"/>, an engine stand-in):
-    /// just before the ground, when the ground the ray meets at <paramref name="ground"/> lies inside the placed hull; null otherwise.
+    /// just before its supporting surface inside the placed hull. A plot built on another building rests at its placed height
+    /// <paramref name="floor"/>, which the ray can reach even when the terrain below is cut away.
     /// </summary>
-    internal static float? PlotT((Vector3 Origin, Vector3 Direction) ray, Vector2[] hull, float? ground)
+    internal static float? PlotT((Vector3 Origin, Vector3 Direction) ray, Vector2[] hull, float? ground, float? floor = null)
     {
+        const float beforeSurface = 0.01f;
+        if (floor is { } y) return BuildMode.RayPrism(ray.Origin, ray.Direction, hull, y, y) - beforeSurface;
         if (ground is not { } t) return null;
 
         var at = ray.Origin + ray.Direction * t;
@@ -789,7 +838,7 @@ sealed class WorldPicking(PlayerInterface player)
             else if (MathF.Sign(side) != sign) return null;
         }
 
-        return t - 0.01f;
+        return t - beforeSurface;
     }
 
     /// <summary>

@@ -162,8 +162,8 @@ public sealed class BountyEntry
     /// </summary>
     public int Crimes { get; set; }
     /// <summary>
-    /// The player turned the character in for it already (the claim of economy.md 11.4, <see cref="ArrestSystem.Claim"/>): it never pays twice, and
-    /// the police no longer go after it.
+    /// A desk or cage has paid this bounty. Recapture cannot pay it again, even to another player (economy.md 11.4).
+    /// The character stays wanted (<see cref="CrimeSystem.IsWantedBy"/>).
     /// </summary>
     public bool Claimed { get; set; }
     /// <summary>

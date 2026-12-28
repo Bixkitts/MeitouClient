@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using Meitou.Data.Save;
 using Meitou.Game.Host;
 using Meitou.Simulation.Replication.Hub;
@@ -14,6 +15,21 @@ namespace Meitou.Game.Multiplayer;
 /// </summary>
 sealed class ServerHostActions(GameHost host) : IHubHostActions
 {
+    /// <summary>
+    /// <see cref="WorldSettings"/>' text, kept until a setting changes.
+    /// </summary>
+    string? _worldSettings;
+
+    /// <summary>
+    /// The mods' server-wide settings as <see cref="WorldSettings"/> holds them (null: no mod has one).
+    /// </summary>
+    string? _modSettings;
+
+    /// <summary>
+    /// Whether a feedback save is queued, being written or being uploaded (one at a time; 0 or 1).
+    /// </summary>
+    int _feedbackSaving;
+
     /// <inheritdoc/>
     public HostResult Save(string name) => Save(name, _ => { });
 
@@ -21,9 +37,7 @@ sealed class ServerHostActions(GameHost host) : IHubHostActions
     public HostResult Save(string name, Action<HostResult> done)
     {
         if (!host.Saves.SavesAvailable(out _) || Occupied) return HostResult.Busy;
-
-        string folder = QuickSave.Folder();
-        if (name.Length > 0 && !TryFolder(name, out folder)) return HostResult.BadText;
+        if (!TrySaveFolder(name, out string folder)) return HostResult.BadText;
 
         host.Saves.HostSaveRequested = (folder, written => _ = Answer(written, done));
         return HostResult.Ok;
@@ -48,14 +62,48 @@ sealed class ServerHostActions(GameHost host) : IHubHostActions
     /// <inheritdoc/>
     public HostResult Load(string name)
     {
-        if (!host.Saves.SavesAvailable(out _) || Occupied) return HostResult.Busy;
-
-        string folder = QuickSave.Folder();
-        if (name.Length > 0 && !TryFolder(name, out folder)) return HostResult.BadText;
-        if (!File.Exists(Path.Combine(folder, SaveFolder.QuickSaveName))) return HostResult.NoSuchSave;
+        if (!TryResolveSave(name, out string folder, out var error)) return error;
 
         host.Saves.LoadRequested = (folder, false);
         return HostResult.Ok;
+    }
+
+    /// <inheritdoc/>
+    public HostResult Import(string name, ImportOptions options)
+    {
+        if (!TryResolveSave(name, out string folder, out var error)) return error;
+
+        host.Saves.ImportRequested = (folder, options);
+        return HostResult.Ok;
+    }
+
+    /// <summary>
+    /// Checks that saves can be read now and resolves <paramref name="name"/> (empty: the host's quicksave, its name: the players' slot,
+    /// <see cref="QuickSave.PlayerQuicksaveName"/>) to an existing save folder.
+    /// </summary>
+    bool TryResolveSave(string name, out string folder, out HostResult error)
+    {
+        folder = "";
+        if (!host.Saves.SavesAvailable(out _) || Occupied)
+        {
+            error = HostResult.Busy;
+            return false;
+        }
+
+        if (!TrySaveFolder(name, out folder))
+        {
+            error = HostResult.BadText;
+            return false;
+        }
+
+        if (!File.Exists(Path.Combine(folder, SaveFolder.QuickSaveName)))
+        {
+            error = HostResult.NoSuchSave;
+            return false;
+        }
+
+        error = HostResult.Ok;
+        return true;
     }
 
     /// <inheritdoc/>
@@ -71,10 +119,62 @@ sealed class ServerHostActions(GameHost host) : IHubHostActions
     /// </summary>
     bool Occupied => host.Saves.Busy() || host.Saves.RequestPending;
 
+    /// <inheritdoc/>
+    public string? WorldSettings
+    {
+        get
+        {
+            // A mod may change its own server-wide setting (a window of its own, its console command): the players get that too.
+            string? mods = ServerModSettings.Values(host.Modding.SettingsGroups())?.ToJsonString();
+            if (mods != _modSettings) (_modSettings, _worldSettings) = (mods, null);
+
+            return _worldSettings ??= WorldSettingsText();
+        }
+    }
+
     /// <summary>
-    /// Whether a feedback save is queued, being written or being uploaded (one at a time; 0 or 1).
+    /// The settings this server's world plays by, the Gameplay ones read from the install's settings.cfg when the config has none, and the mods'
+    /// server-wide settings (<see cref="ServerModSettings"/>).
     /// </summary>
-    int _feedbackSaving;
+    string WorldSettingsText()
+    {
+        _ = host.Saves.Gameplay;
+        var settings = host.Config.WorldSettings();
+        var mods = ServerModSettings.Values(host.Modding.SettingsGroups());
+        _modSettings = mods?.ToJsonString();
+        if (mods is not null) settings[ServerModSettings.Key] = mods;
+
+        return settings.ToJsonString();
+    }
+
+    /// <inheritdoc/>
+    public HostResult ChangeWorldSettings(string json)
+    {
+        if (Occupied) return HostResult.Busy;   // a load makes its world from the config, so none changes under it
+        if (UserConfig.ParseWorldSettings(json) is not { } changes || !TakeSettings(changes)) return HostResult.BadText;
+
+        _worldSettings = WorldSettingsText();
+        host.LocalWorld?.MarkSeatInterestChanged();   // a paused world publishes the rules the players read
+        if (!host.GameOptions.StopWithHost) host.Config.Save();   // a hosted game's config is its host's, which keeps the change itself
+        Console.WriteLine($"server    the settings changed: {changes.ToJsonString()}");
+        return HostResult.Ok;
+    }
+
+    /// <summary>
+    /// Takes the changed world settings and mods' server-wide settings in <paramref name="changes"/>: all of them or, when one cannot be read,
+    /// none (false). The mods' are checked first, as the world's are taken at once.
+    /// </summary>
+    bool TakeSettings(JsonObject changes)
+    {
+        bool hasMods = changes.Remove(ServerModSettings.Key, out var node);
+        var mods = node is JsonObject values ? ServerModSettings.Checked(host.Modding.SettingsGroups(), values) : null;
+        if (hasMods && mods is null) return false;
+        if (changes.Count > 0 && !SettingsLink.TakeWorldSettings(host, changes)) return false;
+
+        if (mods is not null) ServerModSettings.Take(mods);
+        if (node is not null) changes[ServerModSettings.Key] = node;
+        return true;
+    }
 
     /// <inheritdoc/>
     public HostResult FeedbackSave(string token, Action<HostResult> done)
@@ -109,6 +209,27 @@ sealed class ServerHostActions(GameHost host) : IHubHostActions
     /// </summary>
     static string NameOf(string root, SaveSlot slot) =>
         SaveCatalog.RelativeGroup(root, slot.Folder) is { Length: > 0 } group ? group + "/" + slot.Name : slot.Name;
+
+    /// <summary>
+    /// Resolves <paramref name="name"/> to a save folder: empty for the host's quicksave, <see cref="QuickSave.PlayerQuicksaveName"/> for the
+    /// players' slot (routed by name because the hub reaches a save only by name), or a validated save slot name.
+    /// </summary>
+    static bool TrySaveFolder(string name, out string folder)
+    {
+        if (name.Length == 0)
+        {
+            folder = QuickSave.Folder();
+            return true;
+        }
+
+        if (name.Equals(QuickSave.PlayerQuicksaveName, StringComparison.OrdinalIgnoreCase))
+        {
+            folder = QuickSave.PlayerFolder();
+            return true;
+        }
+
+        return TryFolder(name, out folder);
+    }
 
     /// <summary>
     /// The folder of the save <paramref name="name"/> under the save folder; false for a name that is not a safe one.

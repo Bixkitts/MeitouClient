@@ -362,6 +362,26 @@ public enum InputAction
     /// Meitou's own: toggles local microphone mute for proximity voice chat on a server (unbound by default).
     /// </summary>
     ToggleVoiceMute,
+    /// <summary>
+    /// Meitou's own: collapses or expands the multiplayer chat panel on a server (unbound by default; docs/replication.md "Chat").
+    /// </summary>
+    ToggleChat,
+    /// <summary>
+    /// Meitou's own: opens or closes the developer console (default Insert, Ctrl+`; rebindable or unbindable in Controls).
+    /// </summary>
+    ToggleConsole,
+    /// <summary>
+    /// Meitou's own: enter or leave live-rewind Replay Mode without leaving the active session (unbound by default).
+    /// </summary>
+    ToggleReplayMode,
+    /// <summary>
+    /// Meitou's own: start or stop manual replay recording to a <c>.mrep</c> file (unbound by default).
+    /// </summary>
+    ToggleReplayRecord,
+    /// <summary>
+    /// Meitou's own: save the rolling instant-replay buffer to a <c>.mrep</c> clip file (unbound by default).
+    /// </summary>
+    SaveInstantReplay,
 }
 
 /// <summary>
@@ -495,6 +515,11 @@ public sealed class InputBindings
     public IReadOnlyList<Binding> Get(InputAction action) => _map.TryGetValue(action, out var b) ? b : [];
 
     /// <summary>
+    /// Changes whenever the binding map is written, so a displayed overview can keep its index until the controls change.
+    /// </summary>
+    internal int Revision { get; private set; }
+
+    /// <summary>
     /// The one way to format an action's bindings for display (joined with <c>" / "</c>, empty when unbound); never join <see cref="Get"/> by hand.
     /// </summary>
     public string Format(InputAction action)
@@ -513,8 +538,28 @@ public sealed class InputBindings
     /// </summary>
     public void Set(InputAction action, params Binding[] bindings)
     {
+        WriteBinding(action, bindings);
+        if (action >= FirstModAction) _mod?.Touch(action, bindings);
+    }
+
+    /// <summary>
+    /// Remembers deliberately shared mod bindings, including an existing mod's default that would otherwise be rejected at the next start.
+    /// </summary>
+    internal void MarkShared(InputAction action, Binding binding)
+    {
+        if (_mod is null || IsBuildMap(action)) return;
+
+        foreach (var member in _mod.Numbers)
+            if (Get(member).Contains(binding) && Holder(binding, member) is not null) _mod.Share(member, binding);
+    }
+
+    /// <summary>
+    /// Writes a binding and invalidates the overview, without marking a mod action as changed by the player.
+    /// </summary>
+    void WriteBinding(InputAction action, Binding[] bindings)
+    {
         _map[action] = bindings;
-        if (action >= FirstModAction) _mod?.Touch(action);
+        Revision++;
     }
 
     /// <summary>
@@ -534,7 +579,8 @@ public sealed class InputBindings
 
     /// <summary>
     /// Whether the settings keep <paramref name="binding"/> for themselves (Escape cancels a rebinding, F6 is the cinema's, the modifiers modify): no
-    /// action may take it there, and no code mod's action asks for it.
+    /// code mod's action may take it. The Controls page makes an exception for the action that has a modifier on its own by default
+    /// (<see cref="SettingsMenu.LoneModifierAction"/>).
     /// </summary>
     public static bool Reserved(Binding binding) =>
         !binding.IsMouse
@@ -542,12 +588,12 @@ public sealed class InputBindings
                 or Key.RightShift;
 
     /// <summary>
-    /// Whether the game takes <paramref name="binding"/> before the bindings see it, or the Controls page keeps it: Insert opens the console, Delete
-    /// and Backspace unbind a row there (Backspace also restarts a duel or battle). A code mod's action never gets one by default or from a saved
-    /// entry. (The numpad divide key, the squad tour's, has no <see cref="Key"/>, so no binding can name it.)
+    /// Whether the game takes <paramref name="binding"/> before the bindings see it, or the Controls page keeps it: Delete and Backspace unbind a
+    /// row there (Backspace also restarts a duel or battle). A code mod's action never gets one by default or from a saved entry. The squad tour
+    /// yields to bindings on numpad divide.
     /// </summary>
     public static bool HostKey(Binding binding) =>
-        !binding.IsMouse && (binding.Key is Key.Insert or Key.Delete or Key.Backspace || (binding.IsChord && HostChord(binding)));
+        !binding.IsMouse && (binding.Key is Key.Delete or Key.Backspace || (binding.IsChord && HostChord(binding)));
 
     /// <summary>
     /// Whether a host takes the chord <paramref name="binding"/> before the bindings: Alt+Enter (full screen), Alt+F4, Shift+F9 and Ctrl+F9 (the fps counter),
@@ -571,8 +617,9 @@ public sealed class InputBindings
     /// sets, or its chord is taken for the tick and its handler never sees it.
     /// </summary>
     static bool IsKeyDownAction(InputAction action) => GameHotkeys.Handles(action) || IsBuildMap(action) || action is
-        InputAction.Select or InputAction.Command or InputAction.ToggleSettings or InputAction.ToggleDebugMenu or InputAction.ToggleInterface
-        or InputAction.TogglePhotoMode or InputAction.RotateItem or InputAction.OpenChat or InputAction.TogglePlayers;
+        InputAction.Select or InputAction.Command or InputAction.ToggleSettings or InputAction.ToggleDebugMenu or InputAction.ToggleConsole
+        or InputAction.ToggleInterface or InputAction.TogglePhotoMode or InputAction.ToggleReplayMode or InputAction.ToggleReplayRecord or InputAction.SaveInstantReplay
+        or InputAction.RotateItem or InputAction.OpenChat or InputAction.TogglePlayers;
 
     /// <summary>
     /// A key going down with <paramref name="held"/> in the game view (docs/modding.md "Key actions"): when a tick-resolved action (built-in or
@@ -699,7 +746,7 @@ public sealed class InputBindings
     /// </summary>
     public bool IsNumpadBound(Key key)
     {
-        if (key is < Key.Keypad0 or > Key.KeypadSubtract) return false;
+        if (key is < Key.Keypad0 or > Key.KeypadDivide) return false;
 
         var binding = Binding.Of(key);
         foreach (var (action, list) in _map)
@@ -733,10 +780,10 @@ public sealed class InputBindings
     /// </summary>
     void OverlayGameControls()
     {
-        foreach (var (action, bindings) in _game) _map[action] = bindings;
+        foreach (var (action, bindings) in _game) WriteBinding(action, bindings);
 
         foreach (var (action, alias) in MeitouAliases)
-            if (_game.ContainsKey(action) && !SameMap(action).Any(a => Get(a).Contains(alias))) _map[action] = [.. _map[action], alias];
+            if (_game.ContainsKey(action) && !SameMap(action).Any(a => Get(a).Contains(alias))) WriteBinding(action, [.. _map[action], alias]);
     }
 
     /// <summary>
@@ -752,8 +799,25 @@ public sealed class InputBindings
     public static bool IsBuildMap(InputAction action) => action is >= InputAction.BuildRotateLeft and <= InputAction.BuildApply;
 
     /// <summary>
+    /// Whether <paramref name="a"/> and <paramref name="b"/> may share <paramref name="binding"/>: Orbit and Command may share a mouse button
+    /// (pressing and releasing clicks to command; pressing and dragging orbits the camera).
+    /// </summary>
+    public static bool CanShare(InputAction a, InputAction b, Binding binding) =>
+        binding.IsMouse && (a == InputAction.Orbit && b == InputAction.Command || a == InputAction.Command && b == InputAction.Orbit);
+
+    /// <summary>
+    /// Whether <paramref name="physical"/> is explicitly bound to both <see cref="InputAction.Orbit"/> and <see cref="InputAction.Command"/>.
+    /// </summary>
+    public bool SharedCommandOrbit(MouseButton physical)
+    {
+        var binding = Binding.Of(physical);
+        return Get(InputAction.Orbit).Contains(binding) && Get(InputAction.Command).Contains(binding);
+    }
+
+    /// <summary>
     /// The other actions of <paramref name="action"/>'s key map that have <paramref name="binding"/>: what binding it there takes the key from.
-    /// Rotate item shares its control with whatever acts elsewhere, so it neither takes nor loses one.
+    /// Rotate item shares its control with whatever acts elsewhere, so it neither takes nor loses one. Orbit and Command may also share a mouse
+    /// button (<see cref="CanShare"/>).
     /// </summary>
     public InputAction[] Holders(InputAction action, Binding binding)
     {
@@ -761,7 +825,7 @@ public sealed class InputBindings
 
         return [.. Actions
             .Where(a => IsBuildMap(a) == IsBuildMap(action))
-            .Where(a => a != action && a != InputAction.RotateItem && Get(a).Contains(binding))];
+            .Where(a => a != action && a != InputAction.RotateItem && !CanShare(action, a, binding) && Get(a).Contains(binding))];
     }
 
     /// <summary>
@@ -838,6 +902,9 @@ public sealed class InputBindings
         Set(InputAction.Rest, Key.L);
         Set(InputAction.PutDown, Key.K);
         Set(InputAction.TogglePhotoMode, Key.P);
+        Set(InputAction.ToggleReplayMode);     // unbound by default; rebindable in Controls
+        Set(InputAction.ToggleReplayRecord);   // unbound by default; rebindable in Controls
+        Set(InputAction.SaveInstantReplay);    // unbound by default; rebindable in Controls
         Set(InputAction.RotateItem, MouseButton.Middle);   // over an item only: elsewhere the button is still Orbit's
         Set(InputAction.Orbit, MouseButton.Middle, Key.LeftControl);
         // the game's buttons, rebindable: orbit with the right button and select with the middle one, say
@@ -864,6 +931,8 @@ public sealed class InputBindings
         Set(InputAction.AttackMove, Key.X);   // Shift stays the queued move's, and a key holds one action (Highlight has Alt, Orbit the left Ctrl)
         Set(InputAction.PushToTalk, Key.V);   // only on a server while not typing in chat or a text box
         Set(InputAction.ToggleVoiceMute);   // unbound by default; rebindable in Controls
+        Set(InputAction.ToggleChat);   // unbound by default; rebindable in Controls
+        Set(InputAction.ToggleConsole, Key.Insert, Binding.Of(Key.Grave).With(KeyModifiers.Ctrl));   // rebindable or unbindable in Controls
     }
 
     /// <summary>
@@ -892,7 +961,7 @@ public sealed class InputBindings
                     ok = false;
                 }
             }
-            if (ok) _map[action] = [.. list];
+            if (ok) WriteBinding(action, [.. list]);
         }
         return problems;
     }

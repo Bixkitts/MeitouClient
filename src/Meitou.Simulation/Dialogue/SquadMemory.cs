@@ -106,10 +106,17 @@ public sealed class SquadMemory
     /// </summary>
     double _shortFloor = double.PositiveInfinity;
     /// <summary>
-    /// At most the earliest time of an own entry (+infinity: none), kept like <see cref="_shortFloor"/>: no entry can be old enough for
-    /// <see cref="Forget"/> before this time's.
+    /// Earliest possible time of a crowded squad's entry outside <see cref="_protected"/>. A squad crossing the threshold forces a fresh pass.
     /// </summary>
     double _entryFloor = double.PositiveInfinity;
+    /// <summary>
+    /// Overdue entries retained because their characters were played. Only these need another look before the next expiry.
+    /// </summary>
+    readonly List<(int Squad, CharacterId Who)> _protected = [];
+    /// <summary>
+    /// Removals collected before changing any squad's count. A crowded squad loses all its expired entries in the same pass.
+    /// </summary>
+    readonly List<(int Squad, CharacterId Who)> _forgotten = [];
 
     /// <summary>
     /// Whether the memory holds nothing that is hashed.
@@ -177,9 +184,23 @@ public sealed class SquadMemory
     /// </summary>
     public void ClearShort(int squad, CharacterId who, int tag)
     {
-        if (squad < 0 || (uint)tag > 31 || !_index.TryGetValue((squad, who), out var e) || (e.Short >> tag & 1) == 0) return;
-        e.Short &= ~(1u << tag);
-        if (tag == MemoryTag.TempEnemy && !_entries.Any(kv => kv.Key.Squad == squad && (kv.Value.Short >> MemoryTag.TempEnemy & 1) != 0))
+        if ((uint)tag <= 31) ClearShorts(squad, who, 1u << tag);
+    }
+
+    /// <summary>
+    /// Clears every short-term tag on the character's own entry (<c>FUN_1406787d0</c>, <b>Verified</b>); the time, the long-term tags and the squad's
+    /// player flag stay.
+    /// </summary>
+    public void ClearShort(int squad, CharacterId who) => ClearShorts(squad, who, uint.MaxValue);
+
+    /// <summary>
+    /// Clears the short-term tags in <paramref name="tags"/> on the character's own entry, keeping <see cref="AnyTempEnemy"/> right.
+    /// </summary>
+    void ClearShorts(int squad, CharacterId who, uint tags)
+    {
+        if (squad < 0 || !_index.TryGetValue((squad, who), out var e) || (e.Short & tags) is not (not 0 and var held)) return;
+        e.Short &= ~tags;
+        if ((held >> MemoryTag.TempEnemy & 1) != 0 && !_entries.Any(kv => kv.Key.Squad == squad && (kv.Value.Short >> MemoryTag.TempEnemy & 1) != 0))
             _tempEnemySquads.Remove(squad);
     }
 
@@ -199,17 +220,29 @@ public sealed class SquadMemory
     /// </summary>
     public void ClearShortOfFaction(World world, int squad, int faction, int tag)
     {
-        if (squad < 0 || (uint)tag > 31) return;
+        foreach (var who in Tagged(squad, tag))
+            if (world.Characters.TryResolveNext(who, out int s) && world.Characters.Cold(s)?.Faction == faction) ClearShort(squad, who, tag);
+    }
 
-        List<CharacterId>? tagged = null;
+    /// <summary>
+    /// Clears a short-term tag on every character the squad remembers (<c>FUN_140671e70</c>, <b>Verified</b>; <see cref="ClearShort"/> on each).
+    /// </summary>
+    public void ClearShortOfAll(int squad, int tag)
+    {
+        foreach (var who in Tagged(squad, tag)) ClearShort(squad, who, tag);
+    }
+
+    /// <summary>
+    /// The characters the squad holds short-term <paramref name="tag"/> on, in a list of their own.
+    /// </summary>
+    List<CharacterId> Tagged(int squad, int tag)
+    {
+        List<CharacterId> tagged = [];
+        if (squad < 0 || (uint)tag > 31) return tagged;
+
         foreach (var ((q, who), e) in _entries)
-        {
-            if (q != squad || (e.Short >> tag & 1) == 0) continue;
-            if (world.Characters.TryResolveNext(who, out int s) && world.Characters.Cold(s)?.Faction == faction) (tagged ??= []).Add(who);
-        }
-
-        if (tagged is null) return;
-        foreach (var who in tagged) ClearShort(squad, who, tag);
+            if (q == squad && (e.Short >> tag & 1) != 0) tagged.Add(who);
+        return tagged;
     }
 
     /// <summary>
@@ -247,10 +280,22 @@ public sealed class SquadMemory
     {
         List<int>? lost = null;
         if (Due(world.GameHours, _shortFloor, FadeAfterHours)) Fade(world, ref lost);
-        if (_crowded > 0 && Due(world.GameHours, _entryFloor, ForgetAfterHours)) Forget(world, ref lost);
-        if (lost is null) return;
+        if (_crowded > 0) Forget(world, ref lost);
+
+        if (lost is not null) DropTempEnemies(lost);
+    }
+
+    /// <summary>
+    /// Takes the squads of <paramref name="lost"/> that hold no TEMP_ENEMY tag any more out of <see cref="_tempEnemySquads"/>.
+    /// </summary>
+    void DropTempEnemies(List<int> lost)
+    {
+        var holding = new HashSet<int>();
+        foreach (var (key, entry) in _entries)
+            if ((entry.Short >> MemoryTag.TempEnemy & 1) != 0) holding.Add(key.Squad);
+
         foreach (int squad in lost)
-            if (!_entries.Any(kv => kv.Key.Squad == squad && (kv.Value.Short >> MemoryTag.TempEnemy & 1) != 0)) _tempEnemySquads.Remove(squad);
+            if (!holding.Contains(squad)) _tempEnemySquads.Remove(squad);
     }
 
     /// <summary>
@@ -273,20 +318,28 @@ public sealed class SquadMemory
 
     /// <summary>
     /// The fade of <see cref="Age"/>: clears the short-term tags of every entry, own or a faction's, that is <see cref="Due"/>, noting each squad
-    /// that so lost a TEMP_ENEMY tag in <paramref name="lost"/>, and sets <see cref="_shortFloor"/> to the earliest time of the tags left.
+    /// that so lost a TEMP_ENEMY tag in <paramref name="lost"/>, drops faded tagless own entries for played-faction characters (whose long-term tags
+    /// live in <see cref="_player"/>), and sets <see cref="_shortFloor"/> to the earliest time of the tags left.
     /// </summary>
     void Fade(World world, ref List<int>? lost)
     {
         double floor = double.PositiveInfinity;
-        foreach (var ((squad, _), e) in _entries)
+        List<(int Squad, CharacterId Who)>? fadedPlayed = null;
+        foreach (var (key, e) in _entries)
         {
             if (e.Short != 0 && Due(world.GameHours, e.Time, FadeAfterHours))
             {
-                if ((e.Short >> MemoryTag.TempEnemy & 1) != 0) (lost ??= []).Add(squad);
+                if ((e.Short >> MemoryTag.TempEnemy & 1) != 0) (lost ??= []).Add(key.Squad);
                 e.Short = 0;
+                if (e.Long == 0 && Played(world, key.Who)) (fadedPlayed ??= []).Add(key);
             }
 
             if (e.Short != 0 && e.Time < floor) floor = e.Time;
+        }
+
+        if (fadedPlayed is not null)
+        {
+            foreach (var key in fadedPlayed) Drop(key);
         }
 
         foreach (var e in _player.Values)
@@ -301,32 +354,64 @@ public sealed class SquadMemory
     /// <summary>
     /// A memory of more than <see cref="ForgetAbove"/> entries erases each entry older than <see cref="ForgetAfterHours"/> hours whose character is
     /// not one of the player's faction (or no longer resolves), all tags with it (<c>FUN_1406724e0</c> with <c>FUN_1409fdfe0</c>, <b>Verified</b>).
-    /// Sets <see cref="_entryFloor"/> to the earliest time of the entries kept.
+    /// A protected character leaving a played faction or disappearing can make an entry eligible on any tick.
     /// </summary>
     void Forget(World world, ref List<int>? lost)
     {
-        double floor = double.PositiveInfinity;
-        List<(int Squad, CharacterId Who)>? gone = null;
-        foreach (var ((squad, who), e) in _entries)
-        {
-            if (_counts[squad] <= ForgetAbove) continue;
+        if (Due(world.GameHours, _entryFloor, ForgetAfterHours)) FindExpired(world);
+        else if (_protected.Count != 0) RecheckProtected(world);
+        else return;
 
-            if (Due(world.GameHours, e.Time, ForgetAfterHours) && !Played(world, who))
-            {
-                (gone ??= []).Add((squad, who));
-                continue;
-            }
-
-            if (e.Time < floor) floor = e.Time;
-        }
-
-        _entryFloor = floor;
-        if (gone is null) return;
-        foreach (var key in gone)
+        foreach (var key in _forgotten)
         {
             if (_entries.TryGetValue(key, out var e) && (e.Short >> MemoryTag.TempEnemy & 1) != 0) (lost ??= []).Add(key.Squad);
             Drop(key);
         }
+
+        _forgotten.Clear();
+    }
+
+    /// <summary>
+    /// Separates overdue played entries from the next expiry so one protected memory cannot trigger a full scan every tick.
+    /// </summary>
+    void FindExpired(World world)
+    {
+        _protected.Clear();
+        _entryFloor = double.PositiveInfinity;
+
+        foreach (var (key, entry) in _entries)
+        {
+            if (_counts[key.Squad] <= ForgetAbove) continue;
+
+            if (!Due(world.GameHours, entry.Time, ForgetAfterHours))
+            {
+                if (entry.Time < _entryFloor) _entryFloor = entry.Time;
+
+                continue;
+            }
+
+            if (Played(world, key.Who)) _protected.Add(key);
+            else _forgotten.Add(key);
+        }
+    }
+
+    /// <summary>
+    /// Rechecks the same keys in order. A refresh or replacement already lowered the floor through <see cref="Noted"/>.
+    /// </summary>
+    void RecheckProtected(World world)
+    {
+        int kept = 0;
+        for (int i = 0; i < _protected.Count; i++)
+        {
+            var key = _protected[i];
+            if (!_index.TryGetValue(key, out var entry) || _counts[key.Squad] <= ForgetAbove) continue;
+            if (!Due(world.GameHours, entry.Time, ForgetAfterHours)) continue;
+
+            if (Played(world, key.Who)) _protected[kept++] = key;
+            else _forgotten.Add(key);
+        }
+
+        _protected.RemoveRange(kept, _protected.Count - kept);
     }
 
     /// <summary>
@@ -341,15 +426,46 @@ public sealed class SquadMemory
     public bool AnyTempEnemy(int squad) => squad >= 0 && _tempEnemySquads.Contains(squad);
 
     /// <summary>
+    /// Whether <paramref name="squad"/> holds the short-term <see cref="MemoryTag.TempEnemy"/> tag on any living member of
+    /// <paramref name="faction"/> (<c>FUN_14079cbe0</c> checks short-term tag 4 via <c>FUN_140678960</c> on the active squad's leader; Meitou checks
+    /// any member of <paramref name="faction"/> outside <see cref="Squad.Dead"/>). Fast path: false without scanning squads when the squad holds no
+    /// <see cref="MemoryTag.TempEnemy"/> tag.
+    /// </summary>
+    public bool HasTempEnemyOfFaction(World world, int squad, int faction)
+    {
+        if (squad < 0 || faction < 0 || !_tempEnemySquads.Contains(squad)) return false;
+
+        foreach (var q in world.Squads.OfFaction(faction))
+        {
+            if (q.Dead) continue;
+            foreach (var member in q.Members)
+                if (_index.TryGetValue((squad, member), out var e) && (e.Short >> MemoryTag.TempEnemy & 1) != 0) return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// A squad's memory as plain data (null when it has none): what a platoon keeps while its squad is out of the world and what a save writes
     /// (<see cref="Saving.MemorySave"/>).
     /// </summary>
     public SquadMemoryData? Snapshot(int squad)
     {
         if (squad < 0) return null;
+
         SquadMemoryData? data = null;
-        foreach (var ((q, who), e) in _entries)
-            if (q == squad) (data ??= new()).Entries.Add(new SquadMemoryData.Item(who, e.Time, e.Long, e.Short));
+        int left = _counts.GetValueOrDefault(squad);
+        if (left > 0)
+        {
+            foreach (var ((q, who), e) in _entries)
+            {
+                if (q != squad) continue;
+
+                (data ??= new()).Entries.Add(new SquadMemoryData.Item(who, e.Time, e.Long, e.Short));
+                if (--left == 0) break;
+            }
+        }
+
         foreach (int faction in FactionsOf(squad)) AddFaction(data ??= new(), faction, squad);
 
         return data;
@@ -423,6 +539,74 @@ public sealed class SquadMemory
         var withEntry = _player.Keys.Where(k => k.Squad == squad).Select(k => k.Faction);
         var withFlag = _tempPlayerAlly.Where(k => k.Squad == squad).Select(k => k.Faction);
         return withEntry.Union(withFlag).Order();
+    }
+
+    /// <summary>
+    /// Drops every memory entry and TEMP_ALLY flag for human faction ordinal <paramref name="ordinal"/> (used when a clan dissolves).
+    /// </summary>
+    public void DropFaction(int ordinal)
+    {
+        foreach (var key in _player.Keys.Where(k => k.Faction == ordinal).ToArray()) _player.Remove(key);
+        _tempPlayerAlly.RemoveWhere(k => k.Faction == ordinal);
+    }
+
+    /// <summary>
+    /// Drops all memory entries belonging to squads that no longer exist in <paramref name="world"/> (permanently despawned, wiped, discarded or
+    /// disbanded squads).
+    /// </summary>
+    internal void PruneRemovedSquads(World world)
+    {
+        if (IsEmpty) return;
+
+        List<(int Squad, CharacterId Who)>? goneEntries = null;
+        foreach (var key in _entries.Keys)
+        {
+            if (world.Squads.Find(key.Squad) is null) (goneEntries ??= []).Add(key);
+        }
+
+        if (goneEntries is not null)
+        {
+            foreach (var key in goneEntries) Drop(key);
+        }
+
+        List<(int Faction, int Squad)>? gonePlayer = null;
+        foreach (var key in _player.Keys)
+        {
+            if (world.Squads.Find(key.Squad) is null) (gonePlayer ??= []).Add(key);
+        }
+
+        if (gonePlayer is not null)
+        {
+            foreach (var key in gonePlayer) _player.Remove(key);
+        }
+
+        if (_tempPlayerAlly.Count > 0)
+        {
+            List<(int Faction, int Squad)>? goneAllies = null;
+            foreach (var key in _tempPlayerAlly)
+            {
+                if (world.Squads.Find(key.Squad) is null) (goneAllies ??= []).Add(key);
+            }
+
+            if (goneAllies is not null)
+            {
+                foreach (var key in goneAllies) _tempPlayerAlly.Remove(key);
+            }
+        }
+
+        if (_tempEnemySquads.Count > 0)
+        {
+            List<int>? goneEnemies = null;
+            foreach (int id in _tempEnemySquads)
+            {
+                if (world.Squads.Find(id) is null) (goneEnemies ??= []).Add(id);
+            }
+
+            if (goneEnemies is not null)
+            {
+                foreach (int id in goneEnemies) _tempEnemySquads.Remove(id);
+            }
+        }
     }
 
     /// <summary>

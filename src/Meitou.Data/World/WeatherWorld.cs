@@ -144,6 +144,11 @@ public sealed class WeatherWorld
     public WeatherDef? ForcedWeather => _forced;
 
     /// <summary>
+    /// The forced weather's strength (0..1).
+    /// </summary>
+    public float ForcedStrength => _forcedStrength;
+
+    /// <summary>
     /// The wind direction a forced weather blows in (the schedule's own wind is not used then).
     /// </summary>
     public Vector2 ForcedWindDirection { get; set; } = Vector2.UnitX;
@@ -214,10 +219,15 @@ public sealed class WeatherWorld
     /// </summary>
     public void Snap() => _snapRequested = true;
 
+    /// <summary>
+    /// Puts the camera at <paramref name="camera"/> without a teleport: the next update's move starts from there, and what differs fades in.
+    /// </summary>
+    public void CarryCamera(Vector3 camera) => _lastCamera = new Vector2(camera.X, camera.Z);
+
     #region Frame
 
     /// <summary>
-    /// One frame. <paramref name="camera"/> is the camera position (X and Z are the ground plane), <paramref name="time"/> the game day and time of
+    /// One frame. <paramref name="camera"/> is the camera's centre (X and Z are the ground plane), <paramref name="time"/> the game day and time of
     /// day, <paramref name="dt"/> the frame times (see <see cref="FrameTimes"/>; paused is expressed there), <paramref name="sunHeight"/> the Y of
     /// the sun direction.
     /// </summary>
@@ -444,6 +454,17 @@ public sealed class WeatherWorld
         }
 
         Snap();
+    }
+
+    /// <summary>
+    /// Takes a server's schedules (<see cref="WeatherRegion.Follow"/>), matched by StringId, without a snap: what changed fades in.
+    /// </summary>
+    public void Follow(IEnumerable<WeatherRegionSnapshot> snapshots, WeatherTime now)
+    {
+        foreach (var s in snapshots)
+        {
+            if (_regionIndex.TryGetValue(s.RegionId, out int i)) Regions[i].Follow(s, now);
+        }
     }
 
     #endregion

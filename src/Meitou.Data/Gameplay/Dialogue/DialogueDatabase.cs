@@ -421,9 +421,10 @@ public static class DialogueActions
 public static class DialogueConditions
 {
     /// <summary>
-    /// The DC_* numbers: 2 DC_PLAYERMONEY (the <c>/COST/</c> token), 23 DC_HAS_TAG and 26 DC_PERSONALITY_TAG (folded into the node's tag masks).
+    /// The DC_* numbers: 2 DC_PLAYERMONEY (the <c>/COST/</c> token), 23 DC_HAS_TAG and 26 DC_PERSONALITY_TAG (folded into the node's tag masks),
+    /// 45 DC_IS_FEMALE (a translation's gendered word swaps), 77 DC_IS_RECRUITABLE and 78 DC_HAS_AI_CONTRACT (checked again as a hire is paid).
     /// </summary>
-    public const int PlayerMoney = 2, HasTag = 23, PersonalityTag = 26;
+    public const int PlayerMoney = 2, HasTag = 23, PersonalityTag = 26, IsFemale = 45, IsRecruitable = 77, HasAiContract = 78;
 }
 
 /// <summary>
@@ -443,12 +444,23 @@ public sealed class DialogueSet
     int _trades;
 
     /// <summary>
+    /// Whether the set serves players, once known (<see cref="Serves"/>): 0 not yet known, 1 no, 2 yes.
+    /// </summary>
+    int _serves;
+
+    /// <summary>
+    /// Whether the set has a line for any sight event (<see cref="DialogueEvents.Sight"/>), once known: 0 unknown, 1 no, 2 yes.
+    /// </summary>
+    int _hasSightLines;
+
+    /// <summary>
     /// A set of the roots per event and the package ids.
     /// </summary>
     internal DialogueSet(Dictionary<int, IReadOnlyList<DialogueNode>> byEvent, IReadOnlySet<string> packages)
     {
         ByEvent = byEvent;
         Packages = packages;
+        HasPlayerTalk = byEvent.TryGetValue(DialogueEvents.PlayerTalkToMe, out var talk) && talk.Count > 0;
     }
 
     /// <summary>
@@ -460,6 +472,11 @@ public sealed class DialogueSet
     /// The DIALOGUE_PACKAGEs the character has, with every <c>inheritsFrom</c> ancestor (Unfinished ones left out).
     /// </summary>
     public IReadOnlySet<string> Packages { get; }
+
+    /// <summary>
+    /// Whether the set has at least one root for <see cref="DialogueEvents.PlayerTalkToMe"/>.
+    /// </summary>
+    public bool HasPlayerTalk { get; }
 
     /// <summary>
     /// The roots of event <paramref name="ev"/>, best first; empty when none.
@@ -474,13 +491,64 @@ public sealed class DialogueSet
     {
         get
         {
-            if (_trades == 0)
-            {
-                var seen = new HashSet<DialogueNode>();
-                bool Walk(DialogueNode n) => seen.Add(n) && (n.Effects.Any(e => e.Action == DialogueActions.Trade) || n.Children.Any(Walk));
-                _trades = For(DialogueEvents.PlayerTalkToMe).Any(Walk) ? 2 : 1;
-            }
+            if (_trades == 0) _trades = TalkReaches(static action => action == DialogueActions.Trade) ? 2 : 1;
             return _trades == 2;
+        }
+    }
+
+    /// <summary>
+    /// A line under its event-1 dialogue opens a window other than a trade (conditions not checked): the character sells or buys slaves, sells
+    /// animals or opens the character editor (a plastic surgeon) when talked to.
+    /// </summary>
+    public bool Serves
+    {
+        get
+        {
+            if (_serves == 0) _serves = TalkReaches(IsService) ? 2 : 1;
+            return _serves == 2;
+        }
+    }
+
+    /// <summary>
+    /// Whether a line's action opens a window other than a trade that serves the player: selling or buying slaves, buying animals, the character
+    /// editor.
+    /// </summary>
+    public static bool IsService(int action) =>
+        action is DialogueActions.ChooseSlavesSelling or DialogueActions.ChooseSlavesBuying or DialogueActions.ChooseAnimalsBuying
+            or DialogueActions.CharacterEditor;
+
+    /// <summary>
+    /// Whether a line under the event-1 dialogue has an effect whose action passes <paramref name="test"/>.
+    /// </summary>
+    bool TalkReaches(Func<int, bool> test)
+    {
+        var seen = new HashSet<DialogueNode>();
+        bool Walk(DialogueNode n) => seen.Add(n) && (n.Effects.Any(e => test(e.Action)) || n.Children.Any(Walk));
+        return For(DialogueEvents.PlayerTalkToMe).Any(Walk);
+    }
+
+    /// <summary>
+    /// Whether the set has at least one root line for any sight event (<see cref="DialogueEvents.Sight"/>), cached on first read.
+    /// </summary>
+    public bool HasSightLines
+    {
+        get
+        {
+            if (_hasSightLines == 0)
+            {
+                bool found = false;
+                foreach (int ev in DialogueEvents.Sight)
+                {
+                    if (For(ev).Count == 0) continue;
+
+                    found = true;
+                    break;
+                }
+
+                _hasSightLines = found ? 2 : 1;
+            }
+
+            return _hasSightLines == 2;
         }
     }
 
@@ -607,8 +675,13 @@ public sealed class DialogueDatabase(GameDatabase db)
     /// <c>5369-gamedata.base</c>; an animal its template's <c>dialog animal</c>; an NPC leader its template's <c>dialog leader</c>, else its own
     /// <c>dialogue package</c>, else <c>dialog squad</c>; the others <c>dialog squad</c>, else the character's <c>dialogue package</c>.
     /// </summary>
-    public DialogueSet SetFor(string characterId, string? templateId, bool leader, bool player, bool animal, string? playerFactionId = null) =>
-        _sets.GetOrAdd((characterId, templateId ?? "", leader, player, animal, playerFactionId ?? ""), Make);
+    public DialogueSet SetFor(string characterId, string? templateId, bool leader, bool player, bool animal, string? playerFactionId = null)
+    {
+        var key = (characterId, templateId ?? "", leader, player, animal, playerFactionId ?? "");
+
+        // The hit first: every publish asks for each trader's set, and passing Make allocates its delegate.
+        return _sets.TryGetValue(key, out var set) ? set : _sets.GetOrAdd(key, Make);
+    }
 
     /// <summary>
     /// Builds the set of one <see cref="SetFor"/> key: the packages picked by its rule, every package's <c>inheritsFrom</c> ancestors and

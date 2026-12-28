@@ -23,6 +23,11 @@ sealed class TownPanel(PlayerInterface player)
     internal int ShownTown;
 
     /// <summary>
+    /// Whether the pointer currently hovers the town panel (Faithful <c>TownPanel</c> or Meitou <see cref="Hud.OutpostDock"/>).
+    /// </summary>
+    internal bool PanelHovered;
+
+    /// <summary>
     /// What was typed in the name box and is not yet accepted (null: nothing), and for which outpost.
     /// </summary>
     (int Town, string Name)? _townDraft;
@@ -58,7 +63,14 @@ sealed class TownPanel(PlayerInterface player)
         if (!hud) town = null;
 
         ShownTown = town?.Number ?? 0;
-        if (town is null || player.UiMode == UiMode.Meitou)
+        if (town is null)
+        {
+            PanelHovered = false;
+            if (player.FaithfulScreens.IsOpen(TownScreen)) player.FaithfulScreens.Close(TownScreen);
+            return;
+        }
+
+        if (player.UiMode == UiMode.Meitou)
         {
             if (player.FaithfulScreens.IsOpen(TownScreen)) player.FaithfulScreens.Close(TownScreen);
             return;
@@ -67,6 +79,8 @@ sealed class TownPanel(PlayerInterface player)
         if (!player.FaithfulScreens.IsOpen(TownScreen)) player.FaithfulScreens.Open(TownScreen);
         if (player.FaithfulScreens.Focus is not { Screen: TownScreen, Widget: TownNameBox })
             player.FaithfulScreens.SetText(TownScreen, TownNameBox, town.Name);
+
+        PanelHovered = player.FaithfulScreens.HitTest(player.Mouse) is { Screen: TownScreen };
     }
 
     /// <summary>
@@ -86,6 +100,8 @@ sealed class TownPanel(PlayerInterface player)
             _modLines.Clear();
             return;
         }
+
+        if (player.InterfaceScale != 1 && player.FaithfulScreens.Layout(TownScreen).Roots is [var root, ..]) b.Positions[root.Name] = PanelRect(root);
 
         bool own = town.Number > 0 && town.Owner == player.Viewer.Faction;
         if (own)
@@ -111,6 +127,20 @@ sealed class TownPanel(PlayerInterface player)
         b.Text["BatteryProgressBarCaption"] = p.Charging > 0 ? battery + " >>" : p.Draining > 0 ? "<< " + battery : battery;
         b.Progress["BatteryProgressBar"] = p.Capacity > 0 ? Percent(p.Charge / p.Capacity) : 0;
         _modLines.Bind(b, town, own);
+    }
+
+    /// <summary>
+    /// Where the panel <paramref name="root"/> lies at the interface scale: beside the HUD's own panels (<see cref="PlayerInterface.HudPanelRect"/>),
+    /// and over 100%, where those stay as they are, larger from its bottom right corner (engine choice).
+    /// </summary>
+    internal UiRect PanelRect(MyGuiWidget root)
+    {
+        var at = player.HudPanelRect(root);
+        float grown = player.InterfaceScale / player.HudScale;
+        if (grown == 1) return at;
+
+        float width = at.Width * grown, height = at.Height * grown;
+        return PlayerInterface.WholePixels(new(at.X + at.Width - width, at.Y + at.Height - height, width, height));
     }
 
     /// <summary>

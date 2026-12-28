@@ -25,7 +25,7 @@ static class WorldGpuBuilder
     /// The water reflection's range, a multiple of the haze distance (the game's own <c>reflection range</c> is 0.6; the viewer reflects further; the
     /// Tab slider moves it).
     /// </summary>
-    const float ReflectionRange = 3;
+    internal const float ReflectionRange = 3;
 
     /// <summary>
     /// The renderer for <paramref name="scene"/>. <paramref name="step"/> is called before each of its steps (terrain, biomes, sky, water, objects,
@@ -49,6 +49,7 @@ static class WorldGpuBuilder
             scene.Coarse)) : null;
 
         var (terrain, textures) = CreateTerrain(b, colourEncode, terrainSource);
+        if (withTextures) TerrainCacheUpkeep.MaintainInBackground();   // after this start's colour maps were read, so marked used
         var gpu = CreateSky(b, terrain);
         CreateWeather(b, gpu);
         if (particlesEnabled) CreateParticles(b, gpu, terrain);
@@ -274,6 +275,8 @@ static class WorldGpuBuilder
         sky.CloudShadows = o.CloudShadows;
         sky.CloudFog = o.CloudFog;
         sky.VolumetricHaze = o.VolumetricHaze;
+        sky.VolumetricHazeDayStrength = o.VolumetricHazeDayStrength;
+        sky.VolumetricHazeNightStrength = o.VolumetricHazeNightStrength;
         return gpu;
     }
 
@@ -327,7 +330,13 @@ static class WorldGpuBuilder
     /// </summary>
     static void CreateLamps(GpuBuild b, WorldGpu gpu)
     {
-        if (b.Scene.Database is not { } lampDb || b.Scene.Heightmap is not { } lampMap) return;
+        if (b.Scene.Database is not { } lampDb) return;
+        if (b.Scene.Heightmap is not { } lampMap)
+        {
+            if (b.Scene.Objects is not null)
+                gpu.Lamps = new WorldLamps(b.Context, static () => []) { InteriorAllDay = b.Options.InteriorLamps };
+            return;
+        }
         var levels = LaidLevels(lampDb, b.Install);
 
         gpu.Lamps = new WorldLamps(b.Context, () => WorldLights.ForWorld(lampDb, levels.Value.Levels, lampMap.HeightAt, levels.Value.Layouts))
@@ -366,16 +375,13 @@ static class WorldGpuBuilder
         var messages = new List<string>();
         b.Step("water");
 
-        // The Meitou water's FFT, shore field and reflection are seam-neutral. Metal packs the two biome
+        // The Meitou water's open waves, shore field and reflection are seam-neutral. Metal packs the two biome
         // parameter maps into one array and drops refraction (its scene copy is still Vulkan-only), which
         // leaves the Meitou fragment exactly at Metal's 16-sampler stage limit.
-        // Vulkan always makes the Meitou water, so the Faithful / Meitou switch can turn it on while the game runs; another backend makes
-        // it only when the run starts with it.
-        bool meitouWater = o.MeitouWater, makeMeitou = meitouWater || b.Context is GpuContext;
+        // Both waters are always made, so the Faithful / Meitou switch can change it while the game runs.
         gpu.Water = WaterRenderer.Create(b.Context, b.Install, b.Scene.Database!, b.Assets, gpu.Sky, messages, b.Scene.Coarse, o.WaterGrid,
-            o.WaterOcean,
-            b.Ready(source), meitouWaves: makeMeitou, shoreField: makeMeitou);
-        gpu.Water.Meitou = meitouWater;
+            o.WaterOcean, b.Ready(source), true, true);
+        gpu.Water.Meitou = o.MeitouWater;
 
         b.Step("reflections");
         gpu.Reflection = new ReflectionPass(b.Context)
@@ -434,6 +440,9 @@ static class WorldGpuBuilder
             o.ImpostorBudgetMb ?? f.ImpostorBudgetMb);
         if (o.LargeImpostorDistance is { } largeImpostor) f.LargeImpostorDistance = largeImpostor;
         if (o.GrassDensity is { } grassDensity) f.GrassDensitySetting = grassDensity;
+        if (o.FoliageRange is { } foliageRange) f.RangeSetting = foliageRange;
+        if (o.GrassRange is { } grassRange) f.GrassRangeSetting = grassRange;
+        if (o.FoliageLodScale is { } lodScale) f.LodTolerance = Foliage.FoliageRenderer.DefaultLodTolerance / lodScale;
         Console.WriteLine($"foliage   catalog and shaders ready ({f.LoadMs:0} ms)");
     }
 

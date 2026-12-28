@@ -13,6 +13,16 @@ sealed class HubReplies : IDisposable
     readonly WireWriter _writer = new(128);
 
     /// <summary>
+    /// Tells <paramref name="client"/> its place in the login queue.
+    /// </summary>
+    public void QueueStatus(HubClient client, QueueStatus status)
+    {
+        _writer.Reset();
+        HubProtocol.WriteQueueStatus(_writer, status);
+        client.Connection.TrySend(_writer.Written);
+    }
+
+    /// <summary>
     /// Tells <paramref name="client"/> it is seated.
     /// </summary>
     public void Welcome(HubClient client, Welcome welcome)
@@ -33,6 +43,46 @@ sealed class HubReplies : IDisposable
     }
 
     /// <summary>
+    /// Shows <paramref name="client"/>'s player a moderator's warning.
+    /// </summary>
+    public void Warn(HubClient client, HostWarning warning)
+    {
+        _writer.Reset();
+        HubProtocol.WriteWarning(_writer, warning);
+        client.Connection.TrySend(_writer.Written);
+    }
+
+    /// <summary>
+    /// Sends a private ticket to its authorized viewer.
+    /// </summary>
+    public void Ticket(HubClient client, TicketPage page)
+    {
+        _writer.Reset();
+        page.Write(_writer);
+        client.Connection.TrySend(_writer.Written);
+    }
+
+    /// <summary>
+    /// Sends the server's join rules to <paramref name="client"/> after seating.
+    /// </summary>
+    public void ServerRules(HubClient client, ServerRulesPayload payload)
+    {
+        _writer.Reset();
+        HubProtocol.WriteServerRules(_writer, payload);
+        client.Connection.TrySend(_writer.Written);
+    }
+
+    /// <summary>
+    /// Sends <paramref name="client"/> the settings the server's world plays by, <paramref name="json"/>.
+    /// </summary>
+    public void WorldSettings(HubClient client, string json)
+    {
+        _writer.Reset();
+        HubProtocol.WriteWorldSettings(_writer, json);
+        client.Connection.TrySend(_writer.Written);
+    }
+
+    /// <summary>
     /// Tells <paramref name="client"/> why it is refused and closes its connection once the message is written.
     /// </summary>
     public void Reject(HubClient client, string reason)
@@ -49,10 +99,27 @@ sealed class HubReplies : IDisposable
     /// </summary>
     public void RejectMods(HubClient client, Data.Parity.ModParityManifest manifest)
     {
+        Manifest(client, manifest);
+        Reject(client, "the mods are not the server's");
+    }
+
+    /// <summary>
+    /// Answers <paramref name="client"/>'s question for the server's mods with its <paramref name="manifest"/> and closes the connection.
+    /// </summary>
+    public void ModList(HubClient client, Data.Parity.ModParityManifest manifest)
+    {
+        Manifest(client, manifest);
+        client.Connection.Close("mod list sent");
+    }
+
+    /// <summary>
+    /// Sends <paramref name="client"/> the server's <paramref name="manifest"/>.
+    /// </summary>
+    void Manifest(HubClient client, Data.Parity.ModParityManifest manifest)
+    {
         _writer.Reset();
         HubProtocol.WriteModManifest(_writer, manifest.Encode());
         client.Connection.TrySend(_writer.Written);
-        Reject(client, "the mods are not the server's");
     }
 
     /// <summary>
@@ -92,6 +159,18 @@ sealed class HubReplies : IDisposable
     {
         _writer.Reset();
         HubProtocol.WriteAdminGrant(_writer, answer);
+        client.Connection.TrySend(_writer.Written);
+        if (answer == AdminAnswer.Granted && !client.BlueAdminName) AdminColour(client);
+    }
+
+    /// <summary>
+    /// Echo the sender's own chat preference to their F10 menu.
+    /// </summary>
+    public void AdminColour(HubClient client)
+    {
+        _writer.Reset();
+        _writer.WriteByte((byte)ServerMessage.AdminColour);
+        _writer.WriteByte(client.BlueAdminName ? (byte)1 : (byte)0);
         client.Connection.TrySend(_writer.Written);
     }
 

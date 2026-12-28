@@ -36,6 +36,25 @@ public enum BodyEvents : byte
 }
 
 /// <summary>
+/// Where a get-up order given by a standing order is (<see cref="BodyOrders.StandByOrder"/>, <see cref="CharacterCold.GetUpWait"/>).
+/// </summary>
+public enum GetUpWait : byte
+{
+    /// <summary>
+    /// None waits.
+    /// </summary>
+    None,
+    /// <summary>
+    /// The order is queued and starts at the character's next periodic turn, whose AI update starts it.
+    /// </summary>
+    Waiting,
+    /// <summary>
+    /// That turn came: the body step gets the character up if the order is still queued.
+    /// </summary>
+    Due,
+}
+
+/// <summary>
 /// The orders the engine gives a character's body, any character's, the player's included (docs/game/ai-tasks.md "Order givers", docs/simulation.md
 /// "Order queue"): getting up 65 and waking low 52 (<c>FUN_1405d00b0</c>, <c>FUN_1405c7e20</c>), stumbling 147 (<c>FUN_1404391f0</c> →
 /// <c>FUN_140507cd0</c>) and getting out of bed 116 (a failed kidnap, <c>FUN_14034ffa0</c>). Their act-out is standing in place (<see cref="CharacterTask.Idle"/>
@@ -54,6 +73,18 @@ public sealed class BodyOrders : IOrderOwner, ITaskHandler
     internal static readonly TaskType[] Rows = [TaskType.GetUp, TaskType.Aoeu, TaskType.StumbleTaskForced, TaskType.GetOutOfBed];
 
     /// <summary>
+    /// Non-zero when at least one character had a pending <see cref="BodyEvents"/> flag set since the last <see cref="Pass"/> (starts set so a
+    /// freshly loaded world processes saved wake flags on its first tick).
+    /// </summary>
+    int _pendingEvents = 1;
+
+    /// <summary>
+    /// Signals that at least one character has pending <see cref="CharacterCold.BodyEvents"/> to process in the next <see cref="Pass"/>.
+    /// Thread-safe: called from parallel combat body steps.
+    /// </summary>
+    internal void NoteEvent() => Volatile.Write(ref _pendingEvents, 1);
+
+    /// <summary>
     /// The serial pass after the body step (<see cref="CombatSystem.SlowWorld"/>): each character's <see cref="CharacterCold.BodyEvents"/> of this
     /// tick are acted on and cleared. Down: the ragdoll setter's wipe (<see cref="PlayerOrders.Wipe"/>). Woken: the wake order, given with the clear
     /// flag; one carried keeps it owed until it is put down (no wake while carried), one in a bed or a cage gets none (the ragdoll request is
@@ -61,20 +92,35 @@ public sealed class BodyOrders : IOrderOwner, ITaskHandler
     /// </summary>
     internal void Pass(World world)
     {
+        if (Interlocked.Exchange(ref _pendingEvents, 0) == 0) return;
+
         var table = world.Characters;
-        for (int i = 0; i < table.HighWater; i++)
+        bool anyOwed = false;
+        foreach (int i in table.Slots(ColdColumn.BodyEvent))
         {
-            if (!table.Next[i].Alive || table.Cold(i) is not { } cold || (cold.BodyEvents & ~BodyEvents.Lying) == 0) continue;
+            if (table.Cold(i) is not { } cold || (cold.BodyEvents & ~BodyEvents.Lying) == 0) continue;
+            if (!table.Next[i].Alive)
+            {
+                // Keep _pendingEvents armed while a suspended character carries an owed wake event.
+                if (table.IsKept(i)) anyOwed = true;
+                continue;
+            }
 
             var events = cold.BodyEvents;
             if ((events & BodyEvents.Downed) != 0) PlayerOrders.Wipe(cold);
             bool owed = (events & BodyEvents.Woke) != 0 && !cold.CarriedBy.IsNone && cold.Medical is { Incapacitated: false };
             cold.BodyEvents = owed ? events & (BodyEvents.Woke | BodyEvents.Lying) : events & BodyEvents.Lying;
-            if (owed) continue;
+            if (owed)
+            {
+                anyOwed = true;
+                continue;
+            }
 
             if ((events & BodyEvents.Woke) != 0) Wake(world, i, cold);
             else if ((events & BodyEvents.StoodUp) != 0) StandUp(world, i, cold);
         }
+
+        if (anyOwed) Volatile.Write(ref _pendingEvents, 1);
     }
 
     /// <summary>
@@ -98,12 +144,39 @@ public sealed class BodyOrders : IOrderOwner, ITaskHandler
     {
         if (cold.InSomething != Locks.HeldState.None) return;
 
+        if (!QueuesGetUp(cold)) Give(world, slot, TaskType.GetUp);
+    }
+
+    /// <summary>
+    /// A standing order (sneak off, a speed) stands one staying low at once. The posture setter only pushes 65 (<c>FUN_1405caa50</c> →
+    /// <c>FUN_1405c7e20</c>, <b>Verified</b>): the get-up starts at the character's next AI update (<c>FUN_1405d00b0</c>), so an order given before
+    /// that clears it with the queue and the character goes off with no get-up. Serial phases.
+    /// </summary>
+    internal void StandByOrder(World world, int slot, CharacterCold cold)
+    {
+        if (cold.Medical is not { StayingLow: true } medical) return;
+
+        medical.StayingLow = false;
+        if (medical.Crawling || medical.Incapacitated || !cold.CarriedBy.IsNone || cold.InSomething != Locks.HeldState.None
+            || FirstAid.FirstAidSystem.AtTreatment(cold, (CharacterTask)world.Characters.Next[slot].Task)
+            || world.SystemOf<BodySystem>() is null)
+            return;
+
+        cold.GetUpWait = GetUpWait.Waiting;
+        StandUp(world, slot, cold);
+    }
+
+    /// <summary>
+    /// Whether a get-up order (65) is in the character's queue (its own slot).
+    /// </summary>
+    internal static bool QueuesGetUp(CharacterCold cold)
+    {
         foreach (var queued in cold.OrderQueue)
         {
-            if (queued.Row == TaskType.GetUp) return;
+            if (queued.Row == TaskType.GetUp) return true;
         }
 
-        Give(world, slot, TaskType.GetUp);
+        return false;
     }
 
     /// <summary>
@@ -228,7 +301,7 @@ public sealed class BodyOrders : IOrderOwner, ITaskHandler
 
         return cold.Running?.Row switch
         {
-            TaskType.GetUp or TaskType.Aoeu => !CharacterFacts.GettingUp(cold, world.Tick),
+            TaskType.GetUp or TaskType.Aoeu => cold.GetUpWait == GetUpWait.None && !CharacterFacts.GettingUp(cold, world.Tick),
             TaskType.StumbleTaskForced => cold.StaggeredUntil <= world.Tick,
             _ => cold.InSomething != Locks.HeldState.Bed,
         };

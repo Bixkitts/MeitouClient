@@ -39,6 +39,19 @@ public enum LinkState
 public delegate void FrameHandler(WorldSnapshot snapshot, long tick, int epoch, IReadOnlyList<ReadOnlyMemory<byte>> events);
 
 /// <summary>
+/// Called on the pumping thread after a frame applied, handing a replay recorder the raw wire bytes, the resulting snapshot, and a lazy builder for
+/// a self-contained keyframe of the assembler's state at this tick.
+/// </summary>
+/// <param name="RawFrame">The raw <see cref="ReplicationFrame"/> bytes received from the server (valid only during the call).</param>
+/// <param name="Snapshot">The snapshot the frame made.</param>
+/// <param name="Tick">The frame's tick.</param>
+/// <param name="Epoch">The frame's epoch.</param>
+/// <param name="WasReset">Whether the server frame carried <see cref="FrameFlags.Reset"/>.</param>
+/// <param name="BuildKeyframe">Builds a self-contained keyframe frame for the assembler's current state when a periodic seek point is due.</param>
+public delegate void RawFrameHandler(ReadOnlyMemory<byte> rawFrame, WorldSnapshot snapshot, long tick, int epoch, bool wasReset,
+    Func<byte[]> buildKeyframe);
+
+/// <summary>
 /// Called for an answer to a query (<see cref="ReplicaLink.ReplyReceived"/>).
 /// </summary>
 public delegate void ReplyHandler(uint id, QueryKind kind, WireReader answer);
@@ -122,6 +135,17 @@ public sealed class ReplicaLink : IDisposable
     /// the host's (<see cref="IsHost"/> says whether the server took it). The caller keeps a key it gave.
     /// </summary>
     public ReplicaLink(IConnection connection, string playerName, IWireRecords records, CommandWire? wire, string? hostToken, PlayerKey? key)
+        : this(connection, playerName, records, wire, hostToken, key, null)
+    {
+    }
+
+    /// <summary>
+    /// A link over <paramref name="connection"/> that says hello for the player named <paramref name="playerName"/> holding <paramref name="key"/>
+    /// (null: a key made for this link alone) at once, answers the server's challenge with it and, with a <paramref name="hostToken"/> or
+    /// <paramref name="serverPassword"/>, proves them before the key's signature. The caller keeps a key it gave.
+    /// </summary>
+    public ReplicaLink(IConnection connection, string playerName, IWireRecords records, CommandWire? wire, string? hostToken, PlayerKey? key,
+        string? serverPassword)
     {
         _connection = connection;
         _records = records;
@@ -129,6 +153,7 @@ public sealed class ReplicaLink : IDisposable
         PlayerId = playerName;
         (_key, _ownsKey) = key is null ? (PlayerKey.Create(), true) : (key, false);
         _hostToken = hostToken is { Length: > 0 } ? hostToken : null;
+        _serverPassword = serverPassword is { Length: > 0 } ? serverPassword : null;
         _writer.Reset();
         HubProtocol.WriteHello(_writer, playerName, Data.Parity.ModParity.Hash, _key.PublicKey);
         _connection.TrySend(_writer.Written);
@@ -180,6 +205,16 @@ public sealed class ReplicaLink : IDisposable
     bool _adminGranted;
 
     /// <summary>
+    /// Last confirmed chat colour for this connection.
+    /// </summary>
+    volatile bool _blueAdminName = true;
+
+    /// <summary>
+    /// Whether this admin's new chat lines use the blue name.
+    /// </summary>
+    public bool BlueAdminName => _blueAdminName;
+
+    /// <summary>
     /// Raised on the pumping thread when the server answered an admin login.
     /// </summary>
     public event Action<AdminAnswer>? AdminAnswered;
@@ -190,14 +225,58 @@ public sealed class ReplicaLink : IDisposable
     public event Action<ChatLine>? ChatReceived;
 
     /// <summary>
+    /// Raised on the pumping thread for each translation of a chat line the server sent (docs/replication.md "Chat translation"): the line's
+    /// <see cref="ChatLine.Id"/>, the text and the service that made it.
+    /// </summary>
+    public event Action<(uint Id, string Text, Meitou.Translation.TranslatorKind By)>? ChatTranslatedReceived;
+
+    /// <summary>
     /// Raised on the pumping thread when the server refused a chat message of this connection.
     /// </summary>
     public event Action<ChatRefusal>? ChatRefused;
 
     /// <summary>
+    /// Raised on the pumping thread when the server sends the updated custom chat channel roster.
+    /// </summary>
+    public event Action<ChatChannelRoster>? ChatChannelsReceived;
+
+    /// <summary>
+    /// Raised on the pumping thread when the server sends a custom chat channel notice.
+    /// </summary>
+    public event Action<ChatChannelNotice>? ChatChannelNoticeReceived;
+
+    /// <summary>
     /// Raised on the pumping thread for each proximity voice frame relayed by the server (docs/replication.md "Proximity voice chat").
     /// </summary>
     public event Action<VoicePacket>? VoiceReceived;
+
+    /// <summary>
+    /// Raised on the pumping thread for each moderator's warning the server shows this player (docs/replication.md "Moderation").
+    /// </summary>
+    public event Action<HostWarning>? WarningReceived;
+
+    /// <summary>
+    /// A private ticket page received from the server.
+    /// </summary>
+    public event Action<TicketPage>? TicketReceived;
+
+    /// <summary>
+    /// Requests a page or acts on a particular ticket.
+    /// </summary>
+    public bool SendTicket(TicketAction action, int id, string text)
+    {
+        if (text.Length > TicketPage.Limit) return false;
+
+        lock (_sendGate)
+        {
+            _writer.Reset();
+            _writer.WriteByte((byte)ClientMessage.Ticket);
+            _writer.WriteByte((byte)action);
+            _writer.WriteVarInt(id);
+            _writer.WriteString(text);
+            return _connection.TrySend(_writer.Written);
+        }
+    }
 
     /// <summary>
     /// The server's reason, when it refused the hello.
@@ -221,6 +300,37 @@ public sealed class ReplicaLink : IDisposable
     string? _motd;
 
     /// <summary>
+    /// The server's join rules (<see cref="ServerMessage.ServerRules"/>) when configured; null otherwise.
+    /// </summary>
+    public ServerRulesPayload? ServerRules => Volatile.Read(ref _serverRules);
+
+    /// <summary>
+    /// <see cref="ServerRules"/>'s value.
+    /// </summary>
+    ServerRulesPayload? _serverRules;
+
+    /// <summary>
+    /// The settings the server's world plays by, as last sent (<see cref="ServerMessage.WorldSettings"/>); null before the first. Each message is a new
+    /// string, so a reader tells a new one by reference.
+    /// </summary>
+    public string? WorldSettings => Volatile.Read(ref _worldSettings);
+
+    /// <summary>
+    /// <see cref="WorldSettings"/>'s value.
+    /// </summary>
+    string? _worldSettings;
+
+    /// <summary>
+    /// The client's place in the server's login queue (<see cref="ServerMessage.QueueStatus"/>) while waiting to be seated; null otherwise.
+    /// </summary>
+    public QueueStatus? Queue => Volatile.Read(ref _queue);
+
+    /// <summary>
+    /// <see cref="Queue"/>'s value.
+    /// </summary>
+    QueueStatus? _queue;
+
+    /// <summary>
     /// Frames applied.
     /// </summary>
     public long FramesApplied { get; private set; }
@@ -242,6 +352,11 @@ public sealed class ReplicaLink : IDisposable
     public event FrameHandler? FrameApplied;
 
     /// <summary>
+    /// Raised on the pumping thread after each applied frame with its raw wire bytes and a lazy keyframe builder, for recording multiplayer replays.
+    /// </summary>
+    public event RawFrameHandler? RawFrameApplied;
+
+    /// <summary>
     /// Raised on the pumping thread for each answer to a <see cref="SendQuery"/>: the request id, the kind and the reader at the answer's fields (valid
     /// only during the call).
     /// </summary>
@@ -261,6 +376,21 @@ public sealed class ReplicaLink : IDisposable
     /// Whether the server closed the link on purpose (<see cref="IConnection.ClosedByPeer"/>).
     /// </summary>
     public bool ClosedByPeer => _connection.ClosedByPeer;
+
+    /// <summary>
+    /// Connection supplying local diagnostics, including peer loss counters where available.
+    /// </summary>
+    internal IConnection Transport => _connection;
+
+    /// <summary>
+    /// Stopwatch time the current frame entered the inbound queue.
+    /// </summary>
+    internal long FrameQueuedAt { get; private set; }
+
+    /// <summary>
+    /// Stopwatch time decoding began, including frames that fail to apply.
+    /// </summary>
+    internal long FrameStartedAt { get; private set; }
 
     /// <summary>
     /// Message bytes received.
@@ -316,10 +446,13 @@ public sealed class ReplicaLink : IDisposable
                     Seat(HubProtocol.ReadWelcome(_reader));
                     return false;
                 case ServerMessage.Reject:
+                    Volatile.Write(ref _queue, null);
                     RejectReason = _reader.ReadString();
                     State = LinkState.Rejected;
                     return false;
                 case ServerMessage.Frame:
+                    FrameQueuedAt = message.QueuedAt;
+                    FrameStartedAt = System.Diagnostics.Stopwatch.GetTimestamp();
                     return ApplyFrame(message.Memory[1..]);
                 case ServerMessage.Reply:
                     Reply();
@@ -339,20 +472,47 @@ public sealed class ReplicaLink : IDisposable
                 case ServerMessage.HostResult:
                     HostAnswered?.Invoke((HostRequestKind)_reader.ReadByte(), (HostResult)_reader.ReadByte());
                     return false;
+                case ServerMessage.AdminColour:
+                    _blueAdminName = _reader.ReadByte() != 0;
+                    return false;
                 case ServerMessage.AdminGrant:
                     AdminGranted((AdminAnswer)_reader.ReadByte());
                     return false;
                 case ServerMessage.Chat:
                     ChatReceived?.Invoke(HubProtocol.ReadChatLine(_reader));
                     return false;
+                case ServerMessage.ChatTranslated:
+                    ChatTranslatedReceived?.Invoke(HubProtocol.ReadChatTranslated(_reader));
+                    return false;
                 case ServerMessage.ChatRefused:
                     ChatRefused?.Invoke((ChatRefusal)_reader.ReadByte());
+                    return false;
+                case ServerMessage.ChatChannels:
+                    ChatChannelsReceived?.Invoke(HubProtocol.ReadChatChannels(_reader));
+                    return false;
+                case ServerMessage.ChatChannelNotice:
+                    ChatChannelNoticeReceived?.Invoke(HubProtocol.ReadChatChannelNotice(_reader));
                     return false;
                 case ServerMessage.Motd:
                     Volatile.Write(ref _motd, _reader.ReadString());
                     return false;
                 case ServerMessage.Voice:
                     VoiceReceived?.Invoke(HubProtocol.ReadServerVoice(_reader));
+                    return false;
+                case ServerMessage.Ticket:
+                    TicketReceived?.Invoke(TicketPage.Read(_reader));
+                    return false;
+                case ServerMessage.Warning:
+                    WarningReceived?.Invoke(HubProtocol.ReadWarning(_reader));
+                    return false;
+                case ServerMessage.WorldSettings:
+                    Volatile.Write(ref _worldSettings, _reader.ReadString());
+                    return false;
+                case ServerMessage.ServerRules:
+                    Volatile.Write(ref _serverRules, HubProtocol.ReadServerRules(_reader));
+                    return false;
+                case ServerMessage.QueueStatus:
+                    Volatile.Write(ref _queue, HubProtocol.ReadQueueStatus(_reader));
                     return false;
                 default:
                     return false;
@@ -379,6 +539,7 @@ public sealed class ReplicaLink : IDisposable
     /// </summary>
     void Seat(Welcome welcome)
     {
+        Volatile.Write(ref _queue, null);
         Welcome = welcome;
         Assembler = new ReplicaAssembler(welcome.Seat, _records);
         State = LinkState.Seated;
@@ -395,7 +556,6 @@ public sealed class ReplicaLink : IDisposable
         bool restart = frame.Length > 2 && (frame.Span[2] & (byte)FrameFlags.Reset) != 0;
         if (_awaitingReset && !restart) return false;
 
-        long start = System.Diagnostics.Stopwatch.GetTimestamp();
         try
         {
             Assembler.Apply(frame.Span);
@@ -406,21 +566,32 @@ public sealed class ReplicaLink : IDisposable
             return false;
         }
 
-        ApplyMs += System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        ApplyMs += System.Diagnostics.Stopwatch.GetElapsedTime(FrameStartedAt).TotalMilliseconds;
         (_failedFrames, _awaitingReset) = (0, false);
         FramesApplied++;
-        TellApplied(Assembler);
+        TellApplied(Assembler, frame, restart);
         return true;
     }
 
     /// <summary>
-    /// Hands the applied frame to <see cref="FrameApplied"/> with its event segments.
+    /// Hands the applied frame to <see cref="FrameApplied"/> and <see cref="RawFrameApplied"/> with its event segments.
     /// </summary>
-    void TellApplied(ReplicaAssembler assembler)
+    void TellApplied(ReplicaAssembler assembler, ReadOnlyMemory<byte> rawFrame, bool restart)
     {
-        if (FrameApplied is not { } handler) return;
+        IReadOnlyList<ReadOnlyMemory<byte>>? events = null;
 
-        handler(assembler.Current!, assembler.Tick, assembler.Epoch, assembler.CopyEventSegments());
+        if (FrameApplied is { } handler)
+        {
+            events = assembler.CopyEventSegments();
+            handler(assembler.Current!, assembler.Tick, assembler.Epoch, events);
+        }
+
+        if (RawFrameApplied is { } rawHandler)
+        {
+            events ??= assembler.CopyEventSegments();
+            var captured = events;
+            rawHandler(rawFrame, assembler.Current!, assembler.Tick, assembler.Epoch, restart, () => assembler.EncodeKeyframe(captured));
+        }
     }
 
     /// <summary>
@@ -511,12 +682,71 @@ public sealed class ReplicaLink : IDisposable
     /// Sends a chat message on <paramref name="channel"/>: the server finds who says it and who hears it (<see cref="ChatReceived"/>, or
     /// <see cref="ChatRefused"/>).
     /// </summary>
-    public bool SendChat(ChatChannel channel, string text)
+    public bool SendChat(ChatChannel channel, string text) => SendChat(channel, text, 0, null);
+
+    /// <summary>
+    /// Sends a chat message on <paramref name="channel"/> carrying <paramref name="items"/>.
+    /// </summary>
+    public bool SendChat(ChatChannel channel, string text, IReadOnlyList<ChatItemLink>? items) => SendChat(channel, text, 0, items);
+
+    /// <summary>
+    /// Sends a chat message on <see cref="ChatChannel.Custom"/> channel <paramref name="channelId"/>.
+    /// </summary>
+    public bool SendCustomChat(ushort channelId, string text) => SendChat(ChatChannel.Custom, text, channelId, null);
+
+    /// <summary>
+    /// Sends a chat message on <see cref="ChatChannel.Custom"/> channel <paramref name="channelId"/> carrying <paramref name="items"/>.
+    /// </summary>
+    public bool SendCustomChat(ushort channelId, string text, IReadOnlyList<ChatItemLink>? items) =>
+        SendChat(ChatChannel.Custom, text, channelId, items);
+
+    /// <summary>
+    /// Sends a private whisper to the player named <paramref name="recipient"/>.
+    /// </summary>
+    public bool SendWhisper(string recipient, string text) => SendChat(ChatChannel.Whisper, text, 0, null, recipient);
+
+    /// <summary>
+    /// Sends a private whisper to the player named <paramref name="recipient"/> carrying <paramref name="items"/>.
+    /// </summary>
+    public bool SendWhisper(string recipient, string text, IReadOnlyList<ChatItemLink>? items) =>
+        SendChat(ChatChannel.Whisper, text, 0, items, recipient);
+
+    /// <summary>
+    /// Sends a chat message on <paramref name="channel"/> with an optional <paramref name="customChannelId"/>, <paramref name="items"/>, and
+    /// <paramref name="recipient"/>.
+    /// </summary>
+    bool SendChat(ChatChannel channel, string text, ushort customChannelId, IReadOnlyList<ChatItemLink>? items, string recipient = "")
     {
         lock (_sendGate)
         {
             _writer.Reset();
-            HubProtocol.WriteChat(_writer, channel, text);
+            HubProtocol.WriteChat(_writer, channel, text, customChannelId, items, recipient);
+            return _connection.TrySend(_writer.Written);
+        }
+    }
+
+    /// <summary>
+    /// Sends the player's chat translation choices (<see cref="ClientMessage.ChatTranslation"/>): the language they read and what they allow.
+    /// </summary>
+    public bool SendChatTranslation(string language, ChatTranslationChoice choice)
+    {
+        lock (_sendGate)
+        {
+            _writer.Reset();
+            HubProtocol.WriteChatTranslation(_writer, language, choice);
+            return _connection.TrySend(_writer.Written);
+        }
+    }
+
+    /// <summary>
+    /// Sends a custom chat channel action (<see cref="ClientMessage.ChatChannelAction"/>).
+    /// </summary>
+    public bool SendChatChannelAction(ChatChannelActionKind kind, string channel, string arg = "", byte flags = 0)
+    {
+        lock (_sendGate)
+        {
+            _writer.Reset();
+            HubProtocol.WriteChatChannelAction(_writer, kind, channel, arg, flags);
             return _connection.TrySend(_writer.Written);
         }
     }
@@ -553,6 +783,11 @@ public sealed class ReplicaLink : IDisposable
     /// <see cref="AdminAnswered"/>; the host's connection stays an admin's).
     /// </summary>
     public bool SendAdminLogout() => SendBare(ClientMessage.AdminLogout);
+
+    /// <summary>
+    /// Ask the server to change the chat name colour without dropping admin access.
+    /// </summary>
+    public bool ToggleAdminColour() => IsAdmin && SendBare(ClientMessage.ToggleAdminColour);
 
     /// <summary>
     /// The server answered an admin login or logout (pumping thread).
@@ -601,6 +836,32 @@ public sealed class ReplicaLink : IDisposable
     public bool RequestResync() => SendBare(ClientMessage.Resync);
 
     /// <summary>
+    /// Tells the server the player confirmed the warning <paramref name="id"/> (<see cref="WarningReceived"/>).
+    /// </summary>
+    public bool SendWarningSeen(long id)
+    {
+        lock (_sendGate)
+        {
+            _writer.Reset();
+            HubProtocol.WriteWarningSeen(_writer, id);
+            return _connection.TrySend(_writer.Written);
+        }
+    }
+
+    /// <summary>
+    /// Tells the server the player accepted the server's join rules matching <paramref name="hash"/> (<see cref="ServerRules"/>).
+    /// </summary>
+    public bool SendRulesAccepted(string hash)
+    {
+        lock (_sendGate)
+        {
+            _writer.Reset();
+            HubProtocol.WriteRulesAccepted(_writer, hash);
+            return _connection.TrySend(_writer.Written);
+        }
+    }
+
+    /// <summary>
     /// Sends a message of <paramref name="kind"/> with no fields.
     /// </summary>
     bool SendBare(ClientMessage kind)
@@ -633,13 +894,18 @@ public sealed class ReplicaLink : IDisposable
     string? _hostToken;
 
     /// <summary>
+    /// The server join password to prove once challenged; null without one, or once proven.
+    /// </summary>
+    string? _serverPassword;
+
+    /// <summary>
     /// The server's challenge of this connection; null until it came.
     /// </summary>
     byte[]? _nonce;
 
     /// <summary>
-    /// The server's challenge (pumping thread): answered with the host token's proof when the link has one (first: a host gets in where the
-    /// allowlist or a kick would refuse its identity), then the key's signature.
+    /// The server's challenge (pumping thread): answered with the host token's proof when the link has one (first: a host gets in where a server
+    /// password or a kick would refuse its identity), then the server join password's proof when given, then the key's signature.
     /// </summary>
     void Answer(byte[] nonce)
     {
@@ -648,6 +914,8 @@ public sealed class ReplicaLink : IDisposable
         Volatile.Write(ref _nonce, nonce);
         if (_hostToken is { } token) SendAnswer(ClientMessage.HostAuth, JoinProof.HostAnswer(token, nonce));
         _hostToken = null;
+        if (_serverPassword is { } password) SendAnswer(ClientMessage.PasswordAuth, JoinProof.PasswordAnswer(password, nonce));
+        _serverPassword = null;
         SendAnswer(ClientMessage.Proof, _key.Sign(nonce));
     }
 

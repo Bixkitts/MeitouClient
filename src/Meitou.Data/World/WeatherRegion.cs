@@ -54,6 +54,16 @@ public sealed class WeatherRegion
     public const double WindInterpolationShare = 0.05;
 
     /// <summary>
+    /// The clock steps back by less than this many game minutes only where it corrects itself (a server that stalled, docs/replication.md "Visual
+    /// clock"): the weather goes on through it; a longer step back is a jump.
+    /// </summary>
+    public const double ClockCorrectionMinutes = 10;
+
+    /// <summary>
+    /// The server's schedule of this region as last taken (<see cref="Follow"/>); null where the region runs its own.
+    /// </summary>
+    WeatherRegionSnapshot? _followed;
+    /// <summary>
     /// The region's random source: seeded from the world's seed and the region's index, reseeded on <see cref="Restore"/>.
     /// </summary>
     Random _random;
@@ -160,11 +170,17 @@ public sealed class WeatherRegion
 
     /// <summary>
     /// Advances the schedule to <paramref name="now"/>: a new season when the day count reaches the season's end, a new weather when the current one
-    /// has run out, a wind update when it is due.
+    /// has run out, a wind update when it is due. A region that follows a server's (<see cref="Follow"/>) waits for the server's choices.
     /// </summary>
     public void Update(WeatherTime now)
     {
         double t = now.Minutes;
+        if (_followed is not null)
+        {
+            SyncWind(t);
+            return;
+        }
+
         if (now.Day >= SeasonEndDay)
         {
             var fog = FogAt(t);   // before the season (and with it the entry index) changes
@@ -176,7 +192,7 @@ public sealed class WeatherRegion
             StartWeather(now, first: false, FogAt(t));
         else if (t >= NextWindUpdateMinute)
         {
-            RetargetWind(t, Weather, Strength);
+            TurnWind(t, Weather, Strength, Weather.WindUpdateLimit / 360f);
             NextWindUpdateMinute = t + Weather.WindUpdateMinutes;
         }
         SyncWind(t);
@@ -198,8 +214,8 @@ public sealed class WeatherRegion
         float k = _fogFadeMinutes <= 0 ? 1 : (float)Math.Clamp((minute - WeatherStartMinute) / _fogFadeMinutes, 0, 1);
         // A time before the weather began only comes from a clock moved back (the viewer's time slider, its camera keys' time of day): the fade is
         // over, as it would be after it; holding k at 0 there showed the previous weather's fog (a dust storm's, say) for as long as the clock stayed
-        // before the start.
-        if (k >= 1 || minute < WeatherStartMinute) return new RegionFog(targetEnabled, w.FogColour, targetDistance);
+        // before the start. A weather just taken from a server may begin a moment after the shown clock: its fade has yet to start.
+        if (k >= 1 || minute < WeatherStartMinute - ClockCorrectionMinutes) return new RegionFog(targetEnabled, w.FogColour, targetDistance);
         var from = _fogFrom;
         float enabled = from.Enabled + (targetEnabled - from.Enabled) * k;
         // Observed: a side that is off lends its colour and distance to the other, so only the on/off weight fades (an "off" record's distance is not
@@ -266,7 +282,7 @@ public sealed class WeatherRegion
         }
         else
         {
-            RetargetWind(t, chosen.Weather, s);
+            TurnWind(t, chosen.Weather, s, 1);
             _fogFrom = previousFog;
             _fogFadeMinutes = FogFadeShare * (end - t);
         }
@@ -346,17 +362,17 @@ public sealed class WeatherRegion
     #region Wind
 
     /// <summary>
-    /// A wind update (also what a new weather does): the target speed moves <c>limit / 360</c> of the way from the current speed to the weather's, the
-    /// target heading turns by a random angle in ±π · limit / 360 from the current heading, read back unsigned (0..π) as the game does; both are then
+    /// Sends the wind to a new speed and heading, <paramref name="share"/> of the way: all of it for a new weather (Verified (decompiled),
+    /// FUN_1409dcf60: the new weather's own speed and any heading), <c>wind update limit / 360</c> for the updates while a weather lasts
+    /// (FUN_1409dc0e0). The heading turns by a random angle in ±π · share from the current one, read back unsigned (0..π) as the game does; both are
     /// interpolated over <c>round(0.05 × wind update time)</c> minutes.
     /// </summary>
-    void RetargetWind(double t, WeatherDef w, float strength)
+    void TurnWind(double t, WeatherDef w, float strength, float share)
     {
         var (speed, direction) = _wind.At(t);
         float heading = MathF.Acos(Math.Clamp(direction.X, -1f, 1f));
-        float k = w.WindUpdateLimit / 360f;
-        float targetSpeed = speed + (w.WindSpeedAt(strength) - speed) * k;
-        float targetHeading = WrapPi(heading + (_random.NextSingle() * 2 - 1) * MathF.PI * k);
+        float targetSpeed = speed + (w.WindSpeedAt(strength) - speed) * share;
+        float targetHeading = WrapPi(heading + (_random.NextSingle() * 2 - 1) * MathF.PI * share);
         double duration = Math.Round(WindInterpolationShare * w.WindUpdateMinutes, MidpointRounding.AwayFromZero);
         _wind = new WindInterpolation(t, duration, speed, heading, targetSpeed, targetHeading);
     }
@@ -382,6 +398,30 @@ public sealed class WeatherRegion
     /// </summary>
     public void Restore(WeatherRegionSnapshot s, WeatherTime now)
     {
+        Take(s, now);
+        _random = new Random(unchecked(_seed + SeasonEndDay * 31 + (int)WeatherStartMinute));
+        Serial++;
+    }
+
+    /// <summary>
+    /// Takes the server's schedule of this region and leaves every later choice to the server: its random source is not sent, so a client's own rolls
+    /// would part from it at the first change. The sky, fog and ramps fade into a new weather as after any change.
+    /// </summary>
+    public void Follow(WeatherRegionSnapshot s, WeatherTime now)
+    {
+        if (s == _followed) return;
+
+        bool newWeather = s.WeatherId != Weather.StringId || s.WeatherStartMinute != WeatherStartMinute;
+        Take(s, now);
+        _followed = s;
+        if (newWeather) Serial++;
+    }
+
+    /// <summary>
+    /// Sets the season, weather, wind and fog fade to those of <paramref name="s"/>.
+    /// </summary>
+    void Take(WeatherRegionSnapshot s, WeatherTime now)
+    {
         int season = s.SeasonId.Length == 0 ? -1 : Def.Seasons.ToList().FindIndex(x => x.Season.StringId == s.SeasonId);
         SeasonIndex = season >= 0 ? season : Math.Clamp(s.SeasonIndex, 0, Def.Seasons.Count - 1);
         SeasonEndDay = s.SeasonEndDay;
@@ -395,8 +435,6 @@ public sealed class WeatherRegion
         NextWindUpdateMinute = s.NextWindUpdateMinute;
         _fogFrom = s.FogFrom;
         _fogFadeMinutes = s.FogFadeMinutes;
-        _random = new Random(unchecked(_seed + SeasonEndDay * 31 + (int)WeatherStartMinute));
-        Serial++;
         SyncWind(now.Minutes);
     }
 

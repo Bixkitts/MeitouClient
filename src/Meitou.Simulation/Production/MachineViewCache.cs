@@ -38,21 +38,29 @@ sealed class MachineViewCache
     int _shownRevision;
 
     /// <summary>
+    /// The view last made; null before the first.
+    /// </summary>
+    internal MachineSnapshot? Last => _view;
+
+    /// <summary>
     /// The view of <paramref name="m"/> now: the last one while nothing it shows changed, else a new one. Its storage's items are recorded and
     /// published only while <paramref name="shown"/>, with their stolen marks for the storage's owner (<paramref name="holders"/>; null: none); an
     /// unshown storage is reused whatever its items, by its size and emptiness alone.
     /// </summary>
-    internal MachineSnapshot ViewOf(Machine m, ItemFactory items, bool shown, StorageHolders? holders = null)
+    internal MachineSnapshot ViewOf(World world, Machine m, ItemFactory items, bool shown, StorageHolders? holders = null)
     {
         _nextValues.Clear();
         _nextRefs.Clear();
         Record(m, shown, holders);
+
+        float? healing = m.HealingBonus(world);
+        if (healing is { } bonus) Real(bonus);
         if (_view is not null && _shownRevision == ShownText.Revision && Unchanged()) return _view;
 
         (_values, _nextValues) = (_nextValues, _values);
         (_refs, _nextRefs) = (_nextRefs, _refs);
         _shownRevision = ShownText.Revision;
-        return _view = MachineSnapshot.Of(m, items, shown, holders);
+        return _view = MachineSnapshot.Of(m, items, shown, holders, healing, _view?.Farm);
     }
 
     /// <summary>
@@ -228,10 +236,12 @@ sealed class MachineViewCache
     void RecordCraft(CraftState craft)
     {
         Number(craft.QueueRevision);
+        Ref(craft.BillStock);
         Number(craft.Queue.Count);
         foreach (var job in craft.Queue)
         {
             Ref(job.Recipe);
+            Ref(job.Bill);
             Real(job.Progress);
         }
 
@@ -255,6 +265,7 @@ sealed class MachineViewCache
         Ref(item.CrafterPlayers);
         Ref(item.Tags);
         Ref(item.ColourId);
+        Number(item.DyeEnabled switch { true => 1, false => 2, null => 0 });
         Number(item.X);
         Number(item.Y);
         Number(item.Width);

@@ -29,109 +29,168 @@ static class FoliageShaders
     public const int InstanceLocation = 7;
 
     /// <summary>
-    /// The shared mesh vertex stage (<see cref="Shaders.MeshVertex"/>) with the model matrix taken from the instance attributes, the fade from row
-    /// 0's w, and an invariant position.
+    /// Builds an instanced non-skinned foliage vertex stage sharing a single <c>invariant gl_Position</c> expression across Colour, Equal, Prepass
+    /// and shadow Depth passes so <c>DepthFunction.Equal</c> stays bit-exact and future transform changes update every stage at once.
     /// </summary>
-    public static string MeshVertex()
+    static string BuildMeshVertex(bool worldAndFade, bool normalAndColour, bool tangentAndWet)
     {
-        string v = Shaders.MeshVertex;
-        v = Replace(v, @"uniform\s+mat4\s+uModel\s*;", """
+        var sb = new System.Text.StringBuilder(768);
+        sb.Append("""
+            #version 330 core
+            layout(location = 0) in vec3 aPosition;
+
+            """);
+        if (normalAndColour) sb.Append("layout(location = 1) in vec3 aNormal;\n");
+        sb.Append("layout(location = 2) in vec2 aUv;\n");
+        if (tangentAndWet) sb.Append("layout(location = 3) in vec4 aTangent;\n");
+        if (normalAndColour) sb.Append("layout(location = 4) in vec4 aColour;\n");
+        sb.Append("""
             layout(location = 7) in vec4 aInstance0;
             layout(location = 8) in vec4 aInstance1;
             layout(location = 9) in vec4 aInstance2;
             layout(location = 10) in vec4 aInstance3;
-            out float vFade;
-            out vec3 vWetPos;
+
+            uniform mat4 uViewProjection;
             uniform vec3 uEye;
-            #define uModel mat4(vec4(aInstance0.xyz, 0.0), vec4(aInstance1.xyz, 0.0), vec4(aInstance2.xyz, 0.0), vec4(aInstance3.xyz, 1.0))
-            """, required: true);
-        // invariant: the depth prepass (FoliagePrepass) and the colour pass compile this stage next to different fragment stages, and the colour pass
-        // tests depth EQUAL.
-        v = Replace(v, @"void\s+main\s*\(\s*\)\s*\{", """
+
+            """);
+        if (worldAndFade) sb.Append("out vec3 vWorld;\n");
+        if (normalAndColour) sb.Append("out vec3 vNormal;\n");
+        if (tangentAndWet) sb.Append("out vec4 vTangent;\n");
+        sb.Append("out vec2 vUv;\n");
+        if (normalAndColour) sb.Append("out vec4 vColour;\n");
+        if (worldAndFade) sb.Append("out float vFade;\n");
+        if (tangentAndWet) sb.Append("out vec3 vWetPos;\n");
+        sb.Append("""
+
             invariant gl_Position;
             void main()
             {
-                vFade = aInstance0.w;
-            """, required: true);
-        // Projected relative to the eye (docs/renderer-native.md "Render origin"): the instance's origin less the eye, exact, where the world
-        // position at tens of thousands of units steps by 0.004 and a swaying leaf near the camera shook with it.
-        v = Replace(v, @"gl_Position\s*=\s*uViewProjection\s*\*\s*p\s*;", """
-                vec4 local = skin * vec4(aPosition, 1.0);
+                mat4 uModel = mat4(vec4(aInstance0.xyz, 0.0), vec4(aInstance1.xyz, 0.0), vec4(aInstance2.xyz, 0.0), vec4(aInstance3.xyz, 1.0));
+                mat3 n = mat3(uModel);
+            """);
+        if (worldAndFade || tangentAndWet)
+            sb.Append("\n    vec3 rotated = n * aPosition;");
+        if (worldAndFade)
+            sb.Append("\n    vWorld = rotated + aInstance3.xyz;");
+        if (normalAndColour)
+            sb.Append("\n    vNormal = n * aNormal;");
+        if (tangentAndWet)
+            sb.Append("\n    vTangent = vec4(n * aTangent.xyz, aTangent.w);");
+        sb.Append("\n    vUv = aUv;");
+        if (normalAndColour)
+            sb.Append("\n    vColour = aColour;");
+        if (worldAndFade)
+            sb.Append("\n    vFade = aInstance0.w;");
+        if (tangentAndWet)
+            sb.Append("""
+
                 // The vertex less the instance's origin, in the world's axes, moved by a few units the origin picks: where the wet world's drops sit
                 // (AtmosphereShaders wetFoliage), the same place on the leaf wherever it sways.
-                vWetPos = mat3(uModel) * local.xyz + fract(aInstance3.xyz * 0.371) * 7.0;
-                gl_Position = uViewProjection * vec4(mat3(uModel) * local.xyz + (aInstance3.xyz - uEye), 1.0);
-            """, required: true);
-        return v;
+                vWetPos = rotated + fract(aInstance3.xyz * 0.371) * 7.0;
+            """);
+        sb.Append("""
+
+                // Projected relative to the eye (docs/renderer-native.md "Render origin"): the instance's origin less the eye, exact, where the world
+                // position at tens of thousands of units steps by 0.004 and a swaying leaf near the camera shook with it.
+                gl_Position = uViewProjection * vec4(mat3(uModel) * aPosition + (aInstance3.xyz - uEye), 1.0);
+            }
+            """);
+        return sb.ToString();
     }
+
+    /// <summary>
+    /// Dedicated non-skinned instanced foliage vertex stage: reads mesh attributes at locations 0 to 4 and the per-instance model matrix rows at
+    /// locations 7 to 10 (row 0 w carries the distance fade), with <c>invariant gl_Position</c> shared across Prepass, Equal and Colour.
+    /// </summary>
+    public static string MeshVertex() => BuildMeshVertex(worldAndFade: true, normalAndColour: true, tangentAndWet: true);
+
+    /// <summary>
+    /// Lean instanced foliage depth vertex stage for shadow cascades (<see cref="ShadowShaders.MeshDepthFragment"/> reads only <c>vUv</c>):
+    /// reads only <c>aPosition</c> (location 0), <c>aUv</c> (location 2) and the per-instance rows (locations 7 to 10).
+    /// </summary>
+    public static string MeshDepthVertex() => BuildMeshVertex(worldAndFade: false, normalAndColour: false, tangentAndWet: false);
+
+    /// <summary>
+    /// Lean instanced foliage prepass vertex stage: drops <c>aTangent</c> and <c>vWetPos</c>, and with <paramref name="lean"/> (non-triplanar,
+    /// non-dual cut-out cards) also drops <c>aNormal</c> and <c>aColour</c> so only <c>aPosition</c>, <c>aUv</c> and the instance rows are fetched.
+    /// </summary>
+    public static string MeshPrepassVertex(bool lean = false) => BuildMeshVertex(worldAndFade: true, normalAndColour: !lean, tangentAndWet: false);
+
+    /// <summary>
+    /// Lean depth prepass fragment stage for non-triplanar, non-dual cut-out leaves: omits <c>vNormal</c>, <c>vColour</c>, triplanar projection
+    /// and dual-map blending so <see cref="MeshPrepassVertex"/> (<c>lean: true</c>) only fetches position and UV.
+    /// </summary>
+    public static string MeshPrepassLeafFragment() => MeshPrepassFragment(lean: true);
 
     /// <summary>
     /// The depth prepass's fragment stage (<see cref="FoliagePrepass"/>): only what decides whether a fragment is seen, no lighting. The fade dither
     /// and the cut-out's hard alpha test are those of <see cref="MeshFragment"/>, on the same interpolants and samples (the colour pass has neither
-    /// and tests depth EQUAL, so this is the one visibility test). <paramref name="solid"/>: nothing at all (an empty program keeps the early depth
-    /// test) for the instances that are fully visible in a part without a cut-out. Only normal-map alpha (<c>uAlphaSource</c> 2) is handled, which is
+    /// and tests depth EQUAL, so this is the one visibility test). With <paramref name="lean"/> (non-triplanar, non-dual cut-out leaves), omits
+    /// <c>vNormal</c>, <c>vColour</c>, triplanar projection and dual-map blending. Only normal-map alpha (<c>uAlphaSource</c> 2) is handled, which is
     /// all the foliage meshes use.
     /// </summary>
-    public static string MeshPrepassFragment(bool solid = false)
-    {
-        if (solid) return "#version 330 core\nvoid main() { }\n";
-        return """
-            #version 330 core
-            in vec3 vWorld;
-            in vec3 vNormal;
-            in vec2 vUv;
-            in vec4 vColour;
-            in float vFade;
-            uniform sampler2D uNormal;
-            uniform sampler2D uNormal2;
-            uniform bool uHasNormal;
-            uniform bool uHasDual;
-            uniform bool uTriplanar;
-            uniform float uTriplanarScale;
-            uniform vec2 uTile;
-            uniform int uAlphaSource;
-            uniform float uAlphaThreshold;
-            uniform vec3 uEye;
-            uniform vec4 uFoliageNear;
-            float foliageDither() { return fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))); }
-            vec4 sampleMap(sampler2D map, vec2 uv, vec3 n)
+    public static string MeshPrepassFragment(bool lean = false) => $$"""
+        #version 330 core
+        in vec3 vWorld;
+        {{(lean ? "" : "in vec3 vNormal;\nin vec4 vColour;\n")}}in vec2 vUv;
+        in float vFade;
+        uniform sampler2D uNormal;
+        {{(lean ? "" : "uniform sampler2D uNormal2;\nuniform bool uHasDual;\nuniform bool uTriplanar;\nuniform float uTriplanarScale;\n")}}uniform bool uHasNormal;
+        uniform vec2 uTile;
+        uniform int uAlphaSource;
+        uniform float uAlphaThreshold;
+        uniform vec3 uEye;
+        uniform vec4 uFoliageNear;
+        float foliageDither() { return fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))); }
+        {{(lean ? "" : """
+        vec4 sampleMap(sampler2D map, vec2 uv, vec3 n)
+        {
+            if (!uTriplanar) return texture(map, uv);
+            vec3 w = abs(normalize(n));
+            w /= (w.x + w.y + w.z);
+            vec3 p = vWorld * uTriplanarScale;
+            return texture(map, p.zy * uTile) * w.x + texture(map, p.xz * uTile) * w.y + texture(map, p.xy * uTile) * w.z;
+        }
+        """ + "\n")}}void main()
+        {
+            if (vFade < 1.0 && foliageDither() >= vFade) discard;
+        {{NearFadeTest}}    if (uAlphaThreshold > 0.0 && uAlphaSource == 2 && uHasNormal)
             {
-                if (!uTriplanar) return texture(map, uv);
-                vec3 w = abs(normalize(n));
-                w /= (w.x + w.y + w.z);
-                vec3 p = vWorld * uTriplanarScale;
-                return texture(map, p.zy * uTile) * w.x + texture(map, p.xz * uTile) * w.y + texture(map, p.xy * uTile) * w.z;
-            }
-            void main()
-            {
-                if (vFade < 1.0 && foliageDither() >= vFade) discard;
-            """ + NearFadeTest + """
-                if (uAlphaThreshold > 0.0 && uAlphaSource == 2 && uHasNormal)
-                {
-                    vec3 n = normalize(vNormal);
-                    vec2 uv = vUv * uTile;
-                    float blend = uHasDual ? 1.0 - vColour.a : 0.0;
-                    vec4 nm = sampleMap(uNormal, uv, n);
-                    if (uHasDual) nm = mix(nm, sampleMap(uNormal2, uv, n), blend);
-                    if (nm.a < uAlphaThreshold) discard;
-                }
-            }
-            """;
-    }
+        {{(lean ? """
+                if (texture(uNormal, vUv * uTile).a < uAlphaThreshold) discard;
+        """ : """
+                vec3 n = normalize(vNormal);
+                vec2 uv = vUv * uTile;
+                float blend = uHasDual ? 1.0 - vColour.a : 0.0;
+                vec4 nm = sampleMap(uNormal, uv, n);
+                if (uHasDual) nm = mix(nm, sampleMap(uNormal2, uv, n), blend);
+                if (nm.a < uAlphaThreshold) discard;
+        """)}}    }
+        }
+        """;
 
     /// <summary>
-    /// The shared mesh fragment stage (<see cref="Shaders.MeshFragment"/>) for foliage: the probes read without the visibility test, the fade dither,
-    /// and the cut-out as a hard test or, with alpha to coverage, a one-pixel ramp around the threshold.
+    /// The shared mesh fragment stage (<see cref="Shaders.MeshFragment"/>) for foliage: the fade dither, the cut-out as a hard test or, with alpha
+    /// to coverage, a one-pixel ramp around the threshold, and resolved GI for solid opaque non-leaf foliage (<paramref name="leafCard"/> false)
+    /// so trunks, bones and rocks match the terrain's local GI occlusion and solid shadow-receiver rules even when ground blending is omitted.
     /// </summary>
     /// <param name="solid">For fully visible instances of a material without a cut-out: no <c>discard</c> in the program (the depth test runs before
     /// it).</param>
-    public static string MeshFragment(bool solid = false)
+    /// <param name="groundBlend">True to include terrain-object ground blending; false to compile without ground-band samplers.</param>
+    /// <param name="leafCard">True for leaf cards and water reflections (in-shader probe reads without visibility testing and <c>atmoReceiver = 2</c>);
+    /// false for solid opaque non-leaf foliage (resolved GI, solid receiver). Defaults to <c>!groundBlend</c> for backwards compatibility.</param>
+    public static string MeshFragment(bool solid = false, bool groundBlend = true, bool? leafCard = null)
     {
+        bool card = leafCard ?? !groundBlend;
         string f = Shaders.MeshFragment;
-        f = Replace(f, @"#version\s+330\s+core", """
+        string giDefines = !card
+            ? "#define OBJ_WORLD_ONLY"
+            : "// Foliage cards read the probes without the visibility test (docs/render-gi.md \"Cheaper reads\"): half the fetches, over its overdraw.\n"
+              + "#define GI_NO_VISIBILITY\n#define OBJ_WORLD_ONLY";
+        f = Replace(f, @"#version\s+330\s+core", $$"""
             #version 330 core
-            // Foliage reads the probes without the visibility test (docs/render-gi.md "Cheaper reads"): half the fetches, over its overdraw.
-            #define GI_NO_VISIBILITY
+            {{giDefines}}
             in float vFade;
             in vec3 vWetPos;
             uniform bool uCoverage;      // alpha to coverage (multisampled target): the cut-out edge becomes the coverage
@@ -156,8 +215,10 @@ static class FoliageShaders
         // The wet world (Meitou): the drops' glints on the leaves, over the game's wetness as it is.
         f = Replace(f, @"glossLit\s*=\s*wetSurface\.a\s*;", """
             glossLit = wetSurface.a;
+            #ifndef NO_WET_WORLD
             if (uWetWorld > 0.5 && uFogDistance > 0.0)
                 wetFoliage(vWetPos, max(length(dFdx(vWetPos)), length(dFdy(vWetPos))), n, uWeatherWet.x, uWeatherWet.y, normalize(uLightDir), n, albedo, glossLit);
+            #endif
             """, required: true);
         // The cut-out: a hard test, or with alpha to coverage a one-pixel ramp around the threshold. (The solid variant has none: its materials have
         // no cut-out.)
@@ -175,8 +236,11 @@ static class FoliageShaders
             }
             """, required: true);
         f = Replace(f, @"fragColour\s*=\s*vec4\s*\(\s*colour\s*,\s*1\.0\s*\)\s*;", "fragColour = vec4(colour, foliageCoverage);", required: false);
-        f = Replace(f, @"if\s*\(\s*uFogDistance\s*>\s*0\.0\s*&&\s*uAtmoParams\.x\s*>\s*0\.5\s*\)\s*colour\s*=\s*kenshiLight",
-            "atmoReceiver = 2;\n            if (uFogDistance > 0.0 && uAtmoParams.x > 0.5) colour = kenshiLight", required: true);
+        if (card)
+        {
+            f = Replace(f, @"if\s*\(\s*uFogDistance\s*>\s*0\.0\s*&&\s*uAtmoParams\.x\s*>\s*0\.5\s*\)\s*colour\s*=\s*kenshiLight",
+                "atmoReceiver = 2;\n            if (uFogDistance > 0.0 && uAtmoParams.x > 0.5) colour = kenshiLight", required: true);
+        }
         return f;
     }
 
@@ -206,8 +270,45 @@ static class FoliageShaders
     static string F(float v) => v.ToString("0.0######", System.Globalization.CultureInfo.InvariantCulture);
 
     /// <summary>
+    /// Shared interactive grass bend lookup and top-vertex arc offset (<see cref="FoliageGrassBend"/>), used by both <see cref="GrassVertex"/> and
+    /// <see cref="GrassMotionVertex"/> so colour, depth-first and temporal motion passes compute identical blade motion.
+    /// </summary>
+    const string GrassBendFunctions = """
+
+        uniform vec4 uGrassBendWindow;           // xy = world centre, zw = toroidal centre UV
+        uniform vec4 uGrassBendParams;           // x = half reach (0 = off/idle), y = 1 / span, z = 1 / fadeBand
+        uniform sampler2D uGrassBendMap;         // rg = current bend, ba = previous frame bend
+        vec4 sampleGrassBend(vec2 rootXz)
+        {
+            if (uGrassBendParams.x <= 0.0) return vec4(0.0);
+            vec2 rel = rootXz - uGrassBendWindow.xy;
+            float edge = max(abs(rel.x), abs(rel.y));
+            if (edge >= uGrassBendParams.x) return vec4(0.0);
+            float fade = clamp((uGrassBendParams.x - edge) * uGrassBendParams.z, 0.0, 1.0);
+            vec2 uv = rel * uGrassBendParams.y + uGrassBendWindow.zw;
+            return textureLod(uGrassBendMap, uv, 0.0) * fade;
+        }
+        vec3 grassTopOffset(vec2 rootXz, float height, float phase, vec2 bend)
+        {
+            float bendLen2 = dot(bend, bend);
+            float bendAmt = bendLen2 > 1e-6 ? min(sqrt(bendLen2), 1.0) : 0.0;
+            vec3 delta = vec3(uSway * sin(phase + rootXz.x * uFrequency) * (1.0 - 0.7 * bendAmt), 0.0, 0.0);
+            if (bendLen2 > 1e-6)
+            {
+                vec2 dir = bend / sqrt(bendLen2);
+                float capped = min(height, 18.0);
+                delta.xz += dir * (capped * 0.85 * bendAmt);
+                delta.y -= capped * (0.55 * bendAmt * bendAmt);
+            }
+            return delta;
+        }
+
+        """;
+
+    /// <summary>
     /// The blades' vertex stage: quads built from <c>gl_VertexID</c> around each blade instance (two at right angles with <c>uCross</c>), the top
-    /// edge swaying along X, the blade sinking into the ground over the last fifth of the range, and the aerial perspective per vertex.
+    /// edge swaying along X and parting away from nearby bodies (<see cref="FoliageGrassBend"/>), the blade sinking into the ground over the last
+    /// fifth of the range, and the aerial perspective per vertex.
     /// </summary>
     /// <remarks>The aerial perspective is linear in the colour (<c>atmoApply</c> mixes), so it is evaluated per vertex as a multiply and an add:
     /// grass covers much of the screen.</remarks>
@@ -225,6 +326,7 @@ static class FoliageShaders
         uniform float uRange;                    // the grass layer's range
         uniform float uDense;                    // how far every blade draws (FoliageGrassShaders, the cull, thins the pages past it)
         uniform float uFogDistance;
+        """ + GrassBendFunctions + """
         out vec3 vHazeMul;
         out vec3 vHazeAdd;
         out vec3 vWorld;
@@ -252,7 +354,7 @@ static class FoliageShaders
             // The blade's own offsets, then its root less the eye (exact): projected relative to the eye (docs/renderer-native.md "Render origin").
             vec3 o = side * (u - 0.5) * width + vec3(0.0, (1.0 - v) * height, 0.0);
             vWetPos = o + fract(root * 0.371) * 7.0;   // the blade's own place before it sways: where its drops sit (wetFoliage)
-            if (v == 0.0) o.x += uSway * sin(uTime + root.x * uFrequency);
+            if (v == 0.0) o += grassTopOffset(root.xz, height, uTime, sampleGrassBend(root.xz).xy);
             float dist = distance(uEye.xz, root.xz);
             o.y -= height * clamp(5.0 * dist / uRange - 4.0, 0.0, 1.0);   // grows out of the ground over the last fifth of the range
             vec3 p = root + o;
@@ -320,12 +422,14 @@ static class FoliageShaders
                 grassGloss = wetSurface.a * 0.6;
             }
             // The wet world (Meitou, the "Rain drops and puddles" row): the drops' glints on the blades, over the game's wetness as it is.
+            #ifndef NO_WET_WORLD
             if (uWetWorld > 0.5 && uFogDistance > 0.0)
             {
                 vec3 face = normalize(cross(dFdx(vWorld), dFdy(vWorld)));
                 if (dot(face, uEye - vWorld) < 0.0) face = -face;
                 wetFoliage(vWetPos, max(length(dFdx(vWetPos)), length(dFdy(vWetPos))), face, uWeatherWet.x, uWeatherWet.y, normalize(uLightDir), grassNormal, albedo, grassGloss);
             }
+            #endif
             // Lit as the shared mesh shader lights a surface facing straight up (foliage.hlsl writes the normal (0, 1, 0)).
             vec3 l = normalize(uLightDir);
             float diff = max(l.y, 0.0);
@@ -369,6 +473,7 @@ static class FoliageShaders
         uniform float uPageSize;
         uniform float uTime, uPreviousTime, uFrequency, uSway, uRange, uDense;
         uniform vec3 uEye;
+        """ + GrassBendFunctions + """
         out vec2 vUv;
         out vec4 vNow;
         out vec4 vPrevious;
@@ -391,8 +496,9 @@ static class FoliageShaders
             vec3 q = p;
             if (v == 0.0)
             {
-                p.x += uSway * sin(uTime + root.x * uFrequency);
-                q.x += uSway * sin(uPreviousTime + root.x * uFrequency);
+                vec4 bendBoth = sampleGrassBend(root.xz);
+                p += grassTopOffset(root.xz, height, uTime, bendBoth.xy);
+                q += grassTopOffset(root.xz, height, uPreviousTime, bendBoth.zw);
             }
             float sink = height * clamp(5.0 * distance(uEye.xz, root.xz) / uRange - 4.0, 0.0, 1.0);
             p.y -= sink;
@@ -418,20 +524,28 @@ static class FoliageShaders
         uniform vec2 uNearPlanes;
         uniform vec2 uJitterNdc;
         out vec4 fragColour;
-        """ + DepthConvention.Glsl + """
+        """ + DepthConvention.Glsl + MotionCamera.Glsl + MotionCamera.ShownGlsl + """
         void main()
         {
             if (texture(uSprite, vUv).a < 0.6) discard;
             float stored = texelFetch(uNearDepth, ivec2(gl_FragCoord.xy), 0).r;
-            if (depthIsSky(stored)) discard;
-            float zs = depthViewZ(stored, uNearPlanes), zf = depthViewZ(gl_FragCoord.z, uNearPlanes);
-            if (abs(zs - zf) > 0.002 * zs + 0.05) discard;
-            vec2 now = vNow.xy / vNow.w - uJitterNdc, previous = vPrevious.xy / vPrevious.w;
-            fragColour = vec4((now - previous) * 0.5, 0.0, 0.0);
+            if (!motionShown(stored, depthViewZ(gl_FragCoord.z, uNearPlanes), uNearPlanes)) discard;
+            vec2 now = vNow.xy / vNow.w - uJitterNdc;
+            fragColour = vec4(motionUv(now, vPrevious, vec2(0.0)), 0.0, 0.0);
         }
         """;
 
     // ---- the native model (docs/renderer-native.md 3.3, step O): the texts above through NativeShaders.Port, bodies unchanged ----
+
+    /// <summary>
+    /// Foliage-specific uniform overrides over <see cref="NativeShaders.MeshMap"/>: foliage meshes are never skinned and never use character head
+    /// maps, so constant-folding both lets the compiler strip dead branches and fetches.
+    /// </summary>
+    static readonly Dictionary<string, string> FoliageOwn = new()
+    {
+        ["uSkinned"] = "false",
+        ["uHasHead"] = "false",
+    };
 
     /// <summary>
     /// <see cref="MeshVertex"/> in the native model (the shared mesh uniforms on <see cref="MeshPush"/> and <see cref="ViewConstants"/>).
@@ -439,29 +553,55 @@ static class FoliageShaders
     public static string MeshVertexNative() => NativeShaders.Port(MeshVertex());
 
     /// <summary>
+    /// <see cref="MeshDepthVertex"/> in the native model, for <see cref="MeshDepthNative"/>.
+    /// </summary>
+    public static string MeshDepthVertexNative() => NativeShaders.Port(MeshDepthVertex());
+
+    /// <summary>
     /// <see cref="MeshFragment"/> in the native model; the full one (not <paramref name="solid"/>) also has the interior cut
     /// (<see cref="InteriorMaskRenderer.WithCut"/>, on while the view has it). <paramref name="feedback"/>: enables GPU texture mip feedback
     /// writes to set 2 binding 0. <paramref name="groundBlend"/>: includes terrain-object blend code; false compiles a lean variant without
-    /// ground material sampling for leaf/cut-out materials and water reflections.
+    /// ground material sampling for leaf/cut-out materials and water reflections. <paramref name="lean"/>: lit without the sun shadows and probe
+    /// GI (<see cref="LeanLighting"/>).
     /// </summary>
-    public static string MeshFragmentNative(bool solid = false, bool feedback = false, bool groundBlend = true)
+    public static string MeshFragmentNative(bool solid = false, bool feedback = false, bool groundBlend = true, bool lean = false,
+        bool? leafCard = null) =>
+        MeshFragmentNative(solid, feedback, groundBlend, lean ? LightingMode.Lean : LightingMode.Full, leafCard);
+
+    /// <summary>
+    /// <see cref="MeshFragmentNative(bool, bool, bool, bool, bool?)"/> with an explicit <see cref="LightingMode"/>.
+    /// </summary>
+    internal static string MeshFragmentNative(bool solid, bool feedback, bool groundBlend, LightingMode lighting, bool? leafCard = null)
     {
-        string f = solid ? MeshFragment(true) : InteriorMaskRenderer.WithCut(MeshFragment());
+        bool card = leafCard ?? !groundBlend;
+        string f = solid ? MeshFragment(true, groundBlend, card) : InteriorMaskRenderer.WithCut(MeshFragment(false, groundBlend, card));
+        f = LeanLighting.Define(f, lighting);
         if (!groundBlend) f = f.Insert(f.IndexOf('\n') + 1, "#define NO_GROUND_BLEND\n");
-        string native = Gi.GiResolveShaders.WithAlbedo(NativeShaders.Port(f), inShader: true);
+        string native = Gi.GiResolveShaders.WithAlbedo(NativeShaders.Port(f, NativeShaders.Map(FoliageOwn)), inShader: card);
         return feedback ? TextureFeedback.EnableShader(native, earlyDepth: solid) : native;
     }
 
     /// <summary>
-    /// <see cref="ShadowShaders.MeshDepthFragment"/> in the native model, for <see cref="MeshVertexNative"/>.
+    /// <see cref="ShadowShaders.MeshDepthFragment"/> in the native model, for <see cref="MeshDepthVertexNative"/>.
     /// </summary>
     public static string MeshDepthNative() => NativeShaders.MeshDepthFragment();
 
     /// <summary>
-    /// <see cref="MeshPrepassFragment"/> in the native model, for <see cref="MeshVertexNative"/>; the full one also has the interior cut.
+    /// <see cref="MeshPrepassVertex"/> in the native model, for <see cref="MeshPrepassNative"/> and <see cref="MeshPrepassLeafNative"/>.
     /// </summary>
-    public static string MeshPrepassNative(bool solid = false) =>
-        NativeShaders.Port(solid ? MeshPrepassFragment(true) : InteriorMaskRenderer.WithCut(MeshPrepassFragment()));
+    public static string MeshPrepassVertexNative(bool lean = false) => NativeShaders.Port(MeshPrepassVertex(lean));
+
+    /// <summary>
+    /// <see cref="MeshPrepassLeafFragment"/> in the native model (with interior cut), for <see cref="MeshPrepassVertexNative"/> (<c>lean: true</c>).
+    /// </summary>
+    public static string MeshPrepassLeafNative() =>
+        NativeShaders.Port(InteriorMaskRenderer.WithCut(MeshPrepassLeafFragment()));
+
+    /// <summary>
+    /// <see cref="MeshPrepassFragment"/> in the native model, for <see cref="MeshPrepassVertexNative"/>; includes the interior cut.
+    /// </summary>
+    public static string MeshPrepassNative() =>
+        NativeShaders.Port(InteriorMaskRenderer.WithCut(MeshPrepassFragment()));
 
     /// <summary>
     /// The blade programs' push constants (<see cref="GrassPush"/> is the C# side; std430).
@@ -514,9 +654,14 @@ static class FoliageShaders
     /// <summary>
     /// The blades' colour program, with the interior cut (<see cref="InteriorMaskRenderer.WithCut"/>; the cut-out already has a <c>discard</c>).
     /// </summary>
-    public static string GrassFragmentNative() =>
-        Gi.GiResolveShaders.WithAlbedo(NativeShaders.Port(InteriorMaskRenderer.WithCut(GrassFragment), NativeShaders.Map(GrassMap), GrassPushMembers),
-            inShader: true);
+    public static string GrassFragmentNative() => GrassFragmentNative(LightingMode.Full);
+
+    /// <summary>
+    /// <see cref="GrassFragmentNative()"/> built for <paramref name="lighting"/>.
+    /// </summary>
+    internal static string GrassFragmentNative(LightingMode lighting) =>
+        Gi.GiResolveShaders.WithAlbedo(NativeShaders.Port(LeanLighting.Define(InteriorMaskRenderer.WithCut(GrassFragment), lighting),
+            NativeShaders.Map(GrassMap), GrassPushMembers), inShader: true);
     /// <summary>
     /// <see cref="GrassMotionVertex"/> in the native model.
     /// </summary>
@@ -634,6 +779,18 @@ static class FoliageShaders
         layout(std430, set = 0, binding = 3) writeonly buffer Fades { float fades[]; };
         layout(std430, set = 0, binding = 4) writeonly buffer Counts { uint counts[]; };
         layout(std430, set = 0, binding = 9) readonly buffer Hiz { vec2 hiz[]; };
+        // Deterministic per-instance transition offset in [-0.12, +0.12] hashed from ground XZ (matches FoliageCull.TransitionJitter).
+        float TransitionJitter(vec2 ground)
+        {
+            uint h = floatBitsToUint(ground.x) * 0x9E3779B1u ^ floatBitsToUint(ground.y) * 0x85EBCA77u;
+            h ^= h >> 16u;
+            h *= 0x7FEB352Du;
+            h ^= h >> 15u;
+
+            // The caller's precise does not reach into this function. Keep the multiply and subtract separate as in FoliageCull.TransitionJitter.
+            precise float offset = (float(h & 0xFFFFu) * (1.0 / 32767.5) - 1.0) * 0.12;
+            return offset;
+        }
         // Whether the sphere's X/Z square overlaps one of the interior masks' boxes (mode.w of them).
         bool InInterior(vec4 sphere)
         {
@@ -748,7 +905,9 @@ static class FoliageShaders
                     if (visible) packed = w >= pc.fullThreshold ? 2.0 : w;
                     if (visible && (k.flags & 12u) != 0u)
                     {
-                        precise float m = clamp((k.transition - d) * k.inverseTransitionBand, 0.0, 1.0);
+                        precise float jt = k.transition * (1.0 + TransitionJitter(ground.xy));
+                        precise float m = clamp((jt - d) * k.inverseTransitionBand, 0.0, 1.0);
+                        m = m * m * (3.0 - 2.0 * m);
                         if ((k.flags & 8u) != 0u) packed = m < 1.0 ? (m > 0.0 ? -m : packed) : -2.0;
                         else if ((k.flags & 1u) != 0u) packed = m > 0.0 ? (m < 1.0 ? m : 2.0) : -2.0;   // a rock: no range dither, the fade is the transition band's alone
                         else packed = m > 0.0 ? (m < 1.0 ? m : packed) : -2.0;

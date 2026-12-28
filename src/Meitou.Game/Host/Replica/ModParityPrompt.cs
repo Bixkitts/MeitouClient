@@ -53,22 +53,35 @@ static class ModParityPrompt
     }
 
     /// <summary>
+    /// Whether a refusal still waits to be shown or a sync runs.
+    /// </summary>
+    internal static bool Busy => s_pending is not null || s_sync is not null;
+
+    /// <summary>
     /// Whether this run already uses the session's list (so switching to it again changes nothing).
     /// </summary>
-    static bool OnSessionList() => ModList.ModsCfgOverride is { } file && ModSession.IsSessionList(file);
+    internal static bool OnSessionList() => ModList.ModsCfgOverride is { } file && ModSession.IsSessionList(file);
 
     /// <summary>
     /// The prompt: with a button when doing the plan makes the mods equal, else only the list of what differs.
     /// </summary>
     static void Show(PlayerInterface player, ModParityRefusal refusal)
     {
+        bool core = refusal.Differences.Any(d => d.IsCore);
+        string title = ModParityText.Title;
+
+        if (core) title = Loc.Tr("Kenshi game files differ").ToUpperInvariant();
+        else if (refusal.Differences.All(d => d.Kind == ModDifferenceKind.Config))
+            title = Loc.Tr("Settings").ToUpperInvariant();
+
         string body = ModParityText.Body(refusal);
+
         bool fetches = refusal.Plan.Downloads.Count > 0;
         string button = fetches ? ModParityText.SyncButton : ModParityText.SwitchButton;
-        if (!refusal.Plan.CanJoinByPlan || (!fetches && OnSessionList()))
-            player.MessageBox(ModParityText.Title, body, large: true);
+        if (core || !refusal.Plan.CanJoinByPlan || (!fetches && OnSessionList()))
+            player.MessageBox(title, body, large: true);
         else
-            player.Confirm(ModParityText.Title, body, () => Apply(player, refusal), button, large: true);
+            player.Confirm(title, body, () => Apply(player, refusal), button, large: true);
     }
 
     /// <summary>
@@ -117,6 +130,7 @@ static class ModParityPrompt
         string modsCfg = ModSession.WriteModsCfg(refusal.Server);
         if (s_fromTitle) Environment.SetEnvironmentVariable(GameRelaunch.ReturnToTitleVariable, "1");   // the relaunch passes .NET's environment
 
+        Relaunch.LeaveJoinPassword(refusal.Password);
         Relaunch.Request(Relaunch.ArgumentsForJoin(modsCfg, refusal.Join, refusal.PlayerId));
         Console.WriteLine($"mods      session mods.cfg {modsCfg}: {refusal.Server.ModFiles.Count()} mods in the server's order");
         player.RaiseScreenAction(new("menu", "ExitGameButton", "exit"));

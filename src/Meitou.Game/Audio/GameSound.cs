@@ -21,6 +21,11 @@ sealed class GameSound(GameHost host)
     internal AudioSystem? Audio;
 
     /// <summary>
+    /// Seasonal effects follow the mounted pilot.
+    /// </summary>
+    readonly SleighSounds _sleigh = new();
+
+    /// <summary>
     /// The characters' sounds.
     /// </summary>
     internal readonly CharacterAudio Characters = new(host);
@@ -78,7 +83,7 @@ sealed class GameSound(GameHost host)
         {
             try
             {
-                var made = AudioSystem.TryCreate(host.Install, settings, host.Config.AudioDevice, out var error);
+                var made = AudioSystem.TryCreate(host.Install, settings, host.Config.AudioDevice, host.Config.VoiceOutputDevice, out var error);
                 if (made is not null) made.Player.Gain = MathF.Pow(10, host.WorldOptions.AudioGainDb / 20);
                 return (made, error);
             }
@@ -124,9 +129,15 @@ sealed class GameSound(GameHost host)
     internal void UpdateAudio(double realSeconds)
     {
         // The Audio settings' Sound voices slider (config.Audio.Voices) is applied by AudioSystem.Apply.
-        if (Audio is null || host.Player is null || host.Player.TitleOpen
+        if (host.Player is null || host.Player.TitleOpen
             || host.Player.CharacterEditor.EditorOpen && host.CharacterEditor.CreationWarmOwed)
             return;
+
+        if (Audio is null)
+        {
+            host.Player.Voice.SyncWithoutAudio(host.Config);
+            return;
+        }
 
         var target = host.Camera.Target;
         var eye = host.Camera.Eye;
@@ -135,10 +146,11 @@ sealed class GameSound(GameHost host)
 
         // The Audio settings' Hear from switch: the listener and every distance limit move to the first selected character's ears; the camera
         // keeps the orientation.
-        var ears = host.Config.HearFromSelected && host.Player.SelectedPosition is { } lead ? lead + Vector3.UnitY * EarHeight : eye;
+        Vector3? selectedFeet = host.Config.HearFromSelected ? host.Player.SelectedPosition : null;
+        var ears = selectedFeet is { } lead ? lead + Vector3.UnitY * EarHeight : eye;
         var up = Vector3.Cross(right, front);
         Audio.SetListener(ears, front, up);
-        host.Player.Voice.Update(Audio, ears, front, up, target, eye, host.Config, host.Input.PushToTalkHeld());
+        host.Player.Voice.Update(Audio, ears, front, up, target, eye, host.Config, host.Input.PushToTalkHeld(), selectedFeet, host.ActiveObjects);
         Audio.SetPaused(host.Session.Simulation.IsPaused);
         var weather = host.ActiveWeather;
         var clock = host.Session.Clock;
@@ -148,6 +160,7 @@ sealed class GameSound(GameHost host)
             eye.Y - host.ActiveGround(eye.X, eye.Z), realSeconds);
         World.Update(Audio, ears == eye ? target : ears, ears);
         Characters.Update(Audio, ears);
+        _sleigh.Update(host, Audio.Player, ears, realSeconds);
         Turrets.Update(Audio, ears, realSeconds);
         host.Modding.Mods?.Streams.Update(Audio, ears, realSeconds);
     }
@@ -179,6 +192,11 @@ sealed class GameSound(GameHost host)
     /// The Input device row changed in the settings menu: proximity voice capture reopens there.
     /// </summary>
     internal void AudioInputDeviceChanged() => host.Player?.Voice.UseInputDevice(host.Config.VoiceInputDevice);
+
+    /// <summary>
+    /// The Voice output device row changed in the settings menu: proximity voice playback routes there at once.
+    /// </summary>
+    internal void VoiceOutputDeviceChanged() => Audio?.UseVoiceOutputDevice(host.Config.VoiceOutputDevice);
 
     /// <summary>
     /// A new game, load or import starts: the game posts <c>Create_or_Load_Game</c>, which fades the main theme out.

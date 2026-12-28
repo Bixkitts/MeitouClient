@@ -59,6 +59,11 @@ sealed class LookCensus
     public List<int> FighterSlots { get; } = [];
 
     /// <summary>
+    /// The fighters' previous positions on the ground, packed in slot order for <see cref="FightersIn"/>. Shared by all looks this tick.
+    /// </summary>
+    float[] _fighterX = [], _fighterZ = [];
+
+    /// <summary>
     /// Whether any awake sneaking character stands about this tick.
     /// </summary>
     public bool AnySneakers => _sneakers.Count > 0;
@@ -102,17 +107,85 @@ sealed class LookCensus
     }
 
     /// <summary>
+    /// Fills the tick's census directly from <paramref name="table"/>'s SoA columns without fetching every <see cref="CharacterCold"/> record,
+    /// then settles faction hostility.
+    /// </summary>
+    public void FillFromColumns(CharacterTable table, FactionRelations relations, bool byClan)
+    {
+        Begin(relations.Total, byClan);
+        var next = table.Next;
+        var factions = table.FactionColumn;
+        var posture = table.ColumnOf(ColdColumn.Posture);
+        int totalFactions = relations.Total;
+
+        foreach (int i in table.Slots(ColdColumn.Player))
+            if (next[i].Alive) AddPlayer(i, factions[i]);
+
+        foreach (int i in table.Slots(ColdColumn.InCombat))
+            if (next[i].Alive) FighterSlots.Add(i);
+
+        if (FighterSlots.Count > AggroSystem.CrowdFrom) PackFighters(table);
+
+        foreach (int i in table.Slots(ColdColumn.Sneaking))
+        {
+            if (!next[i].Alive) continue;
+            byte p = posture[i];
+            if ((p & (byte)PostureBits.HasMedical) == 0 || (p & (byte)PostureBits.Incapacitated) != 0) continue;
+            int f = factions[i];
+            if ((uint)f < (uint)totalFactions) _sneakers.Add(next[i].Position);
+        }
+
+        var nextTask = table.NextTaskColumn;
+        for (int i = 0; i < factions.Length; i++)
+        {
+            if (nextTask[i] == HotColumns.DeadTask || (posture[i] & (byte)PostureBits.HasMedical) == 0) continue;
+            int f = factions[i];
+            if ((uint)f < (uint)totalFactions) _present[f] = true;
+        }
+
+        Settle(relations);
+    }
+
+    /// <summary>
+    /// Packs the two columns once so the looks can test whole words without gathering individual fighters' coordinates.
+    /// </summary>
+    void PackFighters(CharacterTable table)
+    {
+        int count = FighterSlots.Count;
+        if (_fighterX.Length < count)
+        {
+            int capacity = Math.Max(count, _fighterX.Length * 2);
+            _fighterX = new float[capacity];
+            _fighterZ = new float[capacity];
+        }
+
+        var x = table.PreviousX;
+        var z = table.PreviousZ;
+        for (int i = 0; i < count; i++)
+        {
+            int slot = FighterSlots[i];
+            _fighterX[i] = x[slot];
+            _fighterZ[i] = z[slot];
+        }
+    }
+
+    /// <summary>
+    /// A word of fighters still close enough on the ground to be within the look's current 3D limit.
+    /// </summary>
+    public ulong FightersIn(int first, int count, Vector3 eye, float limit) =>
+        SpatialGrid.Within(_fighterX, _fighterZ, first, count, new SpatialGrid.Disc(eye.X, eye.Z, limit));
+
+    /// <summary>
     /// Counts the living character in <paramref name="i"/>.
     /// </summary>
     public void Add(CharacterTable table, int i, FactionRelations relations)
     {
-        if (table.Cold(i) is { } pc)
-        {
-            if (pc.IsPlayer) AddPlayer(i, pc.Faction);
-            if (pc.InCombat) FighterSlots.Add(i);
-        }
+        if (table.Cold(i) is not { } c) return;
 
-        if (table.Cold(i) is { Medical: not null } c && relations.Knows(c.Faction))
+        if (c.IsPlayer) AddPlayer(i, c.Faction);
+        if (c.InCombat) FighterSlots.Add(i);
+
+        if (c.Medical is not null && relations.Knows(c.Faction))
         {
             _present[c.Faction] = true;
             if ((c.Orders & CharacterOrders.Sneak) != 0 && !c.Medical.Incapacitated)

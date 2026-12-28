@@ -190,10 +190,23 @@ public sealed record SetTownPublic(int Town, bool Public) : SimCommand;
 public sealed record SetTownTradeVisibility(int Town, OutpostTradeVisibility Visibility) : SimCommand;
 
 /// <summary>
+/// Sets whether allied factions may build inside the player's outpost <see cref="Town"/> in multiplayer (<see cref="PlayerTown.AllyBuildAccess"/>).
+/// </summary>
+public sealed record SetTownAllyBuildAccess(int Town, OutpostBuildAccess Access) : SimCommand;
+
+
+/// <summary>
 /// Moves an already-placed player building or furniture piece in build mode (Meitou UI): updates its world transform, floor, parent and outside
 /// flag in place while keeping its construction progress, machine inventory, locks and occupants intact.
 /// </summary>
 public sealed record MoveBuilding(string Site, Vector3 Position, Quaternion Rotation, int Floor = 0, string? Parent = null,
+    bool Outside = false) : SimCommand;
+
+/// <summary>
+/// Level editor's move of any non-level site (including town-owned, other-faction or ruined sites placed in the editor, bypassing road-block and
+/// ownership checks).
+/// </summary>
+public sealed record DebugMoveBuilding(string Site, Vector3 Position, Quaternion Rotation, int Floor = 0, string? Parent = null,
     bool Outside = false) : SimCommand;
 
 /// <summary>

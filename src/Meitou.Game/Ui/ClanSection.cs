@@ -51,7 +51,7 @@ sealed class ClanSection(PlayerInterface player)
     /// <summary>
     /// The most other players listed to invite (of those the search matches) and the most invitations listed.
     /// </summary>
-    const int MaxInviteRows = 5, MaxInvitations = 2;
+    const int MaxInviteRows = 5, MaxInvitations = 5;
 
     /// <summary>
     /// The most property offers listed.
@@ -72,11 +72,6 @@ sealed class ClanSection(PlayerInterface player)
     /// The text of the line the name box stands on: one character, so the line keeps its label column and its button its share of the row.
     /// </summary>
     internal const string BoxLabel = " ";
-
-    /// <summary>
-    /// Whether an accepted invitation brings the selected characters (the tick under the invitations).
-    /// </summary>
-    bool _bring = true;
 
     /// <summary>
     /// What the search box holds: the players to invite are those whose name or faction's name contains it.
@@ -104,9 +99,10 @@ sealed class ClanSection(PlayerInterface player)
     internal void Shop(string site) => player.Exchange.Open(-1, site);
 
     /// <summary>
-    /// Whether the section shows: the session has more than one player.
+    /// Whether the section shows: Clans mode with more than one player.
     /// </summary>
-    internal static bool Shown(WorldSnapshot snapshot) => snapshot.Players.Count >= 2;
+    internal static bool Shown(WorldSnapshot snapshot) =>
+        snapshot.Viewer.Mode == PlayerMode.FreeClans && snapshot.Players.Count >= 2;
 
     /// <summary>
     /// Whether the Leave faction picker is currently shown in place of the regular Clan tab.
@@ -178,13 +174,24 @@ sealed class ClanSection(PlayerInterface player)
         {
             string label = PlayerLabel(member) + " | " + RoleName(member.Role);
             string seat = member.Seat.ToString(CultureInfo.InvariantCulture);
-            if (!owner || member.Seat == viewer.SeatId || member.Role == FactionRole.Owner) lines.Add(new(label, ""));
-            else if (member.Role == FactionRole.Leader)
+            if (!owner || member.Seat == viewer.SeatId || member.Role == FactionRole.Owner)
+            {
+                lines.Add(new(label, ""));
+                continue;
+            }
+
+            if (member.Role == FactionRole.Leader)
                 lines.Add(new(label, Loc.Tr("Demote"), Action: ActionPrefix + "demote:" + seat, ButtonWidth: 0.3f,
                     Tooltip: Loc.Tr("Make this player a member again: they can no longer declare war.")));
             else
                 lines.Add(new(label, Loc.Tr("Promote"), Action: ActionPrefix + "promote:" + seat, ButtonWidth: 0.3f,
                     Tooltip: Loc.Tr("Make this player a leader: leaders can declare war.")));
+
+            lines.Add(new(BoxLabel, Loc.Tr("Make owner"), Action: ActionPrefix + "owner:" + seat, ButtonWidth: 0.3f,
+                Tooltip: Loc.Tr("Transfer faction ownership to this player; you become a leader.")));
+            if (viewer.Mode == PlayerMode.FreeClans && member.Seat != 0)
+                lines.Add(new(BoxLabel, Loc.Tr("Kick"), Action: ActionPrefix + "kick:" + seat, ButtonWidth: 0.3f,
+                    Tooltip: Loc.Tr("Remove this player from your faction into a clan of their own.")));
         }
     }
 
@@ -192,6 +199,16 @@ sealed class ClanSection(PlayerInterface player)
     /// Whether the viewer owns its faction (its seat's role in <see cref="WorldSnapshot.Players"/>).
     /// </summary>
     internal static bool OwnsFaction(WorldSnapshot snapshot) => RoleOf(snapshot, snapshot.Viewer.SeatId) == FactionRole.Owner;
+
+    /// <summary>
+    /// Whether the viewer may control <paramref name="squad"/> of its faction: the host's seat and the owner always, any other player when the squad
+    /// is open to them. The one way for the interface to ask what the server's <c>PlayerSeat.MayControl</c> answers.
+    /// </summary>
+    internal static bool ViewerControls(WorldSnapshot snapshot, SquadView squad)
+    {
+        int seat = snapshot.Viewer.SeatId;
+        return squad.ControlledBy(seat, seat == 0 || OwnsFaction(snapshot));
+    }
 
     /// <summary>
     /// The other players of the viewer's faction when the viewer owns it: the ones the squads' control ticks name (both UI styles); none otherwise.
@@ -205,8 +222,7 @@ sealed class ClanSection(PlayerInterface player)
     }
 
     /// <summary>
-    /// Whether the viewer may declare war and make, answer or end alliances for its faction: its owner or a leader (the server's test is
-    /// <c>Leadership.LeadsDiplomacy</c>).
+    /// Whether the viewer leads the faction for diplomacy and property transfers, matching the server's <c>Leadership.Leads</c>.
     /// </summary>
     internal static bool LeadsFaction(WorldSnapshot snapshot) =>
         snapshot.Viewer.SeatId == 0 || RoleOf(snapshot, snapshot.Viewer.SeatId) != FactionRole.Member;
@@ -238,7 +254,7 @@ sealed class ClanSection(PlayerInterface player)
     }
 
     /// <summary>
-    /// The invitations the viewer holds: a row each with Accept and Decline, and the tick that brings the selected characters.
+    /// The invitations the viewer holds: a row each with Accept and Decline.
     /// </summary>
     void AddInvitations(List<PlayerInterface.HudLine> lines, WorldSnapshot snapshot)
     {
@@ -246,17 +262,69 @@ sealed class ClanSection(PlayerInterface player)
         var held = viewer.Invites.Where(i => i.To == viewer.SeatId && i.Expires > snapshot.Tick).Take(MaxInvitations).ToList();
         if (held.Count == 0) return;
 
+        bool solo = IsSolo(snapshot);
+        string acceptTip = solo
+            ? Loc.Tr("Join this faction and bring all your characters, cats, properties and research.")
+            : Loc.Tr("Choose which characters to bring into this faction.");
+
         lines.Add(new(Loc.Tr("---Invitations---"), "", PlayerInterface.GreyColour));
         foreach (var invite in held)
         {
             string from = invite.From.ToString(CultureInfo.InvariantCulture);
             lines.Add(new(SeatLabel(snapshot, invite.From) + " | " + FactionLabel(invite.Faction), Loc.Tr("Accept"),
-                Action: ActionPrefix + "accept:" + from, ButtonWidth: 0.3f,
-                Tooltip: Loc.Tr("Play this faction from now on, with the selected characters if ticked.")));
+                Action: ActionPrefix + "accept:" + from, ButtonWidth: 0.3f, Tooltip: acceptTip)
+            {
+                OfferRemaining = OfferCountdown.Remaining(player, invite.Expires, ClanInvites.LifeSeconds),
+            });
             lines.Add(new(BoxLabel, Loc.Tr("Decline"), Action: ActionPrefix + "decline:" + from, ButtonWidth: 0.3f));
         }
+    }
 
-        lines.Add(new(BoxLabel, Loc.Tr("Bring selected characters"), Action: ActionPrefix + "bring", ButtonWidth: 0.7f) { Switched = _bring });
+    /// <summary>
+    /// Whether the viewer is the sole player of their current faction.
+    /// </summary>
+    internal static bool IsSolo(WorldSnapshot snapshot) =>
+        SquadPanel.HumanMembersOf(snapshot, snapshot.Viewer.Faction) <= 1
+        && snapshot.Players.Count(p => p.Faction == snapshot.Viewer.Faction) <= 1;
+
+    /// <summary>
+    /// Accepts <paramref name="invite"/>: asks for confirmation when solo (bringing all characters and assets automatically), or opens the two-column
+    /// character picker on the Clan tab when leaving a shared faction.
+    /// </summary>
+    internal void AcceptInvite(WorldSnapshot snapshot, ClanInvite invite)
+    {
+        if (IsSolo(snapshot))
+        {
+            ConfirmSoloJoin(invite);
+            return;
+        }
+
+        _leave.OpenAccept(snapshot, invite);
+        player.FaithfulScreens.SetText("overview", LeaveSearchBox, "");
+        player.FaithfulScreens.Open("overview");
+        player.FaithfulScreens.SetTab("overview", "TabsMain", ClanTab.Index);
+    }
+
+    /// <summary>
+    /// Opens a confirmation dialog before merging a solo player's faction into <paramref name="invite"/>'s target faction.
+    /// </summary>
+    void ConfirmSoloJoin(ClanInvite invite)
+    {
+        string body = Loc.Tr(
+            "Join {1}? All your characters, cats, properties and research will be merged into this faction, and your current allies and coalition settings will be lost.",
+            FactionLabel(invite.Faction));
+        player.Confirm("Join faction", body, () => SendAccept(invite.From), yes: "Join", cancel: "Cancel");
+    }
+
+    /// <summary>
+    /// Sends <see cref="ClanAcceptCommand"/> for <paramref name="fromSeat"/> if the viewer is still solo.
+    /// </summary>
+    void SendAccept(int fromSeat)
+    {
+        var snap = player.Session.CurrentSnapshot;
+        if (!IsSolo(snap)) return;
+
+        player.Say(new ClanAcceptCommand(fromSeat, []) { Tick = player.Session.CommandTick });
     }
 
     /// <summary>
@@ -274,15 +342,17 @@ sealed class ClanSection(PlayerInterface player)
         {
             string id = offer.Id.ToString(CultureInfo.InvariantCulture);
             string preview = Building.PropertyGifts.PreviewText(offer.Preview);
+            float remaining = OfferCountdown.Remaining(player, offer.Expires, PropertyOffers.LifeSeconds);
+
             if (offer.To != viewer.Faction)
             {
                 lines.Add(new(offer.Name + " > " + FactionLabel(offer.To), Loc.Tr("Withdraw"), Action: ActionPrefix + "property-cancel:" + id,
-                    ButtonWidth: 0.3f, Tooltip: preview));
+                    ButtonWidth: 0.3f, Tooltip: preview) { OfferRemaining = remaining });
                 continue;
             }
 
             lines.Add(new(FactionLabel(offer.From) + " | " + offer.Name, Loc.Tr("Accept"), Action: ActionPrefix + "property-accept:" + id,
-                ButtonWidth: 0.3f, Tooltip: preview));
+                ButtonWidth: 0.3f, Tooltip: preview) { OfferRemaining = remaining });
             lines.Add(new(BoxLabel, Loc.Tr("Decline"), Action: ActionPrefix + "property-decline:" + id, ButtonWidth: 0.3f));
         }
     }
@@ -293,6 +363,8 @@ sealed class ClanSection(PlayerInterface player)
     /// </summary>
     int AddInvitable(List<PlayerInterface.HudLine> lines, WorldSnapshot snapshot)
     {
+        if (!OwnsFaction(snapshot)) return -1;
+
         var others = snapshot.Players.Where(p => Invitable(snapshot.Viewer, p)).ToList();
         if (others.Count == 0) return -1;
 
@@ -315,10 +387,16 @@ sealed class ClanSection(PlayerInterface player)
     /// </summary>
     void AddInviteRow(List<PlayerInterface.HudLine> lines, WorldSnapshot snapshot, SeatListing other)
     {
-        bool asked = Asked(snapshot, other.Seat);
+        long expires = InviteExpiry(snapshot, other.Seat);
+        bool asked = expires > snapshot.Tick;
         string label = PlayerLabel(other) + " | " + FactionLabel(other.Faction);
-        string action = asked ? "asked" : "invite:" + other.Seat.ToString(CultureInfo.InvariantCulture);
-        lines.Add(new(label, asked ? Loc.Tr("Invited") : Loc.Tr("Invite"), Action: ActionPrefix + action, ButtonWidth: 0.3f));
+        string seat = other.Seat.ToString(CultureInfo.InvariantCulture);
+        string action = (asked ? "withdraw:" : "invite:") + seat;
+        lines.Add(new(label, asked ? Loc.Tr("Withdraw") : Loc.Tr("Invite"), Action: ActionPrefix + action, ButtonWidth: 0.3f,
+            Tooltip: asked ? Loc.Tr("Withdraw your pending invitation.") : null)
+        {
+            OfferRemaining = OfferCountdown.Remaining(player, expires, ClanInvites.LifeSeconds),
+        });
     }
 
     /// <summary>
@@ -343,7 +421,7 @@ sealed class ClanSection(PlayerInterface player)
     /// <summary>
     /// The context menu rows that invite the player of <paramref name="target"/>, a character of another human faction, to the viewer's faction in
     /// the free clans mode (docs/simulation.md "Players", Meitou only): Invite to Faction, or with several players in that faction one row naming
-    /// each; unavailable once the viewer asked. None for any other character.
+    /// each. Only owners invite, but every member can trade with another faction.
     /// </summary>
     internal List<(string Caption, Action Give)> InviteVerbs(CharacterSnapshot target)
     {
@@ -351,9 +429,12 @@ sealed class ClanSection(PlayerInterface player)
         var viewer = snapshot.Viewer;
         if (viewer.Mode != PlayerMode.FreeClans || !target.IsPlayer || target.Body is { Dead: true }) return [];
 
-        var seats = snapshot.Players.Where(p => p.Faction == target.Faction && Invitable(viewer, p)).ToList();
+        var seats = OwnsFaction(snapshot)
+            ? snapshot.Players.Where(p => p.Faction == target.Faction && Invitable(viewer, p)).ToList()
+            : [];
         var verbs = seats.Select(seat => InviteVerb(snapshot, seat, seats.Count == 1)).ToList();
-        if (target.Faction != viewer.Faction && RoleOf(snapshot, viewer.SeatId) != FactionRole.Member)
+
+        if (target.Faction != viewer.Faction)
             verbs.Insert(0, (Loc.Tr("Trade"), () => player.Exchange.Open(target.Faction, "")));
 
         return verbs;
@@ -367,7 +448,8 @@ sealed class ClanSection(PlayerInterface player)
     {
         string caption = alone ? "Invite to Faction" : Loc.Tr("Invite {1} to Faction", PlayerLabel(seat));
         string action = ActionPrefix + "invite:" + seat.Seat.ToString(CultureInfo.InvariantCulture);
-        return player.ContextMenuWindow.Available(caption, () => Press(action, ""), !Asked(snapshot, seat.Seat));
+        return ContextMenuWindow.Faction(
+            player.ContextMenuWindow.Available(caption, () => Press(action, ""), InviteExpiry(snapshot, seat.Seat) <= snapshot.Tick));
     }
 
     /// <summary>
@@ -376,12 +458,12 @@ sealed class ClanSection(PlayerInterface player)
     static bool Invitable(SeatView viewer, SeatListing seat) => seat.Faction != viewer.Faction && seat.Seat != 0;
 
     /// <summary>
-    /// Whether the viewer has an open invitation out to seat <paramref name="seat"/>.
+    /// Expiry of the viewer's invitation to <paramref name="seat"/>, or zero.
     /// </summary>
-    static bool Asked(WorldSnapshot snapshot, int seat)
+    static long InviteExpiry(WorldSnapshot snapshot, int seat)
     {
         var viewer = snapshot.Viewer;
-        return viewer.Invites.Any(i => i.From == viewer.SeatId && i.To == seat && i.Expires > snapshot.Tick);
+        return viewer.Invites.FirstOrDefault(i => i.From == viewer.SeatId && i.To == seat && i.Expires > snapshot.Tick).Expires;
     }
 
     #endregion
@@ -451,17 +533,25 @@ sealed class ClanSection(PlayerInterface player)
             case "demote" when number >= 0:
                 player.Say(new FactionRoleCommand(number, false) { Tick = tick });
                 break;
+            case "owner" when number >= 0:
+                player.Say(new TransferOwnershipCommand(number) { Tick = tick });
+                break;
+            case "kick" when number >= 0:
+                player.Say(new ClanKickCommand(number) { Tick = tick });
+                break;
             case "invite" when number >= 0:
                 player.Say(new ClanInviteCommand(number) { Tick = tick });
                 break;
+            case "withdraw" when number >= 0:
+                player.Say(new ClanWithdrawInviteCommand(number) { Tick = tick });
+                break;
             case "accept" when number >= 0:
-                player.Say(new ClanAcceptCommand(number, _bring ? CharactersToBring(player.Session.CurrentSnapshot) : []) { Tick = tick });
+                var snap = player.Session.CurrentSnapshot;
+                var invite = snap.Viewer.Invites.FirstOrDefault(i => i.To == snap.Viewer.SeatId && i.From == number && i.Expires > snap.Tick);
+                if (invite.Expires > snap.Tick) AcceptInvite(snap, invite);
                 break;
             case "decline" when number >= 0:
                 player.Say(new ClanDeclineCommand(number) { Tick = tick });
-                break;
-            case "bring":
-                _bring = !_bring;
                 break;
             case "property-accept" when OfferOf(number) is { } offer:
                 player.Say(new PropertyAcceptCommand(offer.Id, offer.Property) { Tick = tick });

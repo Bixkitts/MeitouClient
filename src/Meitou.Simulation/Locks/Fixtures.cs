@@ -217,6 +217,26 @@ public enum DoorMotion : byte
 }
 
 /// <summary>
+/// What becomes of a door opened for somebody who only passes it, a visitor leaving a frozen base or an inn tenant, once they are through
+/// (<see cref="CloseBehindDoors"/>). Engine choice, not in the original.
+/// </summary>
+public enum ShutBehind : byte
+{
+    /// <summary>
+    /// Nothing: the door stays as it is left.
+    /// </summary>
+    None = 0,
+    /// <summary>
+    /// It shuts again.
+    /// </summary>
+    Shut = 1,
+    /// <summary>
+    /// It shuts and locks again: it was locked before.
+    /// </summary>
+    Lock = 2
+}
+
+/// <summary>
 /// The lock object of docs/game/locks.md "Lock object": one structure for doors, lockable buildings, cages and shackles. The pick timer lives on the
 /// lock, as in the original; <see cref="Rolls"/> counts the rolls made on it, the counter of its stateless random stream.
 /// </summary>
@@ -414,6 +434,16 @@ public sealed class Fixture
     public IReadOnlyList<Meitou.Data.Save.SaveItem>? LoadedContents { get; set; }
 
     /// <summary>
+    /// Doors: last tick this door was added to the candidate list in <see cref="LockSystem"/>'s walker or leaf pass (derived, not hashed).
+    /// </summary>
+    internal long WalkCandidateStamp;
+
+    /// <summary>
+    /// Doors: last tick this door was added to the candidate list in <see cref="LockSystem"/>'s leaf pass (derived, not hashed).
+    /// </summary>
+    internal long LeafCandidateStamp;
+
+    /// <summary>
     /// Doors: the index in the building's <c>doors</c> list (the save's suffix), the motion state, the open amount 0..1, the door's own broken flag,
     /// <c>gatecode</c> and <c>wants lock</c>.
     /// </summary>
@@ -431,6 +461,10 @@ public sealed class Fixture
     /// </summary>
     public bool DoorBroken { get; set; }
     /// <summary>
+    /// A door that no longer needs opening for entry. A broken door counts even when its leaf is shut.
+    /// </summary>
+    internal bool OpenForEntry => DoorBroken || Motion is DoorMotion.Open or DoorMotion.Opening;
+    /// <summary>
     /// Doors: the door's gate code (DoorStuff <c>+0x378</c>, saved as <c>gatecode</c>; docs/game/pathfinding.md "Gate codes"): 0 for a new door, -1
     /// once restored from a building state (the loader sets it and does not read the key, <c>FUN_1402a06a0</c>), a gate's first code once a gate-code
     /// pass applied. Derived like a path: not hashed.
@@ -440,6 +474,11 @@ public sealed class Fixture
     /// Doors: <c>wants lock</c>.
     /// </summary>
     public bool WantsLock { get; set; }
+    /// <summary>
+    /// Doors: whether the door shuts, and locks, behind whoever it was opened for, until it is shut. Kept apart from <see cref="WantsLock"/>, the
+    /// owner's own setting. Saved as <c>meitou shut behind&lt;i&gt;</c>.
+    /// </summary>
+    public ShutBehind ShutBehind { get; set; }
     /// <summary>
     /// Doors: the door's own construction progress (Building +0x164, as a fraction of <see cref="DoorTarget"/>, 1 when whole; docs/game/locks.md
     /// "Bash door"): blows take it down, at 0 or below the door breaks (the breaking blow's excess stays). Saved as <c>construction progress&lt;i&gt;</c>
@@ -510,9 +549,18 @@ public sealed class Fixture
     /// </summary>
     internal DoorSpot? Spot { get; set; }
     /// <summary>
-    /// Doors: whether the door gate was asked for <see cref="Spot"/> already.
+    /// <see cref="SpotAsked"/>'s value: volatile, as the workers read it while one of them fills the spot (<see cref="FixtureRegistry.DoorSpotOf"/>).
     /// </summary>
-    internal bool SpotAsked { get; set; }
+    volatile bool _spotAsked;
+    /// <summary>
+    /// Doors: whether the door gate was asked for <see cref="Spot"/> already. Raised after the spot is written, so whoever reads it raised reads
+    /// the whole spot.
+    /// </summary>
+    internal bool SpotAsked
+    {
+        get => _spotAsked;
+        set => _spotAsked = value;
+    }
 
     /// <summary>
     /// Cages: the functionality's <c>restrains movement</c> (pole, peeler). Cages and beds: <c>use range</c>, and who is in it.
@@ -610,6 +658,15 @@ public sealed class Fixture
     /// </summary>
     public bool Rack { get; init; }
     /// <summary>
+    /// Racks: the site id of its machine when a town's building or layout object is one
+    /// (<see cref="Production.ProductionSystem.TownWorkPrefix"/>). Made on first use. Not saved, not hashed.
+    /// </summary>
+    internal string TownWorkSite => _townWorkSite ??= Production.ProductionSystem.TownWorkPrefix + Id;
+    /// <summary>
+    /// The value of <see cref="TownWorkSite"/> once made.
+    /// </summary>
+    string? _townWorkSite;
+    /// <summary>
     /// Racks: the armour timer (<c>+0x490</c>, game seconds) and whether the last frame stretched its user (<c>+0x3a9</c> clear). Not saved; hashed
     /// only on a rack.
     /// </summary>
@@ -648,6 +705,7 @@ public sealed class Fixture
             h.Add(OpenAmount);
             h.Add(DoorBroken);
             h.Add(WantsLock);
+            if (ShutBehind != ShutBehind.None) h.Add((int)ShutBehind);
             if (DoorProgress != 1) h.Add(DoorProgress);
         }
 
@@ -761,7 +819,13 @@ public readonly record struct LockDetail(bool Locked, int Level)
 /// <summary>
 /// The selected bed's own panel data; cost uses the same faction rules as sleeping (-1 private, 0 free).
 /// </summary>
-public sealed record BedDetail(string Name, string? Town, int Cost, float HealingBonus);
+public sealed record BedDetail(string Name, string? Town, int Cost, float HealingBonus)
+{
+    /// <summary>
+    /// How many characters lie in it: a repair bed's <c>Workers:</c> and so its <c>Efficiency:</c>.
+    /// </summary>
+    public int Users { get; init; }
+}
 
 /// <summary>
 /// One door for the panel: open (open or opening: where it is heading), effectively locked, whether it wants its lock, its lock's level (0..100),

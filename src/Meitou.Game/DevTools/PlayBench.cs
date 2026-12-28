@@ -23,7 +23,7 @@ sealed class PlayBench(GameHost host)
     /// <summary>
     /// One recorded frame: its segment, times, ticks, world counts, steps, stages, collections, memory and loop sections.
     /// </summary>
-    sealed class BenchFrame
+    internal sealed class BenchFrame
     {
         /// <summary>
         /// The script segment the frame fell in.
@@ -35,6 +35,11 @@ sealed class PlayBench(GameHost host)
         /// presentation.
         /// </summary>
         public double T, FrameMs, UpdateMs, Busy;
+
+        /// <summary>
+        /// The real images presented since the preceding sample, including generated frames.
+        /// </summary>
+        public uint PresentedFrames;
 
         /// <summary>
         /// The world ticks the update ran, the characters in the snapshot and those the far tick skipped.
@@ -238,6 +243,42 @@ sealed class PlayBench(GameHost host)
     internal bool Completed { get; private set; }
 
     /// <summary>
+    /// The sweep being run (<c>--play-sweep</c>); null for the other scripts.
+    /// </summary>
+    PlaySweep? _sweep;
+
+    /// <summary>
+    /// The backend's frames carry no GPU stages, so a sweep times them in a pass of its own with <see cref="StageTiming"/> (Metal, whose stage
+    /// timer changes the frame).
+    /// </summary>
+    internal bool SeparateStagePass { get; set; }
+
+    /// <summary>
+    /// A sweep's stage pass is running: the backend times the GPU stages of the frames.
+    /// </summary>
+    internal bool StageTiming { get; set; }
+
+    /// <summary>
+    /// Captures the next frame into the <c>.gputrace</c> path given, where the backend can (Metal); null elsewhere.
+    /// </summary>
+    internal Action<string>? CaptureFrame { get; set; }
+
+    /// <summary>
+    /// The pipelines created while drawing, counted up to the last recorded frame.
+    /// </summary>
+    internal int LatePipelinesSeen => _benchLateAt;
+
+    /// <summary>
+    /// The index the frame being recorded gets (a profiler's <see cref="FrameProfiler.Tag"/>).
+    /// </summary>
+    internal long FrameIndex => _benchFrames.Count;
+
+    /// <summary>
+    /// The recorded frames of script segment <paramref name="segment"/>.
+    /// </summary>
+    internal List<BenchFrame> FramesOf(int segment) => [.. _benchFrames.Where(f => f.Segment == segment)];
+
+    /// <summary>
     /// When the script started (UTC).
     /// </summary>
     DateTime _startedAt;
@@ -253,15 +294,30 @@ sealed class PlayBench(GameHost host)
     CharacterId _benchLeader;
 
     /// <summary>
-    /// The script to run: a launcher benchmark's scenario's (Shark's fly-by, or the play bench's segments of its timeline), else the whole play bench.
+    /// The script to run: a launcher benchmark's scenario's (a town camera path or a play bench timeline), a sweep's
+    /// (<c>--play-sweep</c>; null when the run cannot do it), else the whole play bench.
     /// </summary>
-    BenchSegment[] BenchScript()
+    BenchSegment[]? BenchScript()
     {
+        if (host.GameOptions.Sweep is { } file)
+        {
+            _sweep = new PlaySweep(host, this, file);
+            return _sweep.Segments();
+        }
+
         var script = new PlayBenchScript(host, _benchLeader, _benchOrigin, _benchDirection);
-        if (host.GameOptions.Benchmark is null || Benchmark.BenchmarkSpec.Find(host.GameOptions.BenchmarkScenario) is not { } scenario)
+        bool hasScenario = host.GameOptions.Benchmark is not null
+            || host.GameOptions.BenchmarkScenario != Benchmark.BenchmarkSpec.DefaultScenario;
+        if (!hasScenario || Benchmark.BenchmarkSpec.Find(host.GameOptions.BenchmarkScenario) is not { } scenario)
             return script.Segments();
 
-        return scenario.Id == Benchmark.SharkFlyby.Id ? new Benchmark.SharkFlyby(host).Segments() : script.Segments(scenario.Timeline);
+        return scenario.Id switch
+        {
+            Benchmark.SharkFlyby.Id => new Benchmark.SharkFlyby(host).Segments(),
+            Benchmark.HubSpin.Id => Benchmark.HubSpin.Segments(host),
+            Benchmark.HubToBadTeeth.Id => Benchmark.HubToBadTeeth.Segments(host),
+            _ => script.Segments(scenario.Timeline),
+        };
     }
 
     /// <summary>
@@ -285,6 +341,7 @@ sealed class PlayBench(GameHost host)
             _benchOrigin = host.Session.Camera.Strategy.PivotXz;
             _benchDirection = _benchOrigin.LengthSquared() > 1 ? Vector2.Normalize(-_benchOrigin) : Vector2.UnitX;
             _benchScript = BenchScript();
+            if (_benchScript is null) return false;
 
             // MEITOU_BENCH_ONLY=settle,zoom: only those segments (iterating on one hitch); the launcher benchmark runs them all.
             if (Environment.GetEnvironmentVariable("MEITOU_BENCH_ONLY") is { Length: > 0 } only && host.GameOptions.Benchmark is null)
@@ -299,11 +356,7 @@ sealed class PlayBench(GameHost host)
             }
             _benchGc = new BenchGcListener();
             _benchGcStart = _benchGc.NowMs;
-            if (profiler is not null) profiler.OnGpuFrame = (tag, stages, total) =>
-            {
-                if (tag >= 0 && tag < _benchFrames.Count)
-                    (_benchFrames[(int)tag].Gpu, _benchFrames[(int)tag].GpuTotal, _benchFrames[(int)tag].GpuKnown) = ([.. stages], total, true);
-            };
+            if (profiler is not null) profiler.OnGpuFrame = PlayBenchGpuStages;
             Console.WriteLine($"bench     the script starts: {_benchScript.Length} segments, {_benchScript.Sum(s => s.Seconds):0} s, "
                 + $"leader {_benchLeader}, from {_benchOrigin.X:0}, {_benchOrigin.Y:0}");
             _startedAt = DateTime.UtcNow;
@@ -314,6 +367,7 @@ sealed class PlayBench(GameHost host)
         {
             if (_benchSegment + 1 >= _benchScript.Length)
             {
+                _benchGc?.EndTravelTrace();
                 Completed = true;
                 return false;
             }
@@ -331,6 +385,7 @@ sealed class PlayBench(GameHost host)
         _benchCurrent = new BenchFrame { Segment = _benchSegment, T = _benchClock, FrameMs = dt * 1000,
             Characters = host.Session.CurrentSnapshot.Characters.Count, Far = host.LocalSession.World.FarSkipped, StartMs = _benchGc?.NowMs ?? 0 };
         if (profiler is not null) profiler.Tag = _benchFrames.Count;
+        GiDiagnostics.BeginFrame(_benchFrames.Count, _benchSegment, _benchClock);
         host.LocalSession.World.Profile.Clear();
         (host.Session.CameraMs, host.Session.HandlersMs) = (0, 0);
         _benchTickAt = host.Session.CommandTick;
@@ -342,10 +397,16 @@ sealed class PlayBench(GameHost host)
     /// </summary>
     void StartBenchSegment(int index)
     {
+        if (_benchSegment >= 0 && _benchScript![_benchSegment].Name == Benchmark.HubToBadTeeth.Travel)
+            _benchGc?.EndTravelTrace();
+
         _benchSegment = index;
         _benchSegmentStart = _benchClock;
         Console.WriteLine($"bench     {_benchScript![index].Name} ({_benchScript[index].Seconds:0} s)");
         _benchScript[index].Begin?.Invoke();
+
+        if (_benchScript[index].Name == Benchmark.HubToBadTeeth.Travel)
+            _benchGc?.BeginTravelTrace();
     }
 
     /// <summary>
@@ -372,13 +433,14 @@ sealed class PlayBench(GameHost host)
     /// <summary>
     /// After the frame is presented: the render thread's stages (StageClock, read before the next frame starts it), the collections and memory.
     /// </summary>
-    internal void PlayBenchRendered(double busyMs, int latePipelines)
+    internal void PlayBenchRendered(double busyMs, int latePipelines, uint presentedFrames = 0)
     {
         if (_benchCurrent is not { } f) return;
         (f.LatePipelines, _benchLateAt) = (_benchFrames.Count > 0 ? latePipelines - _benchLateAt : 0, latePipelines);
         Array.Copy(StageClock.Ms, f.Cpu, f.Cpu.Length);
         Array.Copy(_benchLaps, f.Sections, BenchTail);
         f.Busy = busyMs;
+        f.PresentedFrames = presentedFrames;
         int[] gc = [GC.CollectionCount(0), GC.CollectionCount(1), GC.CollectionCount(2)];
         long alloc = GC.GetTotalAllocatedBytes(false);
         var pause = GC.GetTotalPauseDuration();
@@ -392,6 +454,7 @@ sealed class PlayBench(GameHost host)
         f.WorkingSetMb = Environment.WorkingSet / 1048576.0;
         if (_benchFrames.Count % 30 == 0) _benchVramMb = ReadVideoMemoryMb();
         f.VramMb = _benchVramMb;
+        GiDiagnostics.EndFrame(f.Cpu);
         _benchFrames.Add(f);
         _benchCurrent = null;
     }
@@ -415,6 +478,18 @@ sealed class PlayBench(GameHost host)
         // A frame whose time never comes (a failed command) is not kept for ever.
         if (_gpuTags.Count > 64) _gpuTags.Clear();
         _gpuTags[backendFrame] = _benchFrames.Count;
+    }
+
+    /// <summary>
+    /// The profiler's GPU stages and total of recorded frame <paramref name="tag"/> (its <see cref="FrameProfiler.Tag"/>), frames later.
+    /// </summary>
+    internal void PlayBenchGpuStages(long tag, double[] stages, double total)
+    {
+        if (tag < 0 || tag >= _benchFrames.Count) return;
+
+        var f = _benchFrames[(int)tag];
+        (f.Gpu, f.GpuTotal, f.GpuKnown) = ([.. stages], total, true);
+        GiDiagnostics.GpuStages(tag, stages);
     }
 
     /// <summary>
@@ -445,7 +520,7 @@ sealed class PlayBench(GameHost host)
         foreach (var s in TickProfile.PhaseNames) csv.Append(",sim_").Append(s.Replace(' ', '-'));
         foreach (var s in stages) csv.Append(",cpu_").Append(s);
         foreach (var s in stages) csv.Append(",gpu_").Append(s);
-        csv.AppendLine();
+        csv.AppendLine(",presented_frames");
         for (int i = 0; i < _benchFrames.Count; i++)
         {
             var f = _benchFrames[i];
@@ -458,10 +533,13 @@ sealed class PlayBench(GameHost host)
             foreach (var v in f.Cpu) csv.Append(ci, $",{v:0.000}");
             for (int s = 0; s < stages.Length; s++)
                 csv.Append(ci, $",{(f.Gpu is { } g2 && s < g2.Length ? g2[s] : double.NaN):0.000}");
+            csv.Append(ci, $",{f.PresentedFrames}");
             csv.AppendLine();
         }
         File.WriteAllText(Path.Combine(dir, "frames.csv"), csv.ToString());
-        File.WriteAllText(Path.Combine(dir, "summary.md"), BenchSummary(size) + GcSummary());
+        GiDiagnostics.Write(dir, [.. _benchScript.Select(s => s.Name)]);
+        string sweep = _sweep is null ? "" : new SweepReport(_sweep, FramesOf).Write(dir, _benchClock);
+        File.WriteAllText(Path.Combine(dir, "summary.md"), sweep + BenchSummary(size) + GcSummary());
         _benchGc?.Dispose();
         Console.WriteLine($"bench     {_benchFrames.Count} frames: {Path.GetFullPath(Path.Combine(dir, "summary.md"))}");
         WriteBenchmarkResult(dir, size);
@@ -521,6 +599,8 @@ sealed class PlayBench(GameHost host)
             sb.Append(ci, $"| `{type}` | {bytes / 1048576.0:0} | {100.0 * bytes / Math.Max(total, 1):0.0}% |\n");
         sb.Append("\nGC reasons: 0 small allocation, 1 induced, 2 low memory, 3 empty, 4 large allocation, 5 out of space (small), "
             + "6 out of space (large), 7 induced not forced, 10 induced compacting.\n");
+        _benchGc.EndTravelTrace();
+        sb.Append(_benchGc.FormatTravelTrace());
         return sb.ToString();
     }
 
@@ -535,11 +615,36 @@ sealed class PlayBench(GameHost host)
         sb.Append(ci, $"# Play benchmark\n\n{_benchFrames.Count} frames, {sz.X}x{sz.Y}, {RunLine()}.\n\n");
         if (host.Gpu?.Shadow is { Meitou: true } shadowPass)
             sb.Append(ci, $"Shadows: {shadowPass.DescribeMeitou()}.\n\n");
+
+        SegmentTable(sb);
+        SegmentCosts(sb, stages);
+
+        if (host.GameOptions.Benchmark is not null && host.GameOptions.BenchmarkScenario == Benchmark.HubSpin.Id)
+            Benchmark.HubSpinReport.Append(sb, _benchFrames);
+
+        BenchStutters(sb, stages);
+        var last = _benchFrames.Count > 0 ? _benchFrames[^1] : null;
+        sb.Append(ci, $"\nCollections over the run: gen0 {_benchFrames.Sum(f => f.Gc0)}, gen1 {_benchFrames.Sum(f => f.Gc1)}, "
+            + $"gen2 {_benchFrames.Sum(f => f.Gc2)}, pauses {_benchFrames.Sum(f => f.PauseMs):0} ms; "
+            + $"allocated {_benchFrames.Sum(f => f.AllocMb):0} MB; "
+            + $"working set at the end {last?.WorkingSetMb:0} MB.\n");
+        var vram = _benchFrames.Where(f => !double.IsNaN(f.VramMb)).ToList();
+        if (vram.Count > 0)
+            sb.Append(ci, $"Video memory: peak {vram.Max(f => f.VramMb):0} MB, at the end {vram[^1].VramMb:0} MB.\n");
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Frame times and resource use for each segment.
+    /// </summary>
+    void SegmentTable(StringBuilder sb)
+    {
+        var ci = CultureInfo.InvariantCulture;
         sb.Append("| segment | frames | fps | frame ms p50 | p95 | p99 | max | update ms | ticks/frame | sim ms/tick | gpu ms | render cpu ms | "
             + "alloc MB/s | gen2 |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
         for (int s = 0; s < _benchScript!.Length; s++)
         {
-            var fs = _benchFrames.Where(f => f.Segment == s).ToList();
+            var fs = FramesOf(s);
             if (fs.Count < 2) continue;
             var ms = fs.Select(f => f.FrameMs).ToList();
             double seconds = ms.Sum() / 1000, ticks = fs.Sum(f => f.Ticks), sim = fs.Sum(f => f.Steps.Sum());
@@ -550,10 +655,17 @@ sealed class PlayBench(GameHost host)
                 + $"{(gpuMs.Count > 0 ? gpuMs.Average() : 0):0.00} | {fs.Average(f => f.Cpu.Sum()):0.00} | {fs.Sum(f => f.AllocMb) / seconds:0} | "
                 + $"{fs.Sum(f => f.Gc2)} |\n");
         }
-        // Per segment: the stages that cost most on each side, the world tick's steps, the systems.
-        for (int s = 0; s < _benchScript.Length; s++)
+    }
+
+    /// <summary>
+    /// The largest contributors to each segment's average frame cost.
+    /// </summary>
+    void SegmentCosts(StringBuilder sb, string[] stages)
+    {
+        var ci = CultureInfo.InvariantCulture;
+        for (int s = 0; s < _benchScript!.Length; s++)
         {
-            var fs = _benchFrames.Where(f => f.Segment == s).ToList();
+            var fs = FramesOf(s);
             if (fs.Count < 2) continue;
             sb.Append(ci, $"\n## {_benchScript[s].Name}\n\n");
             string Top(Func<BenchFrame, double[]?> pick, string[] names, int n) => string.Join(", ", Enumerable.Range(0, names.Length)
@@ -570,16 +682,6 @@ sealed class PlayBench(GameHost host)
                 .Select(kv => string.Create(ci, $"{kv.Key.System} {kv.Value / frames:0.00}"));
             sb.Append("- systems ms/frame: ").Append(string.Join(", ", systems)).Append('\n');
         }
-        BenchStutters(sb, stages);
-        var last = _benchFrames.Count > 0 ? _benchFrames[^1] : null;
-        sb.Append(ci, $"\nCollections over the run: gen0 {_benchFrames.Sum(f => f.Gc0)}, gen1 {_benchFrames.Sum(f => f.Gc1)}, "
-            + $"gen2 {_benchFrames.Sum(f => f.Gc2)}, pauses {_benchFrames.Sum(f => f.PauseMs):0} ms; "
-            + $"allocated {_benchFrames.Sum(f => f.AllocMb):0} MB; "
-            + $"working set at the end {last?.WorkingSetMb:0} MB.\n");
-        var vram = _benchFrames.Where(f => !double.IsNaN(f.VramMb)).ToList();
-        if (vram.Count > 0)
-            sb.Append(ci, $"Video memory: peak {vram.Max(f => f.VramMb):0} MB, at the end {vram[^1].VramMb:0} MB.\n");
-        return sb.ToString();
     }
 
     /// <summary>
@@ -598,7 +700,7 @@ sealed class PlayBench(GameHost host)
     /// <summary>
     /// The value at quantile <paramref name="q"/> of <paramref name="v"/> (0 when empty).
     /// </summary>
-    static double P(List<double> v, double q)
+    internal static double P(List<double> v, double q)
     {
         if (v.Count == 0) return 0;
         var s = v.Order().ToList();

@@ -9,9 +9,9 @@ namespace Meitou.Game.Rendering.Frame;
 public static class RenderJobs
 {
     /// <summary>
-    /// The job threads: a third of the processors, 1 to 4.
+    /// The job threads: a third of the logical processors, up to ten for large crowds. The simulation also runs during the draw.
     /// </summary>
-    static readonly int Workers = Math.Clamp(Environment.ProcessorCount / 3, 1, 4);
+    static readonly int Workers = Math.Clamp(Environment.ProcessorCount / 3, 1, 10);
 
     /// <summary>
     /// Released once per job thread a loop wakes (<see cref="For"/>).
@@ -126,6 +126,25 @@ public static class RenderJobs
     public static void RaiseRenderThread() => Thread.CurrentThread.Priority = ThreadPriority.AboveNormal;
 
     /// <summary>
+    /// Runs <paramref name="work"/> for each of 0 .. <paramref name="count"/> − 1, <paramref name="chunk"/> of them a job; on the render thread alone
+    /// while there are fewer than <paramref name="jobsFrom"/>. Returns when all are done.
+    /// </summary>
+    public static void Each(int count, int chunk, int jobsFrom, Action<int> work)
+    {
+        if (count < jobsFrom)
+        {
+            for (int i = 0; i < count; i++) work(i);
+            return;
+        }
+
+        For((count + chunk - 1) / chunk, job =>
+        {
+            int to = Math.Min((job + 1) * chunk, count);
+            for (int i = job * chunk; i < to; i++) work(i);
+        });
+    }
+
+    /// <summary>
     /// Runs <paramref name="work"/> for 0 .. <paramref name="n"/> − 1 on the render thread and the job threads; returns when all are done.
     /// </summary>
     public static void For(int n, Action<int> work)
@@ -135,7 +154,9 @@ public static class RenderJobs
             if (n == 1) work(0);
             return;
         }
-        int helpers = Math.Min(Workers, n - 1);
+
+        // Keep short loops on the usual four helpers. A crowd has hundreds of chunks to share.
+        int helpers = Math.Min(Workers, Math.Min(n - 1, Math.Max(4, n / 8)));
         s_count = n;
         s_next = 0;
         s_pending = helpers;

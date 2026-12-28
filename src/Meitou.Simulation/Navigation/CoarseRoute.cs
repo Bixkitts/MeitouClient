@@ -55,12 +55,22 @@ public sealed class CoarseRoute
     /// town is still reached).
     /// </summary>
     public const float BuildingCost = 40;
+    /// <summary>
+    /// The cost factor of a step the slope test bars, for a goal it cuts off (engine choice, as <see cref="BuildingCost"/>): such a route crosses the
+    /// cliff once where it must and keeps to walkable ground otherwise. When every slope was free there, a trip off a plateau led straight over its
+    /// edge, and its walker to the edge and back.
+    /// </summary>
+    public const float SteepCost = 40;
+    /// <summary>
+    /// The cost factor of a step into a cell the walker is known not to reach (<see cref="Find(Vector3, Vector3, WaterCost, Func{Vector3, bool})"/>).
+    /// </summary>
+    public const float ShutCost = 40;
 
     /// <summary>
     /// The eight step directions, k = 0..7 (the first four forward, the next four their reverses). Direction k: (dx, dz). Bits 0..7 of a cell: the
     /// step in direction k is barred. Bit 8: under the water; bits 9..10: then its wet state 1..3 (Speed.WetStateOfDepth).
     /// </summary>
-    static readonly (int Dx, int Dz)[] Directions = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)];
+    internal static readonly (int Dx, int Dz)[] Directions = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)];
     /// <summary>
     /// The rise over <see cref="SlopeStep"/> of the steepest walkable slope.
     /// </summary>
@@ -88,13 +98,13 @@ public sealed class CoarseRoute
     /// </summary>
     Func<IReadOnlyList<Vector2[]>>? _obstacles;
     /// <summary>
-    /// The grid (barred steps and water bits per cell), built once by the first query or <see cref="Warm"/>.
+    /// The grid (barred steps, water bits and slope-walkable components per cell), built once by the first query or <see cref="Warm"/>.
     /// </summary>
-    readonly Lazy<ushort[]> _cells;
+    readonly Lazy<GridState> _grid;
     /// <summary>
     /// The grid as the last <see cref="TerrainChanged"/> left it, replaced whole by each; null before the first.
     /// </summary>
-    volatile ushort[]? _changedCells;
+    volatile GridState? _changedGrid;
     /// <summary>
     /// Serialises <see cref="TerrainChanged"/>.
     /// </summary>
@@ -113,12 +123,17 @@ public sealed class CoarseRoute
     /// The player's buildings' footprints the last <see cref="SetPlayerObstacles(IReadOnlyList{Vector2[]}, IReadOnlyList{Vector2[]})"/> gave, for
     /// <see cref="CrossesPlayerBuildings"/>.
     /// </summary>
-    volatile Vector2[][] _playerHulls = [];
+    volatile HullIndex _playerHulls = new([]);
 
     /// <summary>
-    /// The search buffers of the long and the short searches (<see cref="ShortSearch"/>); each serialises its searches (locked on itself).
+    /// The search buffers of the long searches (allocated lazily on contention) and the short searches (<see cref="ShortSearch"/>); each serialises
+    /// its own searches via its monitor lock.
     /// </summary>
-    readonly SearchBuffer _longSearch = new(), _shortSearch = new();
+    readonly SearchBuffer[] _longSearches = [new(), new()];
+    /// <summary>
+    /// The search buffer for short coarse searches (<see cref="ShortSearch"/>).
+    /// </summary>
+    readonly SearchBuffer _shortSearch = new();
 
     /// <param name="terrainHeight">Heights of the route's points; must be safe from any thread.</param>
     /// <param name="slopeTerrain">
@@ -135,18 +150,18 @@ public sealed class CoarseRoute
         _terrain = terrainHeight;
         this._slopeTerrain = slopeTerrain;
         this._obstacles = obstacles;
-        _cells = new Lazy<ushort[]>(Build, LazyThreadSafetyMode.ExecutionAndPublication);
+        _grid = new Lazy<GridState>(Build, LazyThreadSafetyMode.ExecutionAndPublication);
     }
 
     /// <summary>
     /// Builds the grid now (it is otherwise built by the first <see cref="Find"/>, which then holds every path thread asking meanwhile: ~3 s).
     /// </summary>
-    public void Warm() => _ = _cells.Value;
+    public void Warm() => _ = _grid.Value;
 
     /// <summary>
     /// The grid now: as built, or as the last <see cref="TerrainChanged"/> left it. A search takes it once.
     /// </summary>
-    ushort[] Cells => _changedCells ?? _cells.Value;
+    GridState CurrentGrid => _changedGrid ?? _grid.Value;
 
     /// <summary>
     /// The ground between world X/Z <paramref name="min"/> and <paramref name="max"/> changed (a terrain patch, docs/game/terrain-patches.md): the
@@ -155,21 +170,21 @@ public sealed class CoarseRoute
     /// </summary>
     public void TerrainChanged(Vector2 min, Vector2 max, Func<float, float, float> height)
     {
-        if (!_cells.IsValueCreated) return;
+        if (!_grid.IsValueCreated) return;
 
         // A step reaches one cell out, so the cells next to the change step into it.
         int x0 = Math.Max(0, CellOf(min.X) - 1), x1 = Math.Min(Side - 1, CellOf(max.X) + 1);
         int z0 = Math.Max(0, CellOf(min.Y) - 1), z1 = Math.Min(Side - 1, CellOf(max.Y) + 1);
         lock (_terrainLock)
         {
-            var cells = (ushort[])Cells.Clone();
+            var cells = (ushort[])CurrentGrid.Cells.Clone();
             for (int z = z0; z <= z1; z++)
             {
                 for (int x = x0; x <= x1; x++) cells[z * Side + x] = (ushort)((cells[z * Side + x] & 0xF0) | ForwardFlags(height, x, z));
             }
 
             SetReverseSteps(cells, Math.Max(0, x0 - 1), Math.Max(0, z0 - 1), Math.Min(Side - 1, x1 + 1), Math.Min(Side - 1, z1 + 1));
-            _changedCells = cells;
+            _changedGrid = new GridState(cells, ComputeComponents(cells));
         }
     }
 
@@ -188,43 +203,14 @@ public sealed class CoarseRoute
     public void SetPlayerObstacles(IReadOnlyList<Vector2[]> hulls, IReadOnlyList<Vector2[]> gateways)
     {
         _playerCrossings = hulls.Count == 0 ? [] : Crossings(hulls, gateways);
-        _playerHulls = [.. hulls.Where(h => h.Length >= 3)];
+        _playerHulls = new HullIndex(hulls);
     }
 
     /// <summary>
     /// Whether the straight line from <paramref name="a"/> to <paramref name="b"/> (X/Z) meets one of the player's buildings' footprints: a road the
     /// player walled across (the level data's roads are laid through its own towns' gates, so only the player's buildings are tested).
     /// </summary>
-    public bool CrossesPlayerBuildings(Vector3 a, Vector3 b)
-    {
-        var hulls = _playerHulls;
-        if (hulls.Length == 0) return false;
-
-        var from = new Vector2(a.X, a.Z);
-        var to = new Vector2(b.X, b.Z);
-        var min = Vector2.Min(from, to);
-        var max = Vector2.Max(from, to);
-        foreach (var hull in hulls)
-            if (Overlaps(hull, min, max) && Meets(from, to, hull)) return true;
-
-        return false;
-    }
-
-    /// <summary>
-    /// Whether the hull's bounding box overlaps the box from <paramref name="min"/> to <paramref name="max"/>.
-    /// </summary>
-    static bool Overlaps(Vector2[] hull, Vector2 min, Vector2 max)
-    {
-        var lo = hull[0];
-        var hi = hull[0];
-        foreach (var p in hull)
-        {
-            lo = Vector2.Min(lo, p);
-            hi = Vector2.Max(hi, p);
-        }
-
-        return lo.X <= max.X && hi.X >= min.X && lo.Y <= max.Y && hi.Y >= min.Y;
-    }
+    public bool CrossesPlayerBuildings(Vector3 a, Vector3 b) => _playerHulls.Meets(new Vector2(a.X, a.Z), new Vector2(b.X, b.Z));
 
     /// <summary>
     /// World X or Z of the grid's first cell edge (the world's -X/-Z edge).
@@ -233,17 +219,17 @@ public sealed class CoarseRoute
     /// <summary>
     /// The cell column or row of world coordinate <paramref name="v"/>, clamped into the grid.
     /// </summary>
-    static int CellOf(float v) => Math.Clamp((int)MathF.Floor((v - Origin) / Cell), 0, Side - 1);
+    internal static int CellOf(float v) => Math.Clamp((int)MathF.Floor((v - Origin) / Cell), 0, Side - 1);
     /// <summary>
     /// The world X/Z centre of cell (<paramref name="x"/>, <paramref name="z"/>).
     /// </summary>
-    static Vector2 Centre(int x, int z) => new(Origin + (x + 0.5f) * Cell, Origin + (z + 0.5f) * Cell);
+    internal static Vector2 Centre(int x, int z) => new(Origin + (x + 0.5f) * Cell, Origin + (z + 0.5f) * Cell);
 
     /// <summary>
-    /// Builds the grid from the slope terrain (barred steps, the border, water depth bits) and, from the obstacles, <see cref="_crossings"/>; drops
-    /// both factories.
+    /// Builds the grid from the slope terrain (barred steps, the border, water depth bits, slope-walkable components) and, from the obstacles,
+    /// <see cref="_crossings"/>; drops both factories.
     /// </summary>
-    ushort[] Build()
+    GridState Build()
     {
         var height = _slopeTerrain?.Invoke() ?? _terrain;
         _slopeTerrain = null;
@@ -254,10 +240,55 @@ public sealed class CoarseRoute
         });
 
         SetReverseSteps(result, 0, 0, Side - 1, Side - 1);
+        var components = ComputeComponents(result);
         // No gate of the level data's is opened: its towns are walked round where open ground allows, and its roads run through their gates.
         _crossings = Crossings(_obstacles?.Invoke() ?? [], []);
         _obstacles = null;
-        return result;
+        return new GridState(result, components);
+    }
+
+    /// <summary>
+    /// Labels each cell with its slope-walkable connected component id (undirected 8-neighbour graph over bits 0..7 of <paramref name="cells"/>), so
+    /// queries between disconnected components skip expanding the grid before falling back to an unrestricted search.
+    /// </summary>
+    static int[] ComputeComponents(ushort[] cells)
+    {
+        int total = Side * Side;
+        var components = new int[total];
+        var queue = new int[total];
+        int nextId = 0;
+
+        for (int i = 0; i < total; i++)
+        {
+            if (components[i] != 0) continue;
+
+            int id = ++nextId;
+            components[i] = id;
+            if ((cells[i] & 0xFF) == 0xFF) continue;
+
+            int head = 0, tail = 0;
+            queue[tail++] = i;
+            while (head < tail)
+            {
+                int cell = queue[head++];
+                ushort barred = cells[cell];
+                int cx = cell % Side, cz = cell / Side;
+
+                for (int k = 0; k < 8; k++)
+                {
+                    if ((barred & (1 << k)) != 0) continue;
+
+                    var (dx, dz) = Directions[k];
+                    int next = (cz + dz) * Side + cx + dx;
+                    if (components[next] != 0) continue;
+
+                    components[next] = id;
+                    queue[tail++] = next;
+                }
+            }
+        }
+
+        return components;
     }
 
     /// <summary>
@@ -388,7 +419,7 @@ public sealed class CoarseRoute
     /// <summary>
     /// Whether the segment a-b meets the convex polygon (either winding).
     /// </summary>
-    static bool Meets(Vector2 a, Vector2 b, Vector2[] hull)
+    internal static bool Meets(Vector2 a, Vector2 b, Vector2[] hull)
     {
         // Clip the segment's parameter range against each edge's half-plane.
         float area = 0;
@@ -449,37 +480,83 @@ public sealed class CoarseRoute
     /// A route from <paramref name="from"/> to <paramref name="to"/>: the points where it turns (X/Z, Y the terrain or the water surface), both ends
     /// included; empty when the goal cannot be reached over the terrain (or the search ran out).
     /// </summary>
-    public List<Vector3> Find(Vector3 from, Vector3 to, WaterCost water)
+    public List<Vector3> Find(Vector3 from, Vector3 to, WaterCost water) => Find(from, to, water, shut: null);
+
+    /// <summary>
+    /// As <see cref="Find(Vector3, Vector3, WaterCost)"/>, round the cells whose centre <paramref name="shut"/> says the walker cannot reach
+    /// (<see cref="ShutCost"/>; null: none).
+    /// </summary>
+    internal List<Vector3> Find(Vector3 from, Vector3 to, WaterCost water, Func<Vector3, bool>? shut) =>
+        Find(CellOf(from.Z) * Side + CellOf(from.X), CellOf(to.Z) * Side + CellOf(to.X), from, to, water, shut, extraBarred: null);
+
+    /// <summary>
+    /// As <see cref="Find(Vector3, Vector3, WaterCost, Func{Vector3, bool})"/>, from the cell <paramref name="start"/> to <paramref name="goal"/> with
+    /// additional direction bits in <paramref name="extraBarred"/> barred per cell (null: the grid as it is).
+    /// </summary>
+    internal List<Vector3> Find(int start, int goal, Vector3 from, Vector3 to, WaterCost water, Func<Vector3, bool>? shut,
+        IReadOnlyDictionary<int, byte>? extraBarred)
     {
-        // A goal the slope test cuts off (a narrow ramp the coarse grid smooths into a cliff) is still routed to, over every slope: the navmesh near
-        // the walker finds the real way up.
-        var route = Find(from, to, water, slopes: true);
-        return route.Count > 0 ? route : Find(from, to, water, slopes: false);
+        var grid = CurrentGrid;
+        var cells = grid.Cells;
+        int gx = goal % Side, gz = goal / Side;
+
+        var shutCells = shut is null ? null : new ShutCells(shut, _terrain);
+
+        // A goal the slope test cuts off (a narrow ramp the coarse grid smooths into a cliff) is still routed to, over the slopes at SteepCost: the
+        // navmesh near the walker finds the real way up. Checking slope components first skips expanding the whole grid when no slope-walkable path
+        // exists.
+        if (grid.Components[start] == grid.Components[goal])
+        {
+            var route = Find(cells, start, goal, gx, gz, from, to, water, slopes: true, shutCells, extraBarred);
+            if (route.Count > 0) return route;
+        }
+
+        return Find(cells, start, goal, gx, gz, from, to, water, slopes: false, shutCells, extraBarred);
     }
 
     /// <summary>
-    /// One search between the cells of <paramref name="from"/> and <paramref name="to"/>, with slope-barred steps kept closed when
-    /// <paramref name="slopes"/> is set: the route's turns, empty when the goal is not reached.
+    /// One search between <paramref name="start"/> and <paramref name="goal"/>, with slope-barred steps kept closed when <paramref name="slopes"/> is
+    /// set (else at <see cref="SteepCost"/>): the route's turns, empty when the goal is not reached.
     /// </summary>
-    List<Vector3> Find(Vector3 from, Vector3 to, WaterCost water, bool slopes)
+    List<Vector3> Find(ushort[] map, int start, int goal, int gx, int gz, Vector3 from, Vector3 to, WaterCost water, bool slopes,
+        ShutCells? shut, IReadOnlyDictionary<int, byte>? extraBarred)
     {
-        var map = Cells;
         var crossing = Combined(_crossings, _playerCrossings);
-        int sx = CellOf(from.X), sz = CellOf(from.Z), gx = CellOf(to.X), gz = CellOf(to.Z);
-        int start = sz * Side + sx, goal = gz * Side + gx;
         // By wet state 1..3, never below dry ground.
         Span<float> waterCost = [1, MathF.Max(1, water[1]), MathF.Max(1, water[2]), MathF.Max(1, water[3])];
-        var buffer = Vector2.Distance(new(from.X, from.Z), new(to.X, to.Z)) <= ShortSearch ? _shortSearch : _longSearch;
-        List<int>? cellsOnRoute;
-        lock (buffer)
+        var buffer = Vector2.Distance(new(from.X, from.Z), new(to.X, to.Z)) <= ShortSearch ? Acquire(_shortSearch) : AcquireLong();
+        try
         {
-            cellsOnRoute = SearchCells(buffer, start, goal, gx, gz, map, crossing, waterCost, slopes);
+            var cellsOnRoute = SearchCells(buffer, start, goal, gx, gz, map, crossing, waterCost, slopes, shut, extraBarred);
+            if (cellsOnRoute is null) return [];
+
+            cellsOnRoute.Reverse();
+            return Turns(from, to, cellsOnRoute, map, crossing, shut, extraBarred);
         }
+        finally
+        {
+            Monitor.Exit(buffer);
+        }
+    }
 
-        if (cellsOnRoute is null) return [];
+    /// <summary>
+    /// Acquires <paramref name="buffer"/>'s monitor lock and returns it.
+    /// </summary>
+    static SearchBuffer Acquire(SearchBuffer buffer)
+    {
+        Monitor.Enter(buffer);
+        return buffer;
+    }
 
-        cellsOnRoute.Reverse();
-        return Turns(from, to, cellsOnRoute, map, crossing, slopes);
+    /// <summary>
+    /// Acquires the first free long search buffer without blocking, or waits on the primary buffer when all are busy.
+    /// </summary>
+    SearchBuffer AcquireLong()
+    {
+        foreach (var candidate in _longSearches)
+            if (Monitor.TryEnter(candidate)) return candidate;
+
+        return Acquire(_longSearches[0]);
     }
 
     /// <summary>
@@ -487,10 +564,10 @@ public sealed class CoarseRoute
     /// reached.
     /// </summary>
     static List<int>? SearchCells(SearchBuffer b, int start, int goal, int gx, int gz, ushort[] map, byte[] crossing, Span<float> waterCost,
-        bool slopes)
+        bool slopes, ShutCells? shut, IReadOnlyDictionary<int, byte>? extraBarred)
     {
         int generation = b.Begin();
-        var open = new PriorityQueue<int, float>();
+        var open = b.Open;
         b.G[start] = 0;
         b.Parent[start] = -1;
         b.Stamp[start] = generation;
@@ -511,6 +588,7 @@ public sealed class CoarseRoute
             if (++expanded > MaxExpanded) break;
             SafePoint.Every(expanded);
             ushort flags = map[cell];
+            if (extraBarred is not null && extraBarred.TryGetValue(cell, out byte extra)) flags |= extra;
             ushort barred = slopes ? flags : Border(cx, cz);
             for (int k = 0; k < 8; k++)
             {
@@ -520,7 +598,13 @@ public sealed class CoarseRoute
                 float step = (k & 1) == 0 ? 1 : MathF.Sqrt(2);
                 // Half the step in each cell; water cells cost the water factor.
                 float cost = step * 0.5f * (waterCost[(flags >> WetShift) & 3] + waterCost[(map[next] >> WetShift) & 3]);
-                if ((crossing[cell] & (1 << k)) != 0) cost *= BuildingCost;
+
+                // The dearest of them, not their product: a way out that is all three would have the whole world searched for a way round first.
+                float hindrance = (crossing[cell] & (1 << k)) != 0 ? BuildingCost : 1;
+                if ((flags & (1 << k)) != 0) hindrance = MathF.Max(hindrance, SteepCost);
+                if (shut is not null && shut.Contains(next)) hindrance = MathF.Max(hindrance, ShutCost);
+                cost *= hindrance;
+
                 float gn = gc + cost;
                 if (b.Stamp[next] == generation && gn >= b.G[next]) continue;
                 b.Stamp[next] = generation;
@@ -532,7 +616,8 @@ public sealed class CoarseRoute
 
         if (!found) return null;
 
-        var cellsOnRoute = new List<int>();
+        var cellsOnRoute = b.Route;
+        cellsOnRoute.Clear();
         for (int c = goal; c >= 0; c = b.Parent[c]) cellsOnRoute.Add(c);
         return cellsOnRoute;
     }
@@ -540,7 +625,8 @@ public sealed class CoarseRoute
     /// <summary>
     /// The route's points: the cells where it turns, with the real ends on it, then smoothed.
     /// </summary>
-    List<Vector3> Turns(Vector3 from, Vector3 to, List<int> cellsOnRoute, ushort[] map, byte[] crossing, bool slopes)
+    List<Vector3> Turns(Vector3 from, Vector3 to, List<int> cellsOnRoute, ushort[] map, byte[] crossing, ShutCells? shut,
+        IReadOnlyDictionary<int, byte>? extraBarred)
     {
         // Keep only the cells where the route turns, then put the real ends on it.
         var route = new List<Vector3> { from };
@@ -554,7 +640,7 @@ public sealed class CoarseRoute
         }
 
         route.Add(to);
-        return Smooth(route, slopes ? map : null, crossing);
+        return Smooth(route, map, crossing, shut, extraBarred);
     }
 
     /// <summary>
@@ -573,16 +659,18 @@ public sealed class CoarseRoute
     }
 
     /// <summary>
-    /// Drops turning points the walker can skip: a straight line between the neighbours that crosses only open, dry cells and no building.
+    /// Drops turning points the walker can skip: a straight line between the neighbours that crosses only open, dry cells, no building and
+    /// none of the <paramref name="shut"/> cells.
     /// </summary>
-    static List<Vector3> Smooth(List<Vector3> route, ushort[]? map, byte[] crossing)
+    static List<Vector3> Smooth(List<Vector3> route, ushort[] map, byte[] crossing, ShutCells? shut,
+        IReadOnlyDictionary<int, byte>? extraBarred)
     {
-        if (route.Count <= 2 || map is null) return route;
+        if (route.Count <= 2) return route;
         var result = new List<Vector3> { route[0] };
         int anchor = 0;
         for (int i = 2; i < route.Count; i++)
         {
-            if (Clear(route[anchor], route[i], map, crossing)) continue;
+            if (Clear(route[anchor], route[i], map, crossing, shut, extraBarred)) continue;
             result.Add(route[i - 1]);
             anchor = i - 1;
         }
@@ -591,9 +679,10 @@ public sealed class CoarseRoute
     }
 
     /// <summary>
-    /// Whether the straight line steps only between neighbouring dry cells without a barred step or a building crossing (walked cell by cell).
+    /// Whether the straight line steps only between neighbouring dry cells without a barred step, a building crossing or a
+    /// <paramref name="shut"/> cell (walked cell by cell).
     /// </summary>
-    static bool Clear(Vector3 a, Vector3 b, ushort[] map, byte[] crossing)
+    static bool Clear(Vector3 a, Vector3 b, ushort[] map, byte[] crossing, ShutCells? shut, IReadOnlyDictionary<int, byte>? extraBarred)
     {
         int x = CellOf(a.X), z = CellOf(a.Z), tx = CellOf(b.X), tz = CellOf(b.Z);
         float length = Vector2.Distance(new(a.X, a.Z), new(b.X, b.Z));
@@ -605,13 +694,44 @@ public sealed class CoarseRoute
             if (nx == x && nz == z) continue;
             int k = Array.IndexOf(Directions, (Math.Sign(nx - x), Math.Sign(nz - z)));
             if (Math.Abs(nx - x) > 1 || Math.Abs(nz - z) > 1 || k < 0) return false;
-            if ((map[z * Side + x] & (1 << k)) != 0 || (crossing[z * Side + x] & (1 << k)) != 0
-                || (map[nz * Side + nx] & Water) != 0)
+            int fromCell = z * Side + x;
+            ushort cellFlags = map[fromCell];
+            if (extraBarred is not null && extraBarred.TryGetValue(fromCell, out byte extra)) cellFlags |= extra;
+            if ((cellFlags & (1 << k)) != 0 || (crossing[fromCell] & (1 << k)) != 0
+                || (map[nz * Side + nx] & Water) != 0 || shut?.Contains(nz * Side + nx) == true)
                 return false;
             (x, z) = (nx, nz);
         }
         return x == tx && z == tz;
     }
+
+    /// <summary>
+    /// The cells one search is told the walker cannot reach, each asked about once.
+    /// </summary>
+    sealed class ShutCells(Func<Vector3, bool> shut, Func<float, float, float> terrain)
+    {
+        /// <summary>
+        /// The answers so far by cell.
+        /// </summary>
+        readonly Dictionary<int, bool> _known = [];
+
+        /// <summary>
+        /// Whether the walker cannot reach <paramref name="cell"/>.
+        /// </summary>
+        public bool Contains(int cell)
+        {
+            if (_known.TryGetValue(cell, out bool known)) return known;
+
+            var centre = Centre(cell % Side, cell / Side);
+            var ground = new Vector3(centre.X, MathF.Max(terrain(centre.X, centre.Y), WorldWater.Height), centre.Y);
+            return _known[cell] = shut(ground);
+        }
+    }
+
+    /// <summary>
+    /// Immutable grid snapshot pairing cell slope/water flags with slope-walkable connected component ids.
+    /// </summary>
+    sealed record GridState(ushort[] Cells, int[] Components);
 
     /// <summary>
     /// One search's working arrays over the whole grid, allocated by its first search (about 28 MB) and kept; one search at a time.
@@ -631,17 +751,27 @@ public sealed class CoarseRoute
         /// </summary>
         public int[] Stamp { get; private set; } = [];
         /// <summary>
+        /// The open queue reused between searches on this buffer.
+        /// </summary>
+        public PriorityQueue<int, float> Open { get; } = new();
+        /// <summary>
+        /// The traced route cell list reused between searches on this buffer.
+        /// </summary>
+        public List<int> Route { get; } = [];
+        /// <summary>
         /// The current search's generation in <see cref="Stamp"/>; at <see cref="int.MaxValue"/> the stamps are cleared and it starts again at 1.
         /// </summary>
         int _generation;
 
         /// <summary>
-        /// Starts a search: allocates the arrays on first use and returns the new generation.
+        /// Starts a search: allocates the arrays on first use, clears the open queue and route scratch, and returns the new generation.
         /// </summary>
         public int Begin()
         {
             if (G.Length == 0) (G, Parent, Stamp) = (new float[Side * Side], new int[Side * Side], new int[Side * Side]);
 
+            Open.Clear();
+            Route.Clear();
             if (++_generation == int.MaxValue)
             {
                 Array.Clear(Stamp);

@@ -43,21 +43,53 @@ sealed class GroundItemSync(GameHost host)
     readonly List<int> _gone = [];
 
     /// <summary>
+    /// Headless placement changes in snapshot order. Outside the diff a landing is applied immediately.
+    /// </summary>
+    readonly List<(string Key, BuildingPlacement? Placement)> _changes = [];
+
+    /// <summary>
+    /// Whether the current diff can batch placements.
+    /// </summary>
+    bool _batch;
+
+    /// <summary>
     /// A ground item's runtime placement key: the renderer's ground prefix and its id.
     /// </summary>
-    static string GroundId(int id) =>
+    internal static string GroundId(int id) =>
         Rendering.Objects.WorldObjectRenderer.GroundKeyPrefix + id.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+    /// <summary>
+    /// Hides ground item <paramref name="id"/> using its already-cached pose key when present to avoid per-frame string allocations.
+    /// </summary>
+    internal void HideGroundKey(int id) => HiddenGroundKeys.Add(_groundPoses.TryGetValue(id, out var pose) ? pose.Key : GroundId(id));
 
     /// <summary>
     /// Once a frame with <see cref="BuildingSync.UpdateBuildings"/>, after a new world's runtime placements were cleared.
     /// </summary>
     internal void UpdateGroundItems(WorldSnapshot snapshot)
     {
-        host.Session.GroundItemLimit = host.Config.GroundItemLimit;   // the setting, applied at the next drop
         if (snapshot.GroundItemsRevision == _groundRevision) return;
         _groundRevision = snapshot.GroundItemsRevision;
+        var headless = host.ObjectSpace as Rendering.Objects.HeadlessObjects;
+        _batch = headless is not null;
+        try
+        {
+            Diff(snapshot.GroundItems);
+            headless?.UpdateGround(_changes);
+        }
+        finally
+        {
+            _changes.Clear();
+            _batch = false;
+        }
+    }
+
+    /// <summary>
+    /// Remove missing items before laying additions and moves.
+    /// </summary>
+    void Diff(IReadOnlyList<GroundItemSnapshot> items)
+    {
         _current.Clear();
-        var items = snapshot.GroundItems;
         for (int i = 0; i < items.Count; i++) _current.Add(items[i].Id);
         _gone.Clear();
         foreach (int id in _shownGround)
@@ -68,7 +100,7 @@ sealed class GroundItemSync(GameHost host)
         for (int i = 0; i < _gone.Count; i++)
         {
             int id = _gone[i];
-            host.ObjectSpace?.RemoveRuntime(GroundId(id));
+            RemoveGround(id);
             _shownGround.Remove(id);
             host.Debris.Falls.RemoveAll(f => f.Ground.Id == id);
             host.Debris.RestLimbs.Remove(id);
@@ -102,7 +134,7 @@ sealed class GroundItemSync(GameHost host)
     void ShowMoved(GroundItemSnapshot g, Quaternion first)
     {
         _groundAt[g.Id] = (g.Position, g.Rotation, first);
-        host.ObjectSpace?.RemoveRuntime(GroundId(g.Id));
+        RemoveGround(g.Id);
         if (host.Debris.Falls.Count > 0) host.Debris.Falls.RemoveAll(f => f.Ground.Id == g.Id);
         host.Debris.RestLimbs.Remove(g.Id);
         if (!g.Dropped)
@@ -158,9 +190,28 @@ sealed class GroundItemSync(GameHost host)
     /// <summary>
     /// The placement of a ground item: its record's mesh at its place, turned by <paramref name="rotation"/> and set at height <paramref name="y"/>.
     /// </summary>
-    internal void ShowGround(GroundItemSnapshot g, Quaternion rotation, float y) =>
-        host.ObjectSpace?.AddRuntime(new BuildingPlacement(WorldLayout.ZoneOf(g.Position.X, g.Position.Z), GroundId(g.Id), g.Record, g.Position,
-            rotation, null, y) { Key = GroundId(g.Id), ItemMaterial = g.Material });
+    internal void ShowGround(GroundItemSnapshot g, Quaternion rotation, float y)
+    {
+        string key = GroundId(g.Id);
+        var placement = new BuildingPlacement(WorldLayout.ZoneOf(g.Position.X, g.Position.Z), key, g.Record, g.Position, rotation, null, y)
+        {
+            Key = key,
+            ItemMaterial = g.Material,
+        };
+
+        if (_batch) _changes.Add((key, placement));
+        else host.ObjectSpace?.AddRuntime(placement);
+    }
+
+    /// <summary>
+    /// Drop an item's old placement, preserving the order of removals and additions.
+    /// </summary>
+    void RemoveGround(int id)
+    {
+        string key = GroundId(id);
+        if (_batch) _changes.Add((key, null));
+        else host.ObjectSpace?.RemoveRuntime(key);
+    }
 
     /// <summary>
     /// Drops every shown ground item, falling limb, limb at rest and pose (a new world) and diffs the next snapshot afresh.
@@ -372,8 +423,7 @@ sealed class GroundItemSync(GameHost host)
     /// </summary>
     internal void UpdateGroundVisibility()
     {
-        if (HiddenGround.Count > 0) HiddenGround.Clear();
-        if (HiddenGroundKeys.Count > 0) HiddenGroundKeys.Clear();
+        ClearHiddenGround();
         bool closedHide = Rendering.Objects.ClosedBuildings.HideInside;
         if (host.Interiors.InteriorFloors.Count == 0 && host.Interiors.Carriers.Hidden.Count == 0 && !closedHide) return;
 
@@ -395,9 +445,34 @@ sealed class GroundItemSync(GameHost host)
         }
     }
 
+    /// <summary>
+    /// In place of <see cref="UpdateGroundVisibility"/> while nothing looks (<see cref="InteriorView.UpdateInteriorView"/>): no ground item is
+    /// hidden, and the closed-building answers kept are dropped so the next frame that looks asks afresh. The drawn poses (<see cref="DrawnPose"/>,
+    /// what a save writes) are <see cref="UpdateGroundItems"/>'s and stay.
+    /// </summary>
+    internal void ForgetGroundVisibility()
+    {
+        ClearHiddenGround();
+        _groundCover.Clear();
+    }
+
+    /// <summary>
+    /// Empties <see cref="HiddenGround"/> and <see cref="HiddenGroundKeys"/>.
+    /// </summary>
+    void ClearHiddenGround()
+    {
+        if (HiddenGround.Count > 0) HiddenGround.Clear();
+        if (HiddenGroundKeys.Count > 0) HiddenGroundKeys.Clear();
+    }
+
     #endregion
 
     #region Picking
+
+    /// <summary>
+    /// The wrapped box including its lid and bow.
+    /// </summary>
+    static readonly IReadOnlyList<(Vector3[] Vertices, int[] Indices)> GiftBox = Box(new(-1.7f, 0, -1.7f), new(1.7f, 3.4f, 1.7f));
 
     /// <summary>
     /// Each record's collision mesh for <see cref="GroundShape"/>, by record and whether its physics file is used; read once.
@@ -427,6 +502,9 @@ sealed class GroundItemSync(GameHost host)
     /// </summary>
     internal (IReadOnlyList<(Vector3[] Vertices, int[] Indices)> Mesh, Vector3 At, Quaternion Rotation)? GroundShape(GroundItemSnapshot g)
     {
+        if (Rendering.Overlays.ChristmasScene.Wrapped(g, host.Session))
+            return (GiftBox, g.Position, Rendering.Overlays.ChristmasScene.GiftRotation(g.Id));
+
         if (!_groundPoses.TryGetValue(g.Id, out var pose) || GroundCollisionOf(g.Record) is not { } collision) return null;
         bool file = collision.Xml is not null && (collision.Weapon || g.Fall is not null);
         if (!_groundShapes.TryGetValue((g.Record, file), out var mesh))

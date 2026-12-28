@@ -130,6 +130,7 @@ public static class CommandTable
         new(62, typeof(Player.SquadAiCommand), CommandAccess.Seat),
         new(63, typeof(Player.SquadFormationCommand), CommandAccess.Seat),
         new(64, typeof(Player.RenameFactionCommand), CommandAccess.Seat),
+        new(299, typeof(Player.SetFactionTagCommand), CommandAccess.Seat),
         new(216, typeof(Player.SetFactionColourCommand), CommandAccess.Seat),
 
         // Items, inventories, trade and conversations
@@ -220,6 +221,12 @@ public static class CommandTable
         new(131, typeof(Factions.FoundClanCommand), CommandAccess.Host),
         new(132, typeof(Editing.FinishCreation), CommandAccess.Seat),
         new(203, typeof(SeatFactionCommand), CommandAccess.Host),
+        new(281, typeof(RecoverOwnershipCommand), CommandAccess.Host),
+        new(295, typeof(Factions.OperatorKickCommand), CommandAccess.Host),
+        new(296, typeof(Factions.OperatorRenameCommand), CommandAccess.Host),
+        new(297, typeof(Factions.OperatorCoalitionCommand), CommandAccess.Host),
+        new(304, typeof(Factions.OperatorRebindCommand), CommandAccess.Host),
+        new(305, typeof(Factions.OperatorAddMemberCommand), CommandAccess.Host),
 
         // War and peace between human factions
         new(204, typeof(Factions.DeclareWarCommand), CommandAccess.Seat),
@@ -235,7 +242,7 @@ public static class CommandTable
 
         // World-wide state a server derives from its seats
         new(133, typeof(Bodies.CameraViewCommand), CommandAccess.World),
-        new(134, typeof(Construction.BuildModeClosed), CommandAccess.World),
+        new(134, typeof(Construction.BuildModeClosed), CommandAccess.Seat),
 
         // The simulation's own commands (deferred by its systems, the navmesh, dialogue effects)
         new(135, typeof(Dialogue.DialogueEvent), CommandAccess.Server),
@@ -251,6 +258,13 @@ public static class CommandTable
         new(145, typeof(Scripting.ScriptGiveItems), CommandAccess.Server),
         new(146, typeof(Scripting.ScriptRemoveItems), CommandAccess.Server),
         new(147, typeof(Scripting.ScriptSetBlood), CommandAccess.Server),
+        new(276, typeof(Scripting.ScriptSetAppearance), CommandAccess.Server),
+        new(277, typeof(Scripting.ScriptSetRace), CommandAccess.Server),
+        new(278, typeof(Scripting.ScriptSetStat), CommandAccess.Server),
+        new(279, typeof(Scripting.ScriptSetPartHealth), CommandAccess.Server),
+        new(283, typeof(Scripting.ScriptRename), CommandAccess.Server),
+        new(284, typeof(Scripting.ScriptSetKnockoutTimer), CommandAccess.Server),
+        new(285, typeof(Scripting.ScriptSpawnCharacter), CommandAccess.Server),
 
         // The code-mod API (no interface sends them)
         new(148, typeof(Ai.SetSquadAutonomy), CommandAccess.Mod),
@@ -296,6 +310,7 @@ public static class CommandTable
         new(184, typeof(DebugPlaceBuilding), CommandAccess.Debug),
         new(185, typeof(DebugPlaceItem), CommandAccess.Debug),
         new(186, typeof(Construction.DebugPlacePlayerBuildings), CommandAccess.Debug),
+        new(306, typeof(Construction.DebugMoveBuilding), CommandAccess.Debug),
         new(187, typeof(DebugPutItem), CommandAccess.Debug),
         new(188, typeof(DebugRecruit), CommandAccess.Debug),
         new(189, typeof(Construction.DebugRemovePlayerBuilding), CommandAccess.Debug),
@@ -320,8 +335,16 @@ public static class CommandTable
         new(244, typeof(DebugDiscoverTowns), CommandAccess.Debug),
         new(246, typeof(DebugFreeBuild), CommandAccess.Debug),
         new(268, typeof(DebugClearCorpses), CommandAccess.Debug),
+        new(301, typeof(DebugClearItems), CommandAccess.Debug),
         new(269, typeof(DebugHideName), CommandAccess.Debug),
         new(270, typeof(DebugControlNpcs), CommandAccess.Debug),
+        new(282, typeof(DebugSetWeather), CommandAccess.Debug),
+        new(293, typeof(DebugResetPopulation), CommandAccess.Debug),
+        new(291, typeof(DebugPutTown), CommandAccess.Debug),
+        new(292, typeof(DebugRemoveTown), CommandAccess.Debug),
+        new(294, typeof(DebugSetRoads), CommandAccess.Debug),
+        new(307, typeof(Ground.DebugSetMapFeatureZones), CommandAccess.Debug),
+        new(308, typeof(Ground.DebugSetFogVolumes), CommandAccess.Debug),
 
         // Alliances, outpost trade visibility, shop orders, and map pins
         new(217, typeof(Factions.OfferAllianceCommand), CommandAccess.Seat),
@@ -333,6 +356,7 @@ public static class CommandTable
         new(223, typeof(Player.UpdateMapPinCommand), CommandAccess.Seat),
         new(224, typeof(Player.UnstuckCommand), CommandAccess.Seat),
         new(227, typeof(Construction.ListHouseForSaleCommand), CommandAccess.Seat),
+        new(298, typeof(Construction.ReturnHouseCommand), CommandAccess.Seat),
         new(228, typeof(Construction.BuyListedHouseCommand), CommandAccess.Seat),
         new(229, typeof(Construction.HouseReclaimCommand), CommandAccess.Seat),
         new(230, typeof(Construction.HouseReclaimCancelCommand), CommandAccess.Seat),
@@ -368,6 +392,20 @@ public static class CommandTable
         new(265, typeof(Factions.WarRespondJoinCommand), CommandAccess.Seat),
         new(266, typeof(Factions.WarOfferPeaceCommand), CommandAccess.Seat),
         new(267, typeof(Factions.WarRespondPeaceCommand), CommandAccess.Seat),
+        new(271, typeof(Factions.CoalitionWithdrawInviteCommand), CommandAccess.Seat),
+        new(272, typeof(Factions.TransferOwnershipCommand), CommandAccess.Seat),
+        new(273, typeof(Factions.ClanKickCommand), CommandAccess.Seat),
+        new(274, typeof(Factions.ClanWithdrawInviteCommand), CommandAccess.Seat),
+        new(275, typeof(Combat.SparCommand), CommandAccess.Seat),
+        new(280, typeof(Items.SetItemDye), CommandAccess.Seat),
+        new(286, typeof(Construction.SetTownAllyBuildAccess), CommandAccess.Seat),
+        new(287, typeof(DebugChristmas), CommandAccess.Debug),
+        new(288, typeof(ChristmasCostume), CommandAccess.Seat),
+        new(289, typeof(Ground.SetMapOrigin), CommandAccess.Mod),
+        new(290, typeof(Items.SetHeadgearHair), CommandAccess.Seat),
+        new(300, typeof(Construction.DismantleStashCommand), CommandAccess.Seat),
+        new(302, typeof(Production.AdjustCraftBill), CommandAccess.Seat),
+        new(303, typeof(Production.EditCraftBill), CommandAccess.Seat),
     ];
 
     /// <summary>

@@ -143,7 +143,8 @@ public sealed partial class CarrySystem
 
     /// <summary>
     /// Gives the stealth knock-out order to the first of the order's attackers (the selection's order) that can run it, so the chance the interface
-    /// showed is the one rolled; nothing when the target cannot be knocked out.
+    /// showed is the one rolled; nothing when the target cannot be knocked out. Clicking again on the same target while already running its stealth
+    /// knock-out keeps the running task untouched instead of restarting the swing (<c>FUN_1405c6ec0</c>, #3719).
     /// </summary>
     void BeginKnockOut(World world, StealthKoOrder order)
     {
@@ -155,6 +156,16 @@ public sealed partial class CarrySystem
         foreach (var id in world.Ordered(order, order.Attackers))
             if (table.TryResolveNext(id, out int attacker) && PlayerOrders.CanRun(world, attacker, entry).CanRun)
             {
+                if (!order.Queued && table.Next[attacker].Task == (byte)CharacterTask.StealthKo
+                    && table.Cold(attacker) is { } cold && cold.CarryTarget == order.Target
+                    && cold.OrderQueue.Front is { Row: Meitou.Data.Gameplay.Ai.TaskType.StealthKnockout, Started: true } front
+                    && front.Target == order.Target)
+                {
+                    cold.OrderQueue.ClearAfterFront();
+                    PlayerOrders.ClearSecond(cold);
+                    return;
+                }
+
                 PlayerOrders.Give(world, attacker, entry, order.Queued);
                 return;
             }
@@ -169,7 +180,9 @@ public sealed partial class CarrySystem
     /// <summary>
     /// Where the attacker walks (<c>Task_StealthKO</c> <c>FUN_14034cd80</c>, <b>Verified</b>): the point behind the target, or, for a target in a bed
     /// or imprisoned, that building's position marker nearest the attacker on its floor (<see cref="Locks.FixtureRegistry.FloorMarker"/>: the
-    /// nearest use node with a floor beside it, else its marker); with the height of the floor walked to.
+    /// nearest use node with a floor beside it, else its marker); with the height of the floor walked to. When the exact point behind a seated or
+    /// backed-up target lies off the walkable surface (e.g. inside a throne backrest), falls back to the nearest walkable spot behind the obstacle on
+    /// the same floor and building (#3719).
     /// </summary>
     static Vector3 KnockoutGoal(World world, CharacterCold target, in CharacterHot targetHot, in CharacterHot attacker)
     {
@@ -177,7 +190,38 @@ public sealed partial class CarrySystem
             && world.Fixtures.FloorMarker(id, attacker.Position, world.Walkability, world.GameHours) is { } marker) return marker;
 
         var behind = Behind(targetHot);
-        return new Vector3(behind.X, targetHot.Position.Y, behind.Y);
+        if (world.Walkability.IsOnSurface(behind.X, behind.Y, targetHot.Position.Y))
+            return new Vector3(behind.X, targetHot.Position.Y, behind.Y);
+
+        return BlockedBehindGoal(world, targetHot) ?? new Vector3(behind.X, targetHot.Position.Y, behind.Y);
+    }
+
+    /// <summary>
+    /// Finds the closest walkable point behind <paramref name="targetHot"/> on the same floor and building when <see cref="Behind"/> is blocked by a
+    /// chair, throne or obstacle, probing straight back and rear ±30°/±60° arcs up to 24 units.
+    /// </summary>
+    static Vector3? BlockedBehindGoal(World world, in CharacterHot targetHot)
+    {
+        var pos = targetHot.Position;
+        string? building = Ai.DestinationAccess.BuildingAt(world, pos);
+        ReadOnlySpan<float> angles = [0f, 0.5235988f, -0.5235988f, 1.0471976f, -1.0471976f];
+
+        for (float dist = 4f; dist <= 24f; dist += 4f)
+        {
+            foreach (float offset in angles)
+            {
+                float yaw = targetHot.Yaw + offset;
+                float px = pos.X - StrictMathF.Sin(yaw) * dist;
+                float pz = pos.Z - StrictMathF.Cos(yaw) * dist;
+                if (!world.Walkability.TryStand(px, pz, pos.Y, out float py)) continue;
+                if (MathF.Abs(py - pos.Y) > MovementSystem.FloorSlack || !world.Walkability.IsOnSurface(px, pz, py)) continue;
+
+                var probe = new Vector3(px, py, pz);
+                if (Ai.DestinationAccess.BuildingAt(world, probe) == building) return probe;
+            }
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -205,7 +249,7 @@ public sealed partial class CarrySystem
         var table = world.Characters;
         var next = table.Next;
         float dt = world.TickSeconds;
-        for (int i = 0; i < table.HighWater; i++)
+        foreach (int i in table.TaskSlots(CharacterTask.StealthKo))
         {
             ref var n = ref next[i];
             if (!n.Alive || n.Task != (byte)CharacterTask.StealthKo) continue;
@@ -219,6 +263,7 @@ public sealed partial class CarrySystem
                 End(world, i);
                 continue;
             }
+
             var aim = KnockoutGoal(world, target, next[t], n);
             var goal = new Vector2(aim.X, aim.Z);
             bool sameFloor = MathF.Abs(n.Position.Y - aim.Y) <= MovementSystem.FloorSlack;   // not swung at through a floor (#292)
@@ -323,7 +368,7 @@ public sealed partial class CarrySystem
 
     /// <summary>
     /// Evaluates the live stealth knock-out chance and whether the target is aware of the attacker (shared by <see cref="StealthKoChance(World,
-    /// AggroSystem?, int, int, bool)"/> and <see cref="Strike"/>).
+    /// AggroSystem?, int, int, bool)"/> and <see cref="Strike"/>). 0 against a boss the server keeps from it (<see cref="BossImmune"/>).
     /// </summary>
     static (float Chance, bool Aware) EvaluateChance(World world, AggroSystem? aggro, int attacker, int target, bool published = false)
     {
@@ -337,8 +382,19 @@ public sealed partial class CarrySystem
         bool heard = TargetHears(aggro, table, target, attacker, published);
         bool aware = TargetAware(world, aggro, target, attacker, heard);
         bool noticed = targetCold.InCombat && aware && aggro?.Unseen(table, attackerId) == false;
+        if (BossImmune(world, target)) return (0, aware);
+
         return (StealthKoChance(attackerCold, targetCold, spotted, heard, noticed), aware);
     }
+
+    /// <summary>
+    /// The server's no boss assassination (<see cref="World.NoBossAssassination"/>; Meitou, docs/simulation.md "No boss assassination"): whether
+    /// the character in <paramref name="target"/> is a boss (<see cref="Factions.UniqueCharacters.IsBoss"/>) no player plays, against which the
+    /// stealth knock-out (<see cref="EvaluateChance"/>) and the kidnap of one that is not down (<see cref="KidnapChance(World, int, int)"/>)
+    /// have no chance. The one place the rule is asked: the rolls and the interface's figures read it.
+    /// </summary>
+    public static bool BossImmune(World world, int target) =>
+        world.NoBossAssassination && world.IsNpcBoss(target);
 
     /// <summary>
     /// <see cref="TargetSees"/> with this system's senses.
@@ -387,6 +443,7 @@ public sealed partial class CarrySystem
             }
             Strike(world, table, i, t);
         }
+
         if (cold.LiftTime >= KnockoutDoneAt * length) End(world, i);
     }
 

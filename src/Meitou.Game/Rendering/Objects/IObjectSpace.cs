@@ -57,6 +57,12 @@ interface IObjectSpace
     InteriorVolume? InteriorFor(string placementId, bool ruins = false);
 
     /// <summary>
+    /// The loaded volume of the building named by <paramref name="parent"/> (a site id or a level building's bare instance id), nearest to
+    /// <paramref name="near"/>; or null.
+    /// </summary>
+    InteriorVolume? ContainerFor(string parent, Vector3 near);
+
+    /// <summary>
     /// The GroundType of the building floor under <paramref name="feet"/> (its interior material when <paramref name="inside"/>), or -1.
     /// </summary>
     int FloorMaterialUnder(Vector3 feet, bool inside);
@@ -106,6 +112,11 @@ interface IObjectSpace
     /// The level editor cleared a level-data building (<paramref name="on"/> false: put it back).
     /// </summary>
     void SetCleared(BuildingPlacement placement, bool on);
+
+    /// <summary>
+    /// The map features of a zone changed (the level editor): the zone is laid out again.
+    /// </summary>
+    void FeaturesChanged(ZoneCoordinate zone);
 
     /// <summary>
     /// Forgets every runtime building (a loaded save replaces the world).

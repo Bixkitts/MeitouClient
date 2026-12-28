@@ -107,7 +107,8 @@ not the game speed, so the camera works while the game is paused. Several inputs
   Large Dock Wreck02, 1193 for Flats Lagoon's Lagoon Platform, 216 of 7819 floor buildings past 400, **Verified** by making every placement's floors;
   zones searched within 2100) are the pivot's ground, a ruin's on its `destroyed collision` as the game's ray meets it ([collision](collision.md);
   without them close zoom put the eye inside a ruin's raised base, issue #483), and a building in the interior view's parts up to the viewed
-  floor (others stay at floor 0, the +0x330 re-cast read as "not the viewed building"); the highest at the point, without the 3000 cap, the sweep
+  floor (others stay at floor 0, the +0x330 re-cast read as "not the viewed building"); the highest upward-facing triangle at the point
+  (the ray goes through a face turned down, [collision](collision.md#rays-and-back-faces)), without the 3000 cap, the sweep
   or the eye's lowering ray. Engine: viewing a negative (basement) floor of an opened building, the pivot's ground is that building's floor
   (stairs included, buried map features ignored), so the pivot descends below the surrounding terrain while the eye stays above the terrain or
   sea under it (`CameraRig.BasementFloors`, `StrategyCamera.InBasement`). Engine: the eye keeps above those floors too (the game's eye sank
@@ -137,7 +138,7 @@ not the game speed, so the camera works while the game is paused. Several inputs
   with no ground smoothing; the eye clearance still lifts it. Panning, `focus_char` and the free camera clear it; zoom and turn keep it.
   While tracking, the pointer at an edge turns the camera instead of panning (**Observed**: x edge ∓3 yaw input, y edge ∓1 tilt input
   per frame). Edge scrolling is also suppressed after some events until the pointer moves right (a quirk, **Observed**).
-- **Whom the camera tracks** (**Verified**, `FUN_1406b0f90` mode 1 asks the handle's object for its position through vtable `+0x40`, which for a character is `FUN_1405ce680`): a character in a bed or cage (`+0x2f8` set) answers its bed's or cage's position, a **carried** one (`+0x3d4`) answers its **carrier's** position (the carrier handle at `+0x388`, resolved and asked the same way, so a chain of carriers ends at the first one carried by no one), and only otherwise its own (the ragdoll root body's or `+0x48`). So following or centring on a knocked-out character that someone carries keeps the camera on the carrier, at the carrier's position + 10, never on the body on the shoulder (its drawn offset is not used). Meitou: `CharacterFeed.Tracked` / `PlayerInterface.Carrier` for follow, centre (F, portrait), flights and the followed floor; the bed and cage case is not modelled (the body keeps its own place there).
+- **Whom the camera tracks** (**Verified**, `FUN_1406b0f90` mode 1 asks the handle's object for its position through vtable `+0x40`, which for a character is `FUN_1405ce680`): a character in a bed or cage (`+0x2f8` set) answers its bed's or cage's position, a **carried** one (`+0x3d4`) answers its **carrier's** position (the carrier handle at `+0x388`, resolved and asked the same way, so a chain of carriers ends at the first one carried by no one), and only otherwise its own (the ragdoll root body's or `+0x48`). So following or centring on a knocked-out character that someone carries keeps the camera on the carrier, at the carrier's position + 10, never on the body on the shoulder (its drawn offset is not used). Meitou: `CharacterFeed.Tracked` / `PlayerInterface.Carrier` for follow, centre (F, portrait), flights and the followed floor, and `CharacterFeed.TrackedPosition` / `BedPositionNear` resolves a character in bed to its bed's position (rather than the side use node); cages keep the body's own place.
 - The save's `CAMERA` record keeps the pivot position and orientation, the boom and the tracked handle ([saved camera](#saved-camera)).
 
 ## Leash
@@ -183,8 +184,9 @@ A code mod may limit the strategy camera's pivot, pitch and boom (`ModFrame.Came
 [modding](../modding.md#interior-view-and-camera)).
 
 `StrategyCamera` implements the step above in frames of 1/60 s (a 30 Hz control tick runs two), including edge scrolling (the
-host passes the pointer's place in the window, from Windows, only while the window is in front and nothing else uses the pointer;
-the Controls settings toggle, first taken from the install's `Edge scrolling`, turns it off).
+host passes the pointer's place in the window, from Windows or, on macOS and Linux, from GLFW, only while the window is in front, the
+pointer is over it and nothing else uses the pointer (engine choice on Linux: not over another window that covers the game's); the
+Controls settings toggle, first taken from the install's `Edge scrolling`, turns it off).
 The turn and tilt averaging counts its 20 frames in drawn frames, as the game's does, while the step stays 1/60 s (so the mouse's turn per
 pixel does not change with the frame rate): a step spanning n drawn frames weighs its samples 1, aⁿ, a²ⁿ, ... over 20 / n samples
 (`StrategyCamera.FramesPerStep`, the host's smoothed frame time). Engine choices: a frame rate under 60 averages as 60 does, and the
@@ -196,8 +198,9 @@ overshoots by up to one step); the eye is never left below the clearance by the 
 follows the character; the host draws the character's smoothed position + 10 as the target and then lifts it until the eye clears the
 ground by the same clearance, as it does for the squad tour's arcs, [viewer.md](../viewer.md#squad-tour)); rotating pins the pointer as the game does (put back after every move, no
 marker drawn); `mouse_rotate` is the middle button or Ctrl (Ctrl+right click is also Meitou's carry binding); the free camera keeps its own
-engine feel (the mouse turns the view without a button held, the pointer pinned; photo mode keeps the drag; look turns ease in and out with `CameraSettings.Smoothing`; its Q/E turn the view left/right as named, not as the strategy camera's; base speed is fixed at `CameraSettings.FreeSpeed` rather than height-scaled, and each wheel notch scales it by 2^(1/4), 1/16 to
-16 times, so scrolling back always reaches 100%; a label shows the speed for 3 s after a change; Shift does not boost it). The sea height clamps the camera's ground
+engine feel (the mouse turns the view without a button held, the pointer pinned; photo mode keeps the drag; look turns ease in and out with `CameraSettings.Smoothing`; its Q/E turn the view left/right as named, not as the strategy camera's; base speed is fixed at `CameraSettings.FreeSpeed`).
+The wheel doubles speed every four notches from 1/16× up to 1000%, then every two notches up to 5000%. Scrolling back retraces the same steps.
+The label shows the wheel setting for 3 s after a change. Holding either Shift doubles flight speed on top of that setting (up to 10000%). The sea height clamps the camera's ground
 (**Observed**: the water node's height is the water height, 100). The settings above are constants of `CameraSettings`, not read
 from `settings.cfg`; `.`/`,` are no longer the time-step keys (they tilt, as in the game).
 **Follow camera offset** (Meitou, optional: Advanced → Follow camera offset, `UserConfig.FollowCameraOffset`, default off; the game has none;

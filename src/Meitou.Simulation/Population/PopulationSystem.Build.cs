@@ -214,12 +214,13 @@ public sealed partial class PopulationSystem
 
     /// <summary>
     /// One squad: its plan from the factory (cut to <paramref name="cap"/> members when above 0, a code mod's spawn) and a rolled look for every
-    /// human member. Pure given its arguments (any thread).
+    /// human member. <paramref name="states"/>: the world states it is gated by (null: <see cref="States"/>). Pure given its arguments (any thread).
     /// </summary>
     BuiltSquad? BuildOne(SquadTemplate template, int townFactionIndex, FactionData? townFaction, ulong key, ulong seed, Vector2 position,
-        int cap = 0, SpawnOptions? spawnOverrides = null, int siteIndex = -1, SpawnCustomizers? customizers = null, long tick = 0)
+        int cap = 0, SpawnOptions? spawnOverrides = null, int siteIndex = -1, SpawnCustomizers? customizers = null, long tick = 0,
+        SquadPlan? residentPlan = null, IWorldStates? states = null)
     {
-        var plan = SquadFactory.Plan(_data.Db, template, _settings.SquadSizeMultiplier, seed, key, States).Capped(cap);
+        var plan = residentPlan ?? SquadFactory.Plan(_data.Db, template, _settings.SquadSizeMultiplier, seed, key, states ?? States).Capped(cap);
         if (plan.TotalMembers == 0) return null;
 
         // The squad's own faction (its template's) wins over the town's (section 4); its members' races are drawn from it, not from the town's
@@ -244,7 +245,7 @@ public sealed partial class PopulationSystem
     /// A random walkable spot within the town's placement radius (<see cref="PopulationSettings.PlacementRadiusShare"/> of its radius), tried 12
     /// times; the town's position when none is walkable.
     /// </summary>
-    Vector2 Place(TownSite site, ulong seed, ulong key, IWalkability walk)
+    internal Vector2 Place(TownSite site, ulong seed, ulong key, IWalkability walk)
     {
         float radius = site.Town.SizeRadius * site.Town.TownRadiusMult * _settings.PlacementRadiusShare;
         var centre = new Vector2(site.Position.X, site.Position.Z);

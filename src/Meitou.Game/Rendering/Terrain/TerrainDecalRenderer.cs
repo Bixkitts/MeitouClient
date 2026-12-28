@@ -9,7 +9,7 @@ using Meitou.Game.Rendering.Sky;
 namespace Meitou.Game.Rendering.Terrain;
 
 /// <summary>
-/// The blood on the ground (docs/game/blood-decals.md): the decal cells nearest the eye within the game's <c>Decal Range</c>, up to <see
+/// The blood on the ground (docs/game/blood-decals.md): the decal cells nearest the eye within <see cref="Range"/>, up to <see
 /// cref="FaithfulSlots"/> or <see cref="MaxSlots"/>, each drawn into a layer of a <c>Decal Resolution</c>² texture array (the game's
 /// <c>Kenshi_Decal_Texture_n</c>), which the terrain's colour shader lays over its albedo (<see cref="Apply"/>). A layer is drawn again only when its
 /// cell changes or a new cell takes it. Each decal is its texture × its colour, alpha blended into the colour and added into the alpha, as the game's
@@ -159,10 +159,34 @@ public sealed unsafe partial class TerrainDecalRenderer : IDisposable
     DecalInstance[] _instances = new DecalInstance[256];
 
     /// <summary>
-    /// Each layer's cell, the cell version it shows, the rewrite it was cleared at and how many of the cell's appended decals it holds
-    /// since (<see cref="TerrainDecalStore.CellRewrite"/>).
+    /// Maximum hold time before a dense cell is redrawn whole for pool growth (milliseconds). Light cells redraw every simulation tick for smooth
+    /// pooling; dense battle cells throttle linearly up to this cap between <see cref="GrowthImmediateCount"/> and <see cref="GrowthFullHoldCount"/>.
     /// </summary>
-    readonly (uint Key, int Version, int Rewrite, int Appended)[] _slots = new (uint, int, int, int)[MaxSlots];
+    const long GrowthHoldMs = 250;
+
+    /// <summary>
+    /// Cell decal count up to which growing pools redraw with zero hold, count at which full <see cref="GrowthHoldMs"/> applies, and per-frame
+    /// decal budget for multi-cell growth redraws.
+    /// </summary>
+    const int GrowthImmediateCount = 256, GrowthFullHoldCount = 2048, GrowthFrameBudget = 1024;
+
+    /// <summary>
+    /// Scratch buffers for selecting which visible grown cells redraw this frame (<see cref="SelectGrownCells"/>).
+    /// </summary>
+    readonly List<(int Index, long Whole, int Count)> _grownDue = [];
+    readonly HashSet<int> _grownNow = [];
+
+    /// <summary>
+    /// What a layer shows: its cell, the cell's version (0: nothing yet), the rewrite and growth it was drawn whole at
+    /// (<see cref="TerrainDecalStore.CellRewrite"/>, <see cref="TerrainDecalStore.CellGrowth"/>), how many of the cell's appended decals it holds
+    /// since, and when it was last drawn whole (<see cref="Environment.TickCount64"/>).
+    /// </summary>
+    readonly record struct Slot(uint Key, int Version, int Rewrite, int Growth, int Appended, long Whole);
+
+    /// <summary>
+    /// What each layer shows.
+    /// </summary>
+    readonly Slot[] _slots = new Slot[MaxSlots];
 
     /// <summary>
     /// This frame's near cells with their visibility and distances to the camera target and eye, visible and nearest first.
@@ -248,9 +272,16 @@ public sealed unsafe partial class TerrainDecalRenderer : IDisposable
     public int Resolution { get; set; } = 1024;
 
     /// <summary>
-    /// The game's <c>Decal Range</c>: how far from the eye (X/Z, to the cell's square) cells are drawn.
+    /// How far from the eye (X/Z, to the cell's square) cells are drawn, at least: the default of the game's <c>Decal Range</c>. Engine choice:
+    /// the game sets no distance (it takes the terrain patches in view and never reads that setting); it bounds the cells the ground's shader
+    /// looks through.
     /// </summary>
-    public float Range { get; set; } = 1000;
+    public const float DefaultRange = 1000;
+
+    /// <summary>
+    /// How far from the eye (X/Z, to the cell's square) cells are drawn: <see cref="DefaultRange"/>, or the install's <c>Decal Range</c> when larger.
+    /// </summary>
+    public float Range { get; set; } = DefaultRange;
 
     /// <summary>
     /// The <c>blood</c> switch: every cell within <see cref="Range"/> is drawn, up to <see cref="MaxSlots"/> (fewer at a large <see
@@ -421,7 +452,7 @@ public sealed unsafe partial class TerrainDecalRenderer : IDisposable
                 {
                     layerOf[i] = s;
                     taken[s] = true;
-                    _slots[s] = (_near[i].Key, 0, 0, 0);
+                    _slots[s] = new Slot(_near[i].Key, 0, 0, 0, 0, 0);
                     break;
                 }
         }
@@ -433,6 +464,7 @@ public sealed unsafe partial class TerrainDecalRenderer : IDisposable
     void DrawChangedLayers(TerrainDecalStore store, Span<int> layerOf)
     {
         IGpuCommandList? cmd = null;
+        SelectGrownCells(store, layerOf);
         _count = 0;
         for (int i = 0; i < _near.Count; i++)
         {
@@ -441,19 +473,10 @@ public sealed unsafe partial class TerrainDecalRenderer : IDisposable
             _drawn.Add(key);
             var (column, row) = TerrainDecalCells.Cell(key);
             _cells[_count++] = new Vector4(column, row, layer, 0);
-            int version = store.CellVersion(key);
-            if (_slots[layer].Version == version) continue;
-            cmd ??= _gpu.BeginNative("terrain decals");
-            // Only decals added since the layer was drawn: those drawn over it (a battle's cells change every few ticks); any gone: the layer cleared
-            // and drawn again.
-            int rewrite = store.CellRewrite(key);
-            var appended = store.Appended(key);
-            var slot = _slots[layer];
-            if (slot.Version != 0 && slot.Rewrite == rewrite && slot.Appended <= appended.Length)
-                DrawLayer(cmd, layer, store, appended[slot.Appended..], clear: false, fresh: false);
-            else DrawLayer(cmd, layer, store, store.In(key), clear: true, fresh: !_drawnBefore.Contains(key));
-            _slots[layer] = (key, version, rewrite, appended.Length);
+            bool grown = _grownNow.Contains(i);
+            if (_slots[layer].Version != store.CellVersion(key) || grown) UpdateLayer(ref cmd, layer, store, key, grown);
         }
+
         if (cmd is not null)
         {
             cmd.Order();
@@ -461,6 +484,74 @@ public sealed unsafe partial class TerrainDecalRenderer : IDisposable
         }
         if (_count > 0 && _target is not null && (_bindless is not { } known || known.Texture != _target))
             _bindless = (_target, _gpu.Bindless.Register(BindlessKind.Texture2DArray, new SampledTexture(Linear(), _target.View())));
+    }
+
+    /// <summary>
+    /// Hold time (ms) before redrawing a cell of <paramref name="count"/> decals for pool growth: 0 for light cells (smooth 30 Hz pooling), ramping
+    /// linearly to <see cref="GrowthHoldMs"/> in dense battle cells.
+    /// </summary>
+    static long GrowthHoldFor(int count)
+    {
+        if (count <= GrowthImmediateCount) return 0;
+        if (count >= GrowthFullHoldCount) return GrowthHoldMs;
+
+        return GrowthHoldMs * (count - GrowthImmediateCount) / (GrowthFullHoldCount - GrowthImmediateCount);
+    }
+
+    /// <summary>
+    /// Picks visible grown cells whose adaptive hold has elapsed, oldest first, within <see cref="GrowthFrameBudget"/> decals per frame (always
+    /// admitting at least one due cell so a very dense cell still updates).
+    /// </summary>
+    void SelectGrownCells(TerrainDecalStore store, ReadOnlySpan<int> layerOf)
+    {
+        _grownDue.Clear();
+        _grownNow.Clear();
+        long now = Environment.TickCount64;
+        for (int i = 0; i < _near.Count; i++)
+        {
+            uint key = _near[i].Key;
+            ref readonly var slot = ref _slots[layerOf[i]];
+            if (!_near[i].Visible || slot.Version == 0 || slot.Growth == store.CellGrowth(key)) continue;
+
+            int count = store.In(key).Length;
+            if (now - slot.Whole < GrowthHoldFor(count)) continue;
+
+            _grownDue.Add((i, slot.Whole, count));
+        }
+
+        if (_grownDue.Count == 0) return;
+
+        _grownDue.Sort(static (a, b) => a.Whole.CompareTo(b.Whole));
+        int budget = 0;
+        for (int i = 0; i < _grownDue.Count; i++)
+        {
+            var entry = _grownDue[i];
+            if (i > 0 && budget + entry.Count > GrowthFrameBudget) break;
+
+            _grownNow.Add(entry.Index);
+            budget += entry.Count;
+        }
+    }
+
+    /// <summary>
+    /// Brings <paramref name="layer"/> up to its cell. Only decals added since it was drawn: those drawn over it (a battle's cells change every few
+    /// ticks); any gone, or <paramref name="grown"/>: the layer cleared and drawn again.
+    /// </summary>
+    void UpdateLayer(ref IGpuCommandList? cmd, int layer, TerrainDecalStore store, uint key, bool grown)
+    {
+        var slot = _slots[layer];
+        int rewrite = store.CellRewrite(key);
+        var appended = store.Appended(key);
+        bool whole = grown || slot.Version == 0 || slot.Rewrite != rewrite || slot.Appended > appended.Length;
+        var decals = whole ? store.In(key) : appended[slot.Appended..];
+        if (whole || !decals.IsEmpty)
+        {
+            cmd ??= _gpu.BeginNative("terrain decals");
+            DrawLayer(cmd, layer, store, decals, clear: whole, fresh: whole && !_drawnBefore.Contains(key));
+        }
+
+        var (growth, drawnWhole) = whole ? (store.CellGrowth(key), Environment.TickCount64) : (slot.Growth, slot.Whole);
+        _slots[layer] = new Slot(key, store.CellVersion(key), rewrite, growth, appended.Length, drawnWhole);
     }
 
     /// <summary>
@@ -472,7 +563,6 @@ public sealed unsafe partial class TerrainDecalRenderer : IDisposable
     /// </summary>
     void DrawLayer(IGpuCommandList cmd, int layer, TerrainDecalStore store, ReadOnlySpan<TerrainDecal> decals, bool clear, bool fresh)
     {
-        if (!clear && decals.IsEmpty) return;
         if (_instances.Length < decals.Length)
             _instances = new DecalInstance[Math.Max(decals.Length, _instances.Length * 2)];
         int n = 0;

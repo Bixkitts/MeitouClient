@@ -7,7 +7,8 @@ public enum EngageKind : byte
 {
     /// <summary>
     /// A fight is about to start or be ordered again (<c>CombatSystem</c>'s fight start): the player's attack order, a defence, a goal's or a squad's
-    /// join, a guard's arrest, an NPC order's assault, a loaded attack order. Asked serially.
+    /// join, a guard's arrest, an NPC order's assault, an order to attack all (the check of these last two asks it too: refused, the order waits).
+    /// Asked serially.
     /// </summary>
     Start,
 
@@ -71,7 +72,12 @@ sealed class CombatEngageFilters : IHookHolder
     /// </summary>
     internal bool Allows(World world, int attacker, int target, EngageKind kind, bool picked, bool defensive)
     {
-        if (Factions.ClanShield.Shields(world, attacker, target)) return false;
+        var sparring = world.Players.Sparring;
+        if (sparring.Opponent(attacker) is { } opponent)
+        {
+            if (opponent != target) return false;
+        }
+        else if (Factions.ClanShield.Shields(world, attacker, target)) return false;
         if (!_hooks.Active) return true;
 
         var table = world.Characters;
