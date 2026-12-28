@@ -87,6 +87,14 @@ original's behaviour), or is to get one.
 - **Fix** (on by default, host setting `FixRepairBeds`): carriers try eligible repair beds first for a robot, then regular beds. A repair bed alone
   can enable a robot rescue. Explicit bed orders and characters choosing their own beds are unchanged.
 
+## Crafting waits for output storage
+
+- **Original** (**Observed**, [crafting output](game/buildings-production.md#blocked-output)): when a crafting bench's output is full and no storage
+  accepts the finished item, its operator moves the item into their own inventory and keeps working until it no longer fits.
+- **Fix** (the player's per-character Jobs setting **Wait for storage**, on by default): the operator leaves finished items at the bench and the
+  crafting job waits until a matching storage has room. A "Hauling to" job also leaves machine output or a loose item at its source if its assigned
+  storage fills while the hauler walks there, rather than picking items up into its inventory. Off keeps the original behaviour for that character.
+
 ## Leaders get up from bed to reign (#1670)
 
 - **Original** (**Verified**, decompile and the data): a package leader with a throne scores 255 Reigning at 1.0 (desire AI slot 67 and the

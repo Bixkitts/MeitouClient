@@ -1052,6 +1052,7 @@ Version 136 adds `DebugClearItems` for admin removal of dropped ground items.
 Version 137 adds `ChatItemLink` payloads on chat messages (`ChatLine.Items`) and `HeldItemView.Tooltip`.
 Version 138 adds [chat translation](#chat-translation): `ChatLine.Id`, `ChatLine.MayTranslate`, `ClientMessage.ChatTranslation` (17),
 `ServerMessage.ChatTranslated` (18) and `ChatServerFlags.Translation`.
+Version 151 adds the personal `CharacterOrders.WaitForStorage` order bit.
 The version is the hello's first field after the magic, so a hub reads it from a hello of any version and rejects another with which side is older ("the game is older than the server's
 (protocol 11, the server's 12): update the game to the server's version"). A hello of another schema, or with no valid name, or (where the hub checks mods) with another mod hash, or with
 no key, is rejected. The frame header's flags byte (`FrameFlags`) has one bit, `Reset`: the frame is made of

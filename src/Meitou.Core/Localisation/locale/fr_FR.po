@@ -16570,3 +16570,6 @@ msgstr "Rejoindre la faction"
 
 msgid "Join {1}? All your characters, cats, properties and research will be merged into this faction, and your current allies and coalition settings will be lost."
 msgstr "Rejoindre {1} ? Tous vos personnages, cats, propriétés et recherches seront fusionnés dans cette faction, et vos alliés et paramètres de coalition actuels seront perdus."
+
+msgid "Wait for storage"
+msgstr "Attendre que le stockage ait de la place"

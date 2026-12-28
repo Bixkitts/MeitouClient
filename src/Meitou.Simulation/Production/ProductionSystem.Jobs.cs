@@ -1473,10 +1473,14 @@ public sealed partial class ProductionSystem
 
     /// <summary>
     /// <see cref="OutputStuck"/> of a full bench: with AutoHaul the operator takes its finished items into its own inventory when no storage takes
-    /// them (<see cref="FitsPack"/>), else the first one has to go to a storage (#762).
+    /// them (<see cref="FitsPack"/>), unless <see cref="CharacterOrders.WaitForStorage"/> is on; else the first one has to go to a storage (#762).
     /// </summary>
     JobStuck? BenchStuck(World world, BuildSite site, CraftState craft, CharacterCold cold, HaulReach? reach = null)
     {
+        if (Orders.Has(cold, CharacterOrders.WaitForStorage) && craft.Done is [var finished, ..]
+            && StorageFor(world, site, finished, cold, reach: reach) is null)
+            return Stuck(JobStuckKind.NowhereToStore, ShownItemName(finished.Record));
+
         if (Settings.AutoHaul && cold.Inventory is { } inv && FitsPack(craft, inv)) return null;
 
         return Unhauled(world, site, cold, craft.Done is [var done, ..] ? done : null, reach);
@@ -1994,7 +1998,7 @@ public sealed partial class ProductionSystem
         if (!AtSite(world, n, atSite, there)) return;
         if (at != storeId)
         {
-            TakeForHaul(world, inv, there, store);
+            TakeForHaul(world, cold, inv, there, store);
 
             // The walk stops here, as at a loose item (PickUpLoose), so the leg to the storage starts after the beat.
             StopWalk(ref n, cold);
@@ -2012,14 +2016,15 @@ public sealed partial class ProductionSystem
     }
 
     /// <summary>
-    /// A "Hauling to" job's take at its source (row 92, <c>Task_EmptyMachine</c> with flag 0, <see cref="FillDemand"/>): of what
-    /// <paramref name="store"/> accepts, a producer's output, or while a bench's output holds an item (<see cref="BenchOffers"/>) the entry of its
-    /// list the source pick offered (<see cref="HaulOffer"/>), up to <see cref="StorageLoad"/>: the original's count for a storage that takes the
-    /// item, which the job's storage is.
+    /// A "Hauling to" job's take at its source (row 92, <c>Task_EmptyMachine</c> with flag 0, <see cref="FillDemand"/>): a producer's output only
+    /// while the destination can take some (<see cref="HaulCarries"/>), or while a bench's output holds an item (<see cref="BenchOffers"/>) the
+    /// entry of its list the source pick offered (<see cref="HaulOffer"/>), up to <see cref="StorageLoad"/>. The capacity check is needed because
+    /// the destination may fill during the walk from the storage to the source.
     /// </summary>
-    void TakeForHaul(World world, Inventory inv, Machine there, Machine store)
+    void TakeForHaul(World world, CharacterCold cold, Inventory inv, Machine there, Machine store)
     {
-        if (there.Output is { Count: > 0 } output && Accepts(store, output.Recipe.Item))
+        if (there.Output is { Count: > 0 } output
+            && (!Orders.Has(cold, CharacterOrders.WaitForStorage) || HaulCarries(store, inv, output.Recipe.Item)))
         {
             int before = output.Count;
             TakeOutput(there, output.Recipe.Item, StorageLoad(world, store, output.Recipe.Item, before), inv);
@@ -2056,8 +2061,9 @@ public sealed partial class ProductionSystem
     }
 
     /// <summary>
-    /// A hauler at the loose item it fetches (<c>Task_Pickup</c>, docs/game/buildings-production.md "Hauling"): the stack goes into the inventory
-    /// (what does not fit stays on the ground), then it makes for the storage with what the storage takes; with nothing it can take the trip ends.
+    /// A hauler at the loose item it fetches (<c>Task_Pickup</c>, docs/game/buildings-production.md "Hauling"): while its target storage has room,
+    /// the stack goes into the inventory (what does not fit stays on the ground), then it makes for the storage with what the storage takes; with
+    /// <see cref="CharacterOrders.WaitForStorage"/> on and the target full, the item stays on the ground and the trip ends.
     /// The walk to the item stops at the pick-up, so the leg to the storage starts after <see cref="StepPauseSeconds"/>: a walk left to end by
     /// itself set the idle wait of a finished path, and the hauler stood up to 10 s with its load. Not there yet: nothing happens (the walk is <see cref="ApproachLoose"/>'s).
     /// </summary>
@@ -2065,6 +2071,12 @@ public sealed partial class ProductionSystem
     {
         ref var n = ref world.Characters.Next[slot];
         if (world.GroundItems.Find(item) is not { } loose || loose.OwnedBy >= 0 && loose.OwnedBy != cold.Faction)
+        {
+            End(world, slot);
+            return;
+        }
+
+        if (Orders.Has(cold, CharacterOrders.WaitForStorage) && !Stores(store, loose.Item))
         {
             End(world, slot);
             return;

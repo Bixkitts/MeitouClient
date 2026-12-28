@@ -16571,3 +16571,6 @@ msgstr "Fraktion beitreten"
 
 msgid "Join {1}? All your characters, cats, properties and research will be merged into this faction, and your current allies and coalition settings will be lost."
 msgstr "{1} beitreten? Alle deine Charaktere, Cats, Besitztümer und Forschung werden mit dieser Fraktion zusammengelegt, und deine aktuellen Verbündeten sowie Koalitionseinstellungen gehen verloren."
+
+msgid "Wait for storage"
+msgstr "Bei vollem Lager warten"

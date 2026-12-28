@@ -2,6 +2,7 @@ using System.Numerics;
 using Meitou.Data.Gameplay.Ai;
 using Meitou.Simulation.Construction;
 using Meitou.Simulation.Items;
+using Meitou.Simulation.Player;
 using Meitou.Simulation.Towns;
 
 namespace Meitou.Simulation.Production;
@@ -97,12 +98,13 @@ public sealed partial class ProductionSystem
     /// <summary>
     /// An operator's take at a bench full on its first craft: with a storage that takes the first finished item (#762) that item up to the target's
     /// count (<see cref="TakeCount"/>), and the leftovers of its unused sections with it (<see cref="TakeRidOf"/>); with none it keeps what it takes
-    /// (<see cref="TakeToPack"/>). True when anything moved.
+    /// (<see cref="TakeToPack"/>) unless <see cref="CharacterOrders.WaitForStorage"/> is on. True when anything moved.
     /// </summary>
     bool TakeFullBench(World world, CharacterCold cold, Inventory inv, Vector3 at, BuildSite site, Machine m, Player.HaulReach? reach = null)
     {
         if (m.Craft is not { Done: [var done, ..] } craft || !CraftFull(craft)) return false;
-        if (StorageFor(world, site, done, cold, at, reach) is not { } target) return TakeToPack(world, cold, inv, at, m, craft);
+        if (StorageFor(world, site, done, cold, at, reach) is not { } target)
+            return Orders.Has(cold, CharacterOrders.WaitForStorage) ? false : TakeToPack(world, cold, inv, at, m, craft);
 
         int count = TakeCount(world, cold, at, m, done, target, DoneCount(craft, done.Record));
         if (TakeListed(world, inv, m, null, done.Record, count) == 0) return false;

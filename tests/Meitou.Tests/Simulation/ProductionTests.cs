@@ -36,7 +36,7 @@ public class ProductionTests
 {
     const string Water = "50-t", Crop = "51-t", Book = "52-t", Gadget = "53-t", Well = "60-t", Farm = "61-t", Bench = "62-t", Workshop = "63-t",
         Study = "70-t", Fuel = "54-t", Generator = "64-t", Battery = "65-t", Lamp = "66-t", BigLamp = "67-t", PoweredWorkshop = "68-t",
-        Tank = "69-t", Mill = "90-t", Bin = "91-t", Tinkering = "71-t";
+        Tank = "69-t", Tinkering = "71-t", GadgetChest = "72-t", GadgetWell = "73-t", Mill = "90-t", Bin = "91-t";
     /// <summary>
     /// The stat that gives skill factor 1: lerp(0.5, 1.4, x/100) = 1.
     /// </summary>
@@ -64,7 +64,8 @@ public class ProductionTests
             Function("87-t", 15, 0), Powered(Building(Generator, "Test Generator", "85-t"), 20),
             Powered(Building(Battery, "Test Battery", "86-t"), 10, 30), Powered(Building(Lamp, "Lamp", "87-t"), -4),
             Powered(Building(BigLamp, "Big Lamp", "87-t"), -8), Powered(Building(PoweredWorkshop, "Powered Workshop", "84-t"), -5),
-            Function("88-t", MachineData.ResourceStorageFunction, 0), TankBuilding()]);
+            Function("88-t", MachineData.ResourceStorageFunction, 0), TankBuilding(), GadgetChestBuilding(), GadgetWellFunction(),
+            Building(GadgetWell, "Test Gadget Well", "89-t")]);
         var db = new GameDatabase();
         db.Apply(file, "test.mod");
         return db;
@@ -252,6 +253,30 @@ public class ProductionTests
         tank.Floats["stackable bonus mult"] = 10;
         tank.References["limit inventory"] = [new FcsReference(Water, 0, 0, 0)];
         return tank;
+    }
+
+    /// <summary>
+    /// A one-cell chest that takes gadgets, so one full stack leaves no room for a hauling job.
+    /// </summary>
+    static FcsRecord GadgetChestBuilding()
+    {
+        var chest = Building(GadgetChest, "Test Gadget Storage", "88-t");
+        chest.Bools["has inventory"] = true;
+        chest.Ints["storage size width"] = 1;
+        chest.Ints["storage size height"] = 1;
+        chest.References["limit inventory"] = [new FcsReference(Gadget, 0, 0, 0)];
+        return chest;
+    }
+
+    /// <summary>
+    /// A producer with a gadget output, used to test a "Hauling to" trip whose destination fills en route.
+    /// </summary>
+    static FcsRecord GadgetWellFunction()
+    {
+        var well = Function("89-t", MachineData.MineFunction, (int)StatsEnumerated.Labouring);
+        well.Floats["production mult"] = 0;
+        well.References["produces"] = [new FcsReference(Gadget, 10, 0, 0)];
+        return well;
     }
 
     sealed class Rig : IDisposable
@@ -553,6 +578,74 @@ public class ProductionTests
         {
             if (Directory.Exists(dir)) Directory.Delete(dir, true);
         }
+    }
+
+    /// <summary>
+    /// With the Meitou fix on, a full bench leaves finished crafts at the bench instead of filling the operator's inventory, then resumes after
+    /// someone clears its output.
+    /// </summary>
+    [Fact]
+    public void A_full_crafting_output_waits_for_storage_without_filling_the_smith_inventory()
+    {
+        using var rig = new Rig(Database(), Constants, [Workshop]);
+        var worker = rig.Add(0, StatsEnumerated.Engineering, Unit, (Crop, 5));
+        var workerCold = rig.World.Characters.Cold(worker.Slot)!;
+        workerCold.Orders = Orders.After(workerCold.Orders, CharacterOrders.WaitForStorage, true);
+        rig.World.RunTick();
+        rig.Put(worker, Crop, 0, 0);
+        rig.World.RunTick();
+        rig.World.Commands.Enqueue(new QueueCraft(rig.Sites[0], Gadget, 5) { Tick = rig.World.Tick });
+        rig.World.RunTick();
+        var craft = rig.Machine(0).Craft!;
+        rig.Machine(0).Inputs[0].Count = 5;
+        craft.Done.Add(rig.Items.Create(Gadget, 3)!);
+        craft.Queue[0].Progress = 0.999f;
+        rig.World.Commands.Enqueue(new AddJob([worker], Meitou.Data.Gameplay.Ai.TaskType.OperateMachinery,
+            rig.Sites[0]) { Tick = rig.World.Tick });
+        rig.World.RunTick();
+
+        Assert.Equal(3, craft.Done.Sum(item => item.Quantity));
+        Assert.Equal(5, craft.Queue.Count);
+        Assert.Equal(0, rig.Count(worker, Gadget));
+
+        rig.World.Commands.Enqueue(new TakeFromMachine(worker, rig.Sites[0], -2) { Tick = rig.World.Tick });
+        for (int tick = 0; tick < 100; tick++) rig.World.RunTick();
+
+        Assert.Equal(1, craft.Done.Sum(item => item.Quantity));
+        Assert.Equal(4, craft.Queue.Count);
+    }
+
+    /// <summary>
+    /// A "Hauling to" worker leaves machine output in place if its assigned storage fills after the worker starts walking to the source.
+    /// </summary>
+    [Fact]
+    public void A_hauling_to_job_does_not_pick_up_output_when_its_storage_fills_during_the_walk()
+    {
+        using var rig = new Rig(Database(), Constants, [GadgetWell, GadgetChest]);
+        var worker = rig.Add(1, StatsEnumerated.Engineering, Unit);
+        var workerCold = rig.World.Characters.Cold(worker.Slot)!;
+        workerCold.Orders = Orders.After(workerCold.Orders, CharacterOrders.WaitForStorage, true);
+        rig.World.RunTick();
+
+        var source = rig.Machine(0);
+        var storage = rig.Machine(1);
+        source.Output!.Count = 1;
+        rig.World.Commands.Enqueue(new AddJob([worker], Meitou.Data.Gameplay.Ai.TaskType.OperateStorage,
+            rig.Sites[1]) { Tick = rig.World.Tick });
+        rig.World.RunTick();
+
+        var cold = rig.World.Characters.Cold(worker.Slot)!;
+        Assert.Equal(rig.Sites[0], cold.HaulSite);
+        var unit = rig.Items.Create(Gadget, 1)!;
+        for (int item = 0; item < 1000 && storage.Storage!.HasRoomIn("main", unit); item++)
+            Assert.True(storage.Storage.Add(rig.Items.Create(Gadget, 1)!));
+        Assert.False(storage.Storage!.HasRoomIn("main", unit));
+
+        for (int tick = 0; tick < 200 && cold.HaulSite is not null; tick++) rig.World.RunTick();
+
+        Assert.Null(cold.HaulSite);
+        Assert.Equal(1, source.Output.Count);
+        Assert.Equal(0, rig.Count(worker, Gadget));
     }
 
     #endregion

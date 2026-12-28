@@ -68,6 +68,16 @@ sealed class OrdersPanel(PlayerInterface player)
     readonly Dictionary<string, HaulReach> _jobReaches = new(StringComparer.Ordinal);
 
     /// <summary>
+    /// Whether the lead character waits for storage room before carrying crafting output.
+    /// </summary>
+    bool _waitForStorage;
+
+    /// <summary>
+    /// Whether the Jobs panel belongs to a player character that can change the preference.
+    /// </summary>
+    bool _showWaitForStorage;
+
+    /// <summary>
     /// The job row (its list index) pressed and being dragged to a new place in the list; null: none.
     /// </summary>
     internal int? JobDrag;
@@ -173,7 +183,7 @@ sealed class OrdersPanel(PlayerInterface player)
     /// reach, the row layout and the layers it is arranged with, and the language its captions are translated into.
     /// </summary>
     readonly record struct JobRowKey(string Name, UiRect Bounds, UiRect? Clip, string Caption, string Argument, bool Dimmed, HaulReach? Reach,
-        MyGuiLayout Layout, IReadOnlyList<string> Layers, GameLanguage Language);
+        bool? WaitForStorage, MyGuiLayout Layout, IReadOnlyList<string> Layers, GameLanguage Language);
 
     /// <summary>
     /// The jobs list (<c>JobsPanel</c>, docs/game/ui-screens.md section 4): the lead's jobs, one <c>Kenshi_OrdersPanelOrder</c> row each, int(24 x
@@ -185,6 +195,8 @@ sealed class OrdersPanel(PlayerInterface player)
         ObedienceJob = -1;
         _dimmedJobs.Clear();
         _jobReaches.Clear();
+        _showWaitForStorage = lead is { IsPlayer: true };
+        _waitForStorage = lead is not null && (lead.Orders & CharacterOrders.WaitForStorage) != 0;
         var jobs = new List<UiListItem>();
         var snapshot = player.Session.CurrentSnapshot;
         bool showReach = SquadAiTab.ShowsHaulReach(snapshot);
@@ -370,9 +382,10 @@ sealed class OrdersPanel(PlayerInterface player)
     /// </summary>
     List<UiControl> KeptJobRowParts(UiControl row, bool dimmed, HaulReach? reach)
     {
-        var key = new JobRowKey(row.Name, row.Bounds, row.Clip, row.Caption, row.Argument, dimmed, reach, OrdersRowLayout!, player.UiResources.Layers,
-            Loc.Language);
-        if (!_jobRowParts.TryGetValue(key, out var parts)) parts = JobRowParts(row, dimmed, reach);
+        bool? wait = _showWaitForStorage && row.Argument == "job:0" ? _waitForStorage : null;
+        var key = new JobRowKey(row.Name, row.Bounds, row.Clip, row.Caption, row.Argument, dimmed, reach, wait, OrdersRowLayout!,
+            player.UiResources.Layers, Loc.Language);
+        if (!_jobRowParts.TryGetValue(key, out var parts)) parts = JobRowParts(row, dimmed, reach, wait);
 
         _jobRowPartsNext[key] = parts;
         return parts;
@@ -383,16 +396,18 @@ sealed class OrdersPanel(PlayerInterface player)
     /// row, so the text keeps its 10 px left and 35 px right margins (plus the reach button when shown) and the X (Right VStretch) stays 30 px wide
     /// at the right end, a pixel short of the row's height; at an interface scale under 100% all of them shrink with the row. The text is the Main colour (the original's <c>#afa68b</c> prefix).
     /// </summary>
-    List<UiControl> JobRowParts(UiControl row, bool dimmed, HaulReach? reach)
+    List<UiControl> JobRowParts(UiControl row, bool dimmed, HaulReach? reach, bool? waitForStorage)
     {
         var box = row.Bounds;
         var b = new UiBindings();
         float reachWidth = reach is not null ? MathF.Round(54f * player.UiScale) : 0f;
         float reachReserve = reachWidth > 0 ? reachWidth + 4f : 0f;
+        float waitWidth = waitForStorage is not null ? MathF.Round(104f * player.UiScale) : 0f;
+        float waitReserve = waitWidth > 0 ? waitWidth + 4f : 0f;
         float left = MathF.Round(10 * player.HudScale), margins = MathF.Round(45 * player.HudScale), remove = MathF.Round(30 * player.HudScale);
         var root = OrdersRowLayout!.Roots.FirstOrDefault();
         if (root is not null) b.Positions[root.Name] = new(0, 0, box.Width, box.Height);
-        b.Positions["OrderText"] = new(left, 0, Math.Max(0, box.Width - margins - reachReserve), box.Height);
+        b.Positions["OrderText"] = new(left, 0, Math.Max(0, box.Width - margins - reachReserve - waitReserve), box.Height);
         b.Positions["RemoveButton"] = new(box.Width - remove, 0, remove, Math.Max(0, box.Height - 1));
         b.Text["OrderText"] = row.Caption;
         b.Properties["OrderText"] = new Dictionary<string, string> { ["TextColour"] = PlayerInterface.MainColour };
@@ -429,6 +444,18 @@ sealed class OrdersPanel(PlayerInterface player)
                 "Kenshi_Button1Skin", true, Dimmed(properties, dimmed), Vector4.Zero, Pickable: true, Clip: row.Clip, Argument: row.Argument));
         }
 
+        if (waitForStorage is { } wait)
+        {
+            var bounds = new UiRect(box.X + box.Width - remove - reachReserve - waitWidth, box.Y, waitWidth, Math.Max(0f, box.Height - 1f));
+            var properties = new Dictionary<string, string>(UiTooltips.TextProperties(Loc.Tr("Wait for storage")), StringComparer.Ordinal)
+            {
+                ["TextAlign"] = "Center",
+                ["Checked"] = wait ? "true" : "false",
+            };
+            parts.Add(new($"{row.Name}-WaitForStorageButton", "Button", bounds, Loc.Tr("Wait for storage"), "order.WaitForStorage",
+                "Kenshi_Button1Skin", true, Dimmed(properties, dimmed), Vector4.Zero, Pickable: true, Clip: row.Clip, Argument: row.Argument));
+        }
+
         return parts;
     }
 
@@ -454,7 +481,9 @@ sealed class OrdersPanel(PlayerInterface player)
     /// </summary>
     static UiControl? JobRowControlAt(IReadOnlyList<UiControl> controls, Vector2 p)
     {
-        if (controls.Any(c => c.Action is "meitou:job-remove" or "meitou:job-reach" && c.Bounds.Contains(p.X, p.Y))) return null;
+        if (controls.Any(c => c.Action is "meitou:job-remove" or "meitou:job-reach" or "order.WaitForStorage"
+                && c.Bounds.Contains(p.X, p.Y)))
+            return null;
 
         var row = controls.FirstOrDefault(c => c.Properties.GetValueOrDefault("ListOwner") == "JobsPanel" && c.Bounds.Contains(p.X, p.Y));
         return row is not null && row.Argument.StartsWith("job:", StringComparison.Ordinal) ? row : null;

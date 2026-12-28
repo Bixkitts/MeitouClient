@@ -16566,3 +16566,6 @@ msgstr "Приєднатися до фракції"
 
 msgid "Join {1}? All your characters, cats, properties and research will be merged into this faction, and your current allies and coalition settings will be lost."
 msgstr "Приєднатися до {1}? Усі ваші персонажі, коти, власність і дослідження будуть об'єднані з цією фракцією, а поточні союзники та налаштування коаліції буде втрачено."
+
+msgid "Wait for storage"
+msgstr "Чекати на вільне місце у сховищі"

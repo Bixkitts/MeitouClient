@@ -15,8 +15,8 @@ namespace Meitou.Simulation.Saving;
 /// handle cannot (one without a saved state, or a rock's natural site) and wins on load. A mod's own job type
 /// (<see cref="SimulationExtensions.JobTypes"/>) stays out of that list: Meitou's int <c>meitou mjob&lt;k&gt;</c> (task type), int
 /// <c>meitou mjobAt&lt;k&gt;</c> (its place: how many game jobs come before it) and string <c>meitou mjob&lt;k&gt;</c> (its building id) keep it.
-/// Every job off (<see cref="CharacterOrders.AllJobsOff"/>), which the original's save has no place for, is Meitou's bool
-/// <c>meitou jobs all off</c>, written only while on.
+/// Every job off (<see cref="CharacterOrders.AllJobsOff"/>) and the player's personal wait-for-storage setting
+/// (<see cref="CharacterOrders.WaitForStorage"/>), which the original's save has no place for, are Meitou bools in the same record.
 /// </summary>
 public static class PermaJobSave
 {
@@ -34,6 +34,11 @@ public static class PermaJobSave
     /// The GAMESTATE_AI key of every job off (<see cref="CharacterOrders.AllJobsOff"/>).
     /// </summary>
     const string AllOff = "meitou jobs all off";
+
+    /// <summary>
+    /// The GAMESTATE_AI key of a character's wait-for-storage setting (<see cref="CharacterOrders.WaitForStorage"/>).
+    /// </summary>
+    const string WaitForStorage = "meitou wait for storage";
 
     /// <summary>
     /// The handle key of job <paramref name="i"/>'s target.
@@ -92,6 +97,7 @@ public static class PermaJobSave
         ai.Bools[Switch] = (cold.Orders & CharacterOrders.Jobs) != 0;
         if ((cold.Orders & CharacterOrders.AllJobsOff) != 0) ai.Bools[AllOff] = true;
         else ai.Bools.Remove(AllOff);
+        ai.Bools[WaitForStorage] = Orders.Has(cold, CharacterOrders.WaitForStorage);
     }
 
     /// <summary>
@@ -171,6 +177,8 @@ public static class PermaJobSave
                 : null;
         if (on is { } jobs) Orders.SetJobs(cold, jobs);
         if (ai.Bools.TryGetValue(AllOff, out bool allOff) && allOff) cold.Orders = Orders.After(cold.Orders, CharacterOrders.AllJobsOff, true);
+        if (ai.Bools.TryGetValue(WaitForStorage, out bool wait))
+            cold.Orders = Orders.After(cold.Orders, CharacterOrders.WaitForStorage, wait);
     }
 
     /// <summary>

@@ -63,6 +63,10 @@ public enum CharacterOrders : ushort
     /// (<see cref="Orders.After"/>); saved under Meitou's own key (<see cref="Saving.PermaJobSave"/>).
     /// </summary>
     AllJobsOff = 256,
+    /// <summary>
+    /// A personal Meitou preference: at a full crafting output, wait for storage room instead of moving finished items into this character's inventory.
+    /// </summary>
+    WaitForStorage = 512,
 }
 
 /// <summary>
@@ -173,9 +177,9 @@ public static class Orders
     /// </summary>
     public const string JobsKey = "meitou jobs enabled";
     /// <summary>
-    /// The toggles a new player character starts with: jobs and ranged on.
+    /// The toggles a new player character starts with: jobs, ranged and wait for storage on.
     /// </summary>
-    public const CharacterOrders PlayerDefaults = CharacterOrders.Jobs | CharacterOrders.Ranged;
+    public const CharacterOrders PlayerDefaults = CharacterOrders.Jobs | CharacterOrders.Ranged | CharacterOrders.WaitForStorage;
 
     /// <summary>
     /// The one way to work out a character's orders after an order command (or a load) turns <paramref name="order"/> on or off: the jobs switch
@@ -435,7 +439,8 @@ public static class Orders
                     if ((set.Order & CharacterOrders.Sneak) != 0 && on.Value) SneakOn(cold);
                     cold.Orders = After(cold.Orders, set.Order, on.Value);
                     // The jobs switch or every job off: decided again.
-                    if ((set.Order & (CharacterOrders.Jobs | CharacterOrders.AllJobsOff)) != 0) DecisionSystem.Request(cold);
+                    if ((set.Order & (CharacterOrders.Jobs | CharacterOrders.AllJobsOff | CharacterOrders.WaitForStorage)) != 0)
+                        DecisionSystem.Request(cold);
                     // Sneak off stands one staying low (setStandingOrder 4).
                     if ((set.Order & CharacterOrders.Sneak) != 0 && !on.Value) StandUp(world, slot, cold);
                     // Turning Hold on holds where the character stands (setStandingOrder 12: hold point = position).
